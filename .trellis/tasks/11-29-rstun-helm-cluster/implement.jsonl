@@ -1,0 +1,4 @@
+{"file": ".trellis/tasks/archive/2026-11/11-28-rstun-turn-multi-instance/design.md", "reason": "多实例契约：C1 回程源地址、成员端口相同/IP 不同、TCP relay 段分片、成员表摘要"}
+{"file": "contrib/k8s/multi-instance.yaml", "reason": "参考形态（两节点 hostNetwork + 同端口不同 IP），M2 要模板化的对象"}
+{"file": "docs/book/src/turn.md", "reason": "文档源头：多实例章节（部署前提/端口规划/限制）"}
+{"file": ".trellis/spec/backend/distribution.md", "reason": "分发契约：contrib/ 下各形态的验证命令与文档口径"}

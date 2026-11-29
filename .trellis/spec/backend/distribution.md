@@ -35,6 +35,7 @@
 | SBOM | 随 Release 上传（lean/full 各一份）；**内容不含 hashes/签名**（签名以独立 `<file>.bundle` 随 Release 提供，`SHA256SUMS` 覆盖其哈希）；`components` 含 build/proc-macro 闭包，**不是运行期 crate 数** |
 | 资产数量 | 13 个核心资产（8 zip + 2 cdx + 1 rb + 2 deb）必须齐全，缺 SBOM/deb 直接失败；keyless 签名（`11-23-rstun-cosign`）再加 `SHA256SUMS` + 3 个 `.bundle` = **17**（`sign=false` 时 13）|
 | 供应链门禁 | `cargo audit` 与 `cargo deny` **都**是必需作业（`deny` 无 `continue-on-error`）；豁免清单两处同步：`.cargo/audit.toml` 与 `deny.toml`，只 ignore `RUSTSEC-2026-0387` |
+| helm 多副本 | `contrib/helm` 一个 release 只渲染**一个** rstun 实例：`replicaCount > 1`（无论是否开 cluster）**模板期 fail**；`cluster.enabled` 要求 `replicaCount == 1` + 非空 `cluster.members`；通配 `cluster.listen`（`0.0.0.0` / `[::]` / `::`）必须给 `cluster.secret`（与二进制启动校验同口径）。多成员形态 = 每成员一份 release 或 `contrib/k8s/multi-instance.yaml`，**禁止**用 `replicaCount` 复制 |
 
 ## 4. Validation & Error Matrix
 
@@ -58,6 +59,10 @@
 
 1. `check-docs.sh` 正例 exit 0；**反证**：改一个 `--flag`、改 help 默认值、改 README→docs 链接、改跨章锚点 → 各 exit 1。
 2. `mdbook build docs/book` 成功；`book/` 在 `.gitignore`。
+3. `helm template contrib/helm` 默认渲染成功且与改动前**逐字节一致**；四个负例必须失败：
+   `replicaCount=2`、`replicaCount=2 + cluster.enabled`、`cluster.enabled` 缺 `members`、
+   通配 `cluster.listen` 缺 `secret`；正例渲染出 `--cluster-listen/--cluster-peer×N/--cluster-instance-id/--tcp-relay-ports`
+   且密钥只出现在 `RSTUN_CLUSTER_SECRET` 环境变量、不出现在 `args`。
 3. `cargo deny check` 四项 ok；`cargo audit` exit 0。
 4. `build-deb.sh`：版本不符 exit 1；`dpkg -c` 权限正确；`systemd-analyze verify` ok。
 5. `gen-brew.sh`：`ruby -c` 通过；版本/资产缺失负例 exit 1。

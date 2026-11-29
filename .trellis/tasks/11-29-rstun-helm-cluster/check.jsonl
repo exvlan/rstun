@@ -1,0 +1,3 @@
+{"file": "contrib/k8s/multi-instance.yaml", "reason": "复核 M2 模板输出是否与参考形态等价"}
+{"file": ".trellis/spec/backend/distribution.md", "reason": "contrib 变更的验收口径"}
+{"file": ".trellis/tasks/11-29-rstun-helm-cluster/prd.md", "reason": "M1 六条验收 / M2 三条需求的对照基准"}

@@ -28,7 +28,7 @@
 | `k8s/deployment.yaml` | `hostNetwork` + UDP/TCP 3478 + `readinessProbe → /healthz` + 只读根文件系统 | `kubectl apply --dry-run=client -f contrib/k8s/` |
 | `k8s/service.yaml` | `LoadBalancer` + `externalTrafficPolicy: Local` | 同上 |
 | `k8s/multi-instance.yaml` | 两实例（`hostNetwork`、同端口不同节点）+ 跨实例 TURN 归属（`--cluster-*`、每实例 TCP relay 段） | `kubectl apply --dry-run=client -f contrib/k8s/` |
-| `helm/` | 最小 chart（`listen` / `rfc5780` / `health` / `abuse` / `drainTimeoutSeconds` 在 values 里），**无第三方 chart 依赖** | `helm lint contrib/helm` + `helm template contrib/helm` |
+| `helm/` | 最小 chart（`listen` / `rfc5780` / `health` / `abuse` / `drainTimeoutSeconds` / `cluster.*` 在 values 里），**无第三方 chart 依赖**；`replicaCount > 1` 在**模板期直接 fail**（多副本必须每个成员一份部署） | `helm lint contrib/helm` + `helm template contrib/helm` |
 | `deb/nfpm.yaml` | `.deb` 打包配置（binary → `/usr/local/bin`、unit → `/lib/systemd/system`、文档 → `/usr/share/doc/rstun`），由 `script/ci/build-deb.sh` 渲染后调用 | `bash script/ci/build-deb.sh`（内含 `dpkg -c` + `systemd-analyze verify`） |
 | `deb/rstun.service` | **装完就能起来**的默认 unit（通配 3478 + `--tcp`），与上面的运维样例不同 | `systemd-analyze verify` |
 | `homebrew/rstun.rb` | Homebrew formula **模板**（发布时由 `script/ci/gen-brew.sh` 填版本 + sha256，推到 `exvlan/homebrew-rstun` tap） | `ruby -c` |
@@ -51,7 +51,8 @@
 
 k8s 示例：[`k8s/multi-instance.yaml`](./k8s/multi-instance.yaml)。Docker 用两个容器、各自不同的
 `--listen` IP（或 host 网络下的不同宿主 IP）加同一份 `--cluster-peer`；Helm 为每个实例单独
-`helm install` 一份并覆盖 `listen`/`clusterPeer`/`argument` 段。
+`helm install` 一份，并用 `--set cluster.enabled=true --set cluster.members={...} --set cluster.instanceId=<id>`
+把它接进集群（`replicaCount` 必须保持 1，模板会拒绝 >1）。
 
 ## 包管理器（只发 lean）
 
@@ -155,6 +156,20 @@ helm install rstun contrib/helm \
   --set listen.addresses[0]=203.0.113.10:3478 \
   --set rfc5780.enabled=true \
   --set rfc5780.altListen=198.51.100.20:3478
+```
+
+**多副本护栏**：本 chart 一次只渲染**一个** rstun 实例。`--set replicaCount=2` 会在模板期 fail ——
+两个 Pod 各自建 allocation，会让 TURN 静默失效（客户端 `437` 或数据不通），这种事不该等到线上才发现。
+多实例请为每个成员各 `helm install` 一份（或直接用 `k8s/multi-instance.yaml`）：
+
+```bash
+# 成员 a（另一个成员 b 用同样的 cluster.members + 不同的 instanceId / IP）
+helm install rstun-a contrib/helm \
+  --set listen.addresses[0]=10.0.0.11:3478 \
+  --set cluster.enabled=true \
+  --set cluster.instanceId=a \
+  --set cluster.secret="$CLUSTER_SECRET" \
+  --set 'cluster.members={a@10.0.0.11:34970,b@10.0.0.12:34970}'
 ```
 
 values 的语义：

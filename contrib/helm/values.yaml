@@ -5,6 +5,31 @@
 
 replicaCount: 1
 
+# 多副本护栏（重要）：本 chart **一次只渲染一个 rstun 实例**。
+# `replicaCount > 1` 会让多个 Pod 各自建 allocation（客户端被分到两个实例 → `437` 或数据不通），
+# TURN 会静默坏掉，所以模板在 `replicaCount > 1` 时直接 `fail`。
+# 真正的多实例形态：每个成员各部署一份（各自 `--cluster-instance-id`），用 `--cluster-*` 串起来，
+# 参考 `contrib/k8s/multi-instance.yaml` 与 `docs/book/src/turn.md` 的「多实例」章节。
+# 部署前提（不可绕过）：成员间端口相同、IP 不同；回程源地址必须稳定（每实例独立 IP / DSR / NAT 型 LB）。
+cluster:
+  # 让本实例作为集群的一个成员运行（要求 replicaCount 仍为 1）。
+  enabled: false
+  # 全部成员的 `id@host:port`，**每个实例必须完全一致**（启动时会比对摘要，不一致拒绝启动）。
+  # 例：
+  #   - a@10.0.0.11:34970
+  #   - b@10.0.0.12:34970
+  members: []
+  # 本实例 id（多成员时建议显式写；缺省由 --cluster-listen 派生）。
+  instanceId: ""
+  # 集群内部监听（TCP 控制/回推 + 同端口 UDP 数据面）。
+  listen: "0.0.0.0:34970"
+  # 内部帧 HMAC 密钥。通配/公网 listen 时**必须**提供（模板期也会校验）。
+  # 注意：它最终以 env 形式出现在 Pod spec 里；生产请用 Secret + 既有 `env` 机制注入，
+  # 不要把长期密钥明文写进 values 仓库。
+  secret: ""
+  # RFC 6062 的 TCP relay 段（每实例必须不同，且与 `--relay-ports` 不重叠）。
+  tcpRelayPorts: ""
+
 image:
   repository: ghcr.io/exvlan/rstun
   tag: "26.410.107"

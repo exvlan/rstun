@@ -3,6 +3,26 @@
 这里**只用命令行 flag**（并允许 `env` 追加 RSTUN_*）：环境变量只在没有同名 flag
 时生效，而模板里 flag 已经写全了，写 RSTUN_LISTEN 会被覆盖 —— values.yaml 已注明。
 */ -}}
+{{- /*
+多副本护栏：本 chart 一次只渲染**一个** rstun 实例。`replicaCount > 1` 会让多个 Pod
+各自建 allocation（同一客户端被分到两个实例 → 437 / 数据不通），TURN 会静默坏掉；
+多实例必须每个成员一份部署并用 `--cluster-*` 串起来（见 contrib/k8s/multi-instance.yaml
+与 docs/book/src/turn.md「多实例」）。这里在模板期 fail，避免线上才发现。
+*/ -}}
+{{- if gt (int .Values.replicaCount) 1 }}
+{{- if not .Values.cluster.enabled }}
+{{- fail "replicaCount > 1 不受支持：本 chart 只渲染单个 rstun 实例，多副本会让每个 Pod 各自建 allocation，TURN 静默失效。多实例请参考 contrib/k8s/multi-instance.yaml 与 docs/book/src/turn.md「多实例」（每个成员一份部署）；只要单实例就保持 replicaCount=1。" }}
+{{- end }}
+{{- fail "cluster.enabled=true 时 replicaCount 必须为 1：本 chart 一个 release 只代表一个集群成员，多成员请为每个成员各部署一份（各自 --cluster-instance-id 与 roles）。" }}
+{{- end }}
+{{- if .Values.cluster.enabled }}
+{{- if not .Values.cluster.members }}
+{{- fail "cluster.enabled=true 需要 cluster.members（全部成员的 id@host:port；每个实例的列表必须完全一致）" }}
+{{- end }}
+{{- if and (not .Values.cluster.secret) (or (hasPrefix "0.0.0.0" .Values.cluster.listen) (hasPrefix "[::]" .Values.cluster.listen) (eq .Values.cluster.listen "::")) }}
+{{- fail "cluster.listen 是通配地址（0.0.0.0/::）时必须给 cluster.secret，或改绑具体私网 IP —— 与二进制的启动校验一致" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -91,6 +111,18 @@ spec:
             {{- range .Values.extraArgs }}
             - {{ . }}
             {{- end }}
+            {{- if .Values.cluster.enabled }}
+            - --cluster-listen={{ .Values.cluster.listen }}
+            {{- range .Values.cluster.members }}
+            - --cluster-peer={{ . }}
+            {{- end }}
+            {{- if .Values.cluster.instanceId }}
+            - --cluster-instance-id={{ .Values.cluster.instanceId }}
+            {{- end }}
+            {{- if .Values.cluster.tcpRelayPorts }}
+            - --tcp-relay-ports={{ .Values.cluster.tcpRelayPorts }}
+            {{- end }}
+            {{- end }}
           ports:
             {{- range $index, $address := .Values.listen.addresses }}
             {{- $port := 3478 }}
@@ -116,11 +148,15 @@ spec:
               containerPort: {{ splitList ":" .Values.health.listen | last | int }}
               protocol: TCP
             {{- end }}
-          {{- with .Values.env }}
+          {{- if or .Values.env .Values.cluster.enabled }}
           env:
-            {{- range $name, $value := . }}
+            {{- range $name, $value := .Values.env }}
             - name: {{ $name }}
               value: {{ $value | quote }}
+            {{- end }}
+            {{- if and .Values.cluster.enabled .Values.cluster.secret }}
+            - name: RSTUN_CLUSTER_SECRET
+              value: {{ .Values.cluster.secret | quote }}
             {{- end }}
           {{- end }}
           {{- if .Values.health.enabled }}
