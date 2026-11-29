@@ -5,11 +5,12 @@ name: CI
 #   smoke      native 二进制起服务，真发 20 字节 Binding Request（UDP + TCP）
 #   smoke-ipv6 单独验 `--listen-v6`（v6-only 绑定，可与 v4 同端口共存）
 #
-# 另有四条与平台无关的必需作业：
+# 另有五条与平台无关的必需作业：
 #   deny        供应链（cargo-deny：licenses / bans / sources；advisories 由 cargo audit 覆盖）
 #   docs        文档漂移（`script/ci/check-docs.sh` 比对 help 片段/参数名/指标名/链接）+ mdbook 构建
 #   version-pins 版本号 6 处钉死点（README/docker.md/k8s/compose/helm×2）必须等于 Cargo.toml
 #   packaging   crate 打包预检（`cargo package --list` 排除项 + `cargo publish --dry-run`）
+#   helm        chart 模板期护栏（`script/ci/check-helm.sh`：lint + 正例不变量 + 负例 + IPv6 字面量）
 #
 # 构建有两种 feature 组合，test 作业两种都跑：
 #   lean  `--no-default-features`  默认发布形态（STUN + TURN UDP/TCP + REST + 带宽）
@@ -202,6 +203,29 @@ jobs:
 
       - name: Check version pins
         run: bash script/ci/check-version-pins.sh
+
+  # chart 的模板期护栏（`fail`）：replicaCount>1、成员表端口一致、tcpRelayPorts 重叠、通配地址、
+  # secret 互斥、IPv6 字面量……这些只在 helm template 时才会走到，没有 CI 覆盖就等于没有护栏
+  # （谁改模板都能静默让它们失效，直到用户部署时才炸）。
+  #
+  # 为什么钉 v3.16.4：本地开发用 v4，chart 必须两边都能渲染；钉 v3 等于每次 PR 顺带验证
+  # 「已发布的 v3 用户仍然装得上」。断言全部在 `script/ci/check-helm.sh` 里（可本地复跑），
+  # 失败时能看到具体是哪条不变量（比在 YAML 里堆 shell 好维护）。
+  # 为什么单独 job：不编译 Rust，几十秒就能跑完，不该排在 test 矩阵后面。
+  helm:
+    name: helm chart (lint + 正例/负例断言)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.16.4
+
+      # 脚本找不到 helm 时是 SKIP + exit 0（本地无 helm 友好）；这里 helm 由上一行提供，
+      # 所以 CI 里不会走到 skip 分支。
+      - name: helm chart checks
+        run: bash script/ci/check-helm.sh
 
   # 打包预检：把「发版时才发现 crate 包坏了」提前到每次 PR。
   #   `cargo package --list` 断言排除项（fuzz/ 独立 workspace、tests/ 含一次性密钥夹具、

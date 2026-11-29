@@ -8,6 +8,8 @@
 
 - 修改压测/混沌脚本、性能基线、覆盖率作业、定时 workflow；
 - 修改 `.github/workflows/schedule-guard.yml`（定时作业的 staleness 守卫，见 §5.2）；
+- 修改 `contrib/helm/**`（模板 / `values.yaml` / `test/` 固件）或 `script/ci/check-helm.sh`、
+  `.github/workflows/ci.yml` 的 `helm` job（chart 模板期护栏，见 §5.3）；
 - 新增任何「会失败」的断言（基准阈值、混沌判据）。
 
 ## 2. Signatures
@@ -24,6 +26,8 @@
 | 覆盖率 | `--ignore-filename-regex` 必须**同时**作用于 lcov 与 `report --summary-only`；CI 非阻塞 + artifact |
 | 定时任务 | 每周 cron + `workflow_dispatch`；action 固定 SHA；`permissions: {contents: read, issues: write}` |
 | `schedule-guard.yml` | 触发 `schedule`（每日 06:00 UTC）+ **`push` 到 `main`** + `workflow_dispatch`（`max_age_days` 默认 8、`dry_run` 默认 false）；`permissions: {contents: read, issues: write, actions: read}`（`actions: read` 是 `gh run list` 必需，缺了会 403）|
+| `check-helm.sh` | chart 模板期护栏回归：① `helm lint --strict` 四组 values；② 正例**渲染结果**断言（不含模板文本）；③ 负例必须非 0 退出**且** stderr 含关键字；④ IPv6 字面量四正六负。`HELM` 环境变量覆盖二进制；`$HELM`→`helm`→`/tmp/opencode/linux-amd64/helm` 都找不到时 **SKIP + exit 0**（显式给了错的 `HELM` 则 exit 2，不静默跳过）|
+| `ci.yml` 的 `helm` job | 独立作业（不依赖 test 矩阵）；`azure/setup-helm` 钉 **v3.16.4**（本地开发用 v4 → 每次 PR 顺带验证 v3 仍能渲染）；只跑 `bash script/ci/check-helm.sh` |
 | 守卫判据 | 只认 `event=schedule` 的运行；`age > max_age_days` 或 **0 次运行** → stale。手动 `workflow_dispatch` **不计入**（它产生的 run 不是 schedule）|
 
 ## 3. Contracts（数据与判据）
@@ -55,6 +59,9 @@
 | 守卫读不到 run 列表（workflow 名改了 / 403） | **exit 1** + `::error::`，不得把「查不到」当成「刚跑过」|
 | 守卫读不到 open issue 列表（去重无法判定） | **exit 1** + `::error::`（search 分支可吞错，全量回退**不可**：吞掉会静默重复建 issue）|
 | 守卫 `max_age_days` 非整数 / 负数 | `::error::` + `exit 2`（不猜、不夹取）|
+| chart 模板期 `fail` 被删/失效（负例居然渲染成功） | `check-helm.sh` **exit 1**（负例断言的是「非零退出 + stderr 含关键字」两者）|
+| 正例渲染的不变量变了（Deployment/Service 数量、peer 列表、`--cluster-listen`、明文 secret 落进 `args`）| `check-helm.sh` exit 1，并打印「实际 vs 期望」|
+| 本地没装 helm、也没设 `HELM` | SKIP + **exit 0**（本地友好）；显式 `HELM=<错路径>` → **exit 2** |
 
 ## 5. Good / Base / Bad
 
@@ -95,6 +102,28 @@
   真正销账只有两条路：① 平台定时触发恢复（出现新鲜 `event=schedule` run → 自动评论 + 关闭）；
   ② 改守卫的目标列表 / 阈值并提交（书面承认不再按周监控该作业）。
 
+### 5.3 helm chart 的模板期护栏回归（2026-11-29 确立）
+
+- **事实**：chart 的护栏全部是模板期 `fail`（`replicaCount>1`、成员端口一致、`tcpRelayPorts` 重叠、
+  通配地址、secret 互斥、`hostNetwork`、`externalTrafficPolicy` 等），而 CI 环境原先**没装 helm** ——
+  这些 `fail` 只有人工 `helm template` 负例时才会被走到，谁改模板都能**静默**让护栏失效，
+  直到用户部署时才炸。
+- **门禁**：`script/ci/check-helm.sh`（与 `check-docs.sh` 并列的人工可复跑脚本）+ `ci.yml` 的
+  `helm` job。断言**渲染结果**而不是模板文本 —— 模板可以随便重构，行为不能变。
+- **两层结构，缺一不可**：正例断言「不变量成立」（2 Deployment + 2 Service、两成员 `--cluster-peer`
+  逐行相同、`--cluster-listen` 各自等于自己的 `clusterAddr`、明文 secret 不在 `args`、
+  `existingSecret` → `valueFrom.secretKeyRef`），负例断言「护栏还在」（非零退出**且** stderr 含关键字；
+  只断言「失败」会被「随便别的地方报错」蒙过去）。
+- **默认渲染零 cluster 泄漏**：单实例路径断言渲染结果里不含任何 `cluster-` 字符串。这比 golden 文件
+  好维护（chart 一改就要重签 golden，久了就会「顺手更新 golden」而失去意义）。
+- **helm 版本**：本地开发用 v4、CI 钉 **v3.16.4**（`azure/setup-helm`，commit SHA 钉死）。
+  两边都必须绿 —— 只用一边等于另一半用户没验证过。
+- **找不到 helm 时 SKIP + exit 0**（本地友好），但 CI 里 helm 由 action 提供，走不到 skip；
+  显式 `HELM=<错路径>` 必须 exit 2，不能把「你给的路径是错的」当成「没装 helm」。
+- **IPv6 字面量**：`::` 至多一次、每组 1-4 位十六进制、含 `::` 时 ≤7 组 / 不含时恰好 8 组；
+  全零（`::`、`0:0:…:0`）仍按**通配**拒绝。字符集正则（`^[0-9a-fA-F:]+$`）不够：
+  `[1:2:3]`、`[::1::2]`、`[:::]` 都能过，要到二进制启动才被拒。
+
 ## 6. Tests Required（断言点）
 
 1. `rstun-load.sh`：未限速 100% 应答且 `dropped=0`；限速组放行 ≈ 理论值且 `rate_limited_ip>0`；放行请求 p99 与未限速同量级。
@@ -116,6 +145,13 @@
     `dry_run=true` + stale → 不建 issue 且 **exit 1**；
     `max_age_days` = `abc` / `-1` / `1.5` → `::error::` + exit 2；
     桩 `gh run list` 非 0 → `::error::` + exit 1（不得当成 OK）。
+6. `check-helm.sh`（当前 **54 条断言**，任一失败 exit 1）：lint 4 组 values 全绿；
+   正例不变量（见 §5.3）；负例六条（`replicaCount=2`、成员端口不一致、`tcpRelayPorts` 重叠、
+   通配 `listen`、`secret`+`existingSecret` 同给、缺 `instanceId`）各含对应关键字；
+   IPv6 四正（`[::1]`、`[2001:db8::1]`、`[2001:db8:0:0:0:0:0:1]`、`[fe80::1]`）
+   六负（`[::]`/全零通配 →「通配」；`[1:2:3]`/`[::1::2]`/`[12345::1]`/`[:::]` →「不是合法的 IPv6 字面量」）。
+   反证：删掉 `_helpers.tpl` 的 `requireIpv6` → 4 条红；把 `--cluster-listen` 写死 → 1 条红；
+   helm v3.16.4 与 v4 各跑一遍都必须 54/54 绿；正例渲染失败时脚本必须**打印 helm 的错误首行并继续跑完其余断言**（不得静默中止）。
 
 ## 7. Wrong vs Correct
 

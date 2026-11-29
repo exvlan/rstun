@@ -73,6 +73,46 @@ Go template 的 `=` 赋值可以改外层变量（range 内也生效），下面
 {{- end -}}
 
 {{/*
+校验 IPv6 字面量（**已去掉方括号**）：分组数、每组 1-4 位十六进制、`::` 至多一次。
+只做「是不是合法 IPv6 写法」，通配（`::` / 全零）由 requireAddr 另外按「去 0 与冒号后为空」拒绝。
+
+为什么不用一个正则：Go 的 RE2 没有反向引用，`::` 最多一次 + 分组数随是否含 `::` 变化
+（有 `::` 时 ≤7、无 `::` 时恰好 8）没法用线性正则表达，只能切开再数。
+
+参数：dict "value" <去括号后的地址> "what" <错误信息前缀，已含 `%s=%q`>。
+*/}}
+{{- define "rstun.requireIpv6" -}}
+{{- $host := toString .value -}}
+{{- $what := .what -}}
+{{- $halves := splitList "::" $host -}}
+{{- if gt (len $halves) 2 -}}
+{{- fail (printf "%s 主机部分 %q 不是合法的 IPv6 字面量：`::` 至多出现一次" $what $host) -}}
+{{- end -}}
+{{- $groups := 0 -}}
+{{- range $half := $halves -}}
+{{- if ne $half "" -}}
+{{- /* 半段里再出现空分组 = 多写了冒号（`1:::2`、`:::`、`1:` 之类）。 */ -}}
+{{- if or (hasPrefix ":" $half) (hasSuffix ":" $half) -}}
+{{- fail (printf "%s 主机部分 %q 不是合法的 IPv6 字面量：冒号位置不对（`::` 只能压缩一段连续的全零分组）" $what $host) -}}
+{{- end -}}
+{{- range $group := splitList ":" $half -}}
+{{- if not (regexMatch "^[0-9a-fA-F]{1,4}$" $group) -}}
+{{- fail (printf "%s 主机部分 %q 不是合法的 IPv6 字面量：分组 %q 必须是 1-4 位十六进制" $what $host $group) -}}
+{{- end -}}
+{{- $groups = add1 $groups -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if eq (len $halves) 2 -}}
+{{- if gt $groups 7 -}}
+{{- fail (printf "%s 主机部分 %q 不是合法的 IPv6 字面量：含 `::` 时最多 7 个分组（当前 %d）" $what $host $groups) -}}
+{{- end -}}
+{{- else if ne $groups 8 -}}
+{{- fail (printf "%s 主机部分 %q 不是合法的 IPv6 字面量：不含 `::` 时必须恰好 8 个分组（当前 %d）" $what $host $groups) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 校验一个 `host:port`：host 必须是 IP 字面量（IPv4 或带方括号的 IPv6），端口 1-65535。
 默认拒绝通配地址（`0.0.0.0` / `::`）；`wildcard: true` 时放行。
 参数：dict "value" <string> "what" <描述> ["wildcard" <bool>]。
@@ -89,9 +129,7 @@ Go template 的 `=` 赋值可以改外层变量（range 内也生效），下面
 {{- end -}}
 {{- $host = trimPrefix "[" (index $parts 0) -}}
 {{- $port = index $parts 1 -}}
-{{- if not (regexMatch "^[0-9a-fA-F:]+$" $host) -}}
-{{- fail (printf "%s=%q 的主机部分不是 IPv6 字面量（不接受主机名）" $what $v) -}}
-{{- end -}}
+{{- include "rstun.requireIpv6" (dict "value" $host "what" (printf "%s=%q" $what $v)) -}}
 {{- else -}}
 {{- $parts := splitList ":" $v -}}
 {{- if ne (len $parts) 2 -}}

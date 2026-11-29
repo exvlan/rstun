@@ -28,7 +28,7 @@
 | `k8s/deployment.yaml` | `hostNetwork` + UDP/TCP 3478 + `readinessProbe → /healthz` + 只读根文件系统 | `kubectl apply --dry-run=client -f contrib/k8s/` |
 | `k8s/service.yaml` | `LoadBalancer` + `externalTrafficPolicy: Local` | 同上 |
 | `k8s/multi-instance.yaml` | 两实例（`hostNetwork`、同端口不同节点）+ 跨实例 TURN 归属（`--cluster-*`、每实例 TCP relay 段） | `kubectl apply --dry-run=client -f contrib/k8s/` |
-| `helm/` | 最小 chart（`listen` / `rfc5780` / `health` / `abuse` / `drainTimeoutSeconds` / `cluster.*` 在 values 里），**无第三方 chart 依赖**；`replicaCount > 1` 在**模板期直接 fail**（多副本必须每个成员一份部署） | `helm lint contrib/helm` + `helm template contrib/helm` |
+| `helm/` | 最小 chart（`listen` / `rfc5780` / `health` / `abuse` / `drainTimeoutSeconds` / `cluster.*` 在 values 里），**无第三方 chart 依赖**；`replicaCount > 1` 在**模板期直接 fail**（多副本必须每个成员一份部署） | `bash script/ci/check-helm.sh`（CI 的 `helm` job；含 lint + 正例/负例 + IPv6 字面量） |
 | `deb/nfpm.yaml` | `.deb` 打包配置（binary → `/usr/local/bin`、unit → `/lib/systemd/system`、文档 → `/usr/share/doc/rstun`），由 `script/ci/build-deb.sh` 渲染后调用 | `bash script/ci/build-deb.sh`（内含 `dpkg -c` + `systemd-analyze verify`） |
 | `deb/rstun.service` | **装完就能起来**的默认 unit（通配 3478 + `--tcp`），与上面的运维样例不同 | `systemd-analyze verify` |
 | `homebrew/rstun.rb` | Homebrew formula **模板**（发布时由 `script/ci/gen-brew.sh` 填版本 + sha256，推到 `exvlan/homebrew-rstun` tap） | `ruby -c` |
@@ -161,6 +161,10 @@ helm install rstun contrib/helm \
   --set rfc5780.enabled=true \
   --set rfc5780.altListen=198.51.100.20:3478
 ```
+
+CI 每次 PR / 推送都跑 `script/ci/check-helm.sh`（`helm lint --strict` 四组 values、正例不变量、
+负例必须在模板期失败、IPv6 字面量四正六负）；可复用的 values 固件在 `contrib/helm/test/`。
+本地复跑：`HELM=/path/to/helm bash script/ci/check-helm.sh`（找不到 helm 时打印 SKIP 并 exit 0）。
 
 **多副本护栏**：本 chart 一次只渲染**一个** rstun 实例。`--set replicaCount=2` 会在模板期 fail ——
 两个 Pod 各自建 allocation，会让 TURN 静默失效（客户端 `437` 或数据不通），这种事不该等到线上才发现。

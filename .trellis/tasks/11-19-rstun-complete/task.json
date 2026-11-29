@@ -35,7 +35,8 @@
     "11-22-rstun-maint-batch1",
     "11-23-rstun-schedule-guard",
     "11-23-rstun-cosign",
-    "11-29-rstun-helm-cluster"
+    "11-29-rstun-helm-cluster",
+    "11-29-rstun-helm-ci"
   ],
   "parent": null,
   "relatedFiles": [],

@@ -1,0 +1,32 @@
+# 多成员模式 fixture（一个 release 渲染 2 个 Deployment + 2 个 Service）。
+#
+# 由 `script/ci/check-helm.sh` 消费，也是 `cluster.deployments` 的最小可跑示例：
+#   - 每成员独占一个节点（hostNetwork 下会抢 3478/relay 端口）
+#   - 每成员独立 listen IP，**端口全组相同**
+#   - relay / tcpRelay 段按成员独占、互不重叠（TCP 段还必须与本成员 relay 段分开）
+#   - 集群密钥走明文 `cluster.secret`（只为方便断言；生产请用 members-existing-secret.yaml 的形态）
+#
+# 复跑：helm template t contrib/helm -f contrib/helm/test/members.yaml
+cluster:
+  secret: REPLACE_ME_SECRET
+  deployments:
+    - id: a
+      node: node-a
+      listen: 10.0.0.11:3478
+      clusterAddr: 10.0.0.11:34970
+      relayPorts: 49152-50999
+      tcpRelayPorts: 51000-51099
+      extraArgs:
+        - --turn
+        - --realm=example.org
+        - --turn-tcp-relay
+    - id: b
+      node: node-b
+      listen: 10.0.0.12:3478
+      clusterAddr: 10.0.0.12:34970
+      relayPorts: 49152-50999
+      tcpRelayPorts: 51100-51199
+      extraArgs:
+        - --turn
+        - --realm=example.org
+        - --turn-tcp-relay

@@ -26,6 +26,7 @@ cargo test --all-features
 - [ ] `bash script/lab/rstun-turn.sh`（TURN；`--tls` / `--dtls` 需 full 构建）
 - [ ] `cargo deny check licenses bans sources`（依赖变化）
 - [ ] `bash script/ci/check-docs.sh` + `mdbook build docs/book`（文档 / flag 变化）
+- [ ] `bash script/ci/check-helm.sh`（`contrib/helm` 模板 / values 变化；本地用 `HELM=/path/to/helm`）
 
 ## 影响面
 

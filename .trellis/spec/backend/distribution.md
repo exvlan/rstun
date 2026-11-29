@@ -60,9 +60,11 @@
 1. `check-docs.sh` 正例 exit 0；**反证**：改一个 `--flag`、改 help 默认值、改 README→docs 链接、改跨章锚点 → 各 exit 1。
 2. `mdbook build docs/book` 成功；`book/` 在 `.gitignore`。
 3. `helm template contrib/helm` 默认渲染成功且与改动前**逐字节一致**（单实例路径不受 `cluster.deployments` 影响）；
-   `cluster.deployments` 两成员渲染出 **2 个 Deployment + 2 个 Service**，两成员 `--cluster-peer` 列表完全相同、
+   自动化子集由 `script/ci/check-helm.sh` 覆盖（CI 的 `helm` job，helm v3.16.4；
+   `quality-gates.md` §5.3）：2 Deployment + 2 Service、两成员 `--cluster-peer` 逐行相同、
    `--cluster-listen` 等于各自 `clusterAddr`、`--cluster-instance-id` 各不相同、`nodeSelector` 指向各自节点、
-   `--relay-ports`/`--tcp-relay-ports` 按成员渲染；`service.enabled=false` 时不出 Service；
+   `--relay-ports`/`--tcp-relay-ports` 按成员渲染、明文 secret 不在 `args`、`existingSecret` → `valueFrom`；
+   `service.enabled=false` 时不出 Service；
    **用渲染出的 args 真启动两个二进制**（本地把 IP 换成 127.0.0.1/127.0.0.2）必须都成功并打印多实例启用日志。
    单成员模式负例必须失败：`replicaCount=2`、`replicaCount=2 + cluster.enabled`、
    `cluster.enabled` 缺 `members`、`members` 里有非法条目/重复 id、`cluster.enabled` 缺 `instanceId` /
