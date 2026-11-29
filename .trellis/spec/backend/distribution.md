@@ -45,6 +45,7 @@
 | 行为表**删一整行** | `check-docs.sh` **不报**（已知限制；真值由冻结测试 + 三套 lab 锁实现）。不得用行数断言替代 |
 | 散文里的默认值写错（不在 help 块内） | 无自动守卫（人工核对；当前已逐项核对正确）|
 | 版本与 `Cargo.toml` 不一致 | `build-deb.sh` / `gen-brew.sh` exit 1 |
+| 预发布窗口（`main` 的 `Cargo.toml` 是 `-dev.N`）| 6 处版本钉死点**都会**指向该 dev 版本（README/docker/k8s/compose/Helm），这是 `check-version-pins` 的既有语义；发布 dev 后必须 **yank 对应 crate**（否则 `cargo install rstun` 会装到预发布），并在文档里注明「稳定版用 `:latest` / releases/latest」，下一个正式版会一次性刷回 |
 | musl 产物缺失 | 回退 glibc 并打 3 行警告；**发布前必须确认走 musl** |
 | SBOM 缺组件/悬空 ref | 生成脚本自检失败 |
 | Release 资产 ≠ 13（未签名）/ 17（已签名）（或 deb ≠ 2）| release 作业 `::error::` |

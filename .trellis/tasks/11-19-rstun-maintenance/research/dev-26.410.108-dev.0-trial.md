@@ -7,7 +7,7 @@
 | 版本 | `26.410.108-dev.0`（`prerelease=true`，**不进** `/releases/latest`）|
 | Release | `rstun-v26.410.108-dev.0`，17 资产（13 核心 + `SHA256SUMS` + 3 bundle）|
 | 镜像 | `ghcr.io/exvlan/rstun:26.410.108-dev.0`，digest `sha256:4a61d7e8fb0945b56d18824f3d80043eab023ef323be121cae535b6cc3edb024` |
-| crate | `26.410.108-dev.0` 已发布（**暂不 yank**，方便测试；正式 `.108` 发布后 yank）|
+| crate | `26.410.108-dev.0` 已发布后**立即 yank**（否则 semver 上 dev > `.107`，`cargo install rstun` 会装到预发布）；试用请用镜像或 Release 资产 |
 | tap | 仍为 `26.410.107`（同步只跟 `releases/latest`）|
 | 验收 | `post-release-verify` run 46279735088：**14/14 步 success**（`require_tap=false`）|
 
@@ -50,3 +50,14 @@ docker run --network host --rm -it ghcr.io/exvlan/rstun@sha256:4a61d7e8… \
 ## 待他们回答（同 brief §3）
 
 LB 形态 / 是否可多 IP 同端口 / 回程源地址 / 是否真需要多实例 / 是否需要 RFC 6062。
+
+## 预发布窗口的已知副作用（已缓解）
+
+`release-prep` 会把 6 处版本钉死点（README / docker.md / k8s / compose / Helm Chart / Helm values）
+刷成 dev 版本，所以这段时间公开文档与示例里的镜像 tag 是 `-dev.0`。已做：
+
+- README 注明「`cargo install rstun` 仍拿 `26.410.107`」；
+- `docker.md` 注明「该 tag 跟随 Cargo.toml；稳定版用 `:latest`」；
+- dev crate 已 yank（crates.io 的 `max_stable_version` 仍是 `26.410.107`）。
+
+这些都会在 `.108` 正式发布时一次性刷回。契约已写进 `.trellis/spec/backend/distribution.md`。

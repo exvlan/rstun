@@ -42,7 +42,7 @@ Release 的 `rstun-full-*` 或镜像）：
 
 | 渠道 | 命令 | 说明 |
 | --- | --- | --- |
-| Cargo | `cargo install rstun` | 已发布 `26.410.108-dev.0`；从源码树用 `cargo install --path .` |
+| Cargo | `cargo install rstun`（装 crates.io 最新**正式版**）| 已发布 `26.410.108-dev.0`（预发布，dev crate 已 yank，`cargo install rstun` 仍拿到 `26.410.107`）；从源码树用 `cargo install --path .` |
 | Homebrew | `brew install exvlan/rstun/rstun` | tap [`exvlan/homebrew-rstun`](https://github.com/exvlan/homebrew-rstun)；模板见 [`contrib/homebrew/rstun.rb`](contrib/homebrew/rstun.rb)；**lean** |
 | Debian / Ubuntu | `sudo dpkg -i rstun_<version>_amd64.deb` | 从 [Releases](https://github.com/exvlan/rstun/releases) 下载（`amd64` / `arm64`）；配置见 [`contrib/deb/nfpm.yaml`](contrib/deb/nfpm.yaml)，含 systemd unit；**lean** |
 | Docker | `docker run -d -p 3478:3478/udp ghcr.io/exvlan/rstun:<version>` | **full** 构建，见 [Docker 页](docs/book/src/docker.md) |

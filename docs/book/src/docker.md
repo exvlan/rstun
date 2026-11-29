@@ -8,6 +8,8 @@
 docker run -d --name rstun \
   -p 3478:3478/udp -p 3478:3478/tcp \
   ghcr.io/exvlan/rstun:26.410.108-dev.0 server --tcp
+# 上面这行的 tag 跟随 Cargo.toml 的当前版本：预发布窗口里会是 `-dev.N`。
+# 稳定版请用 `:latest`（或 releases/latest 里的版本串）。
 
 # 本地构建（context = 仓库根）
 docker build -t rstun:dev .
