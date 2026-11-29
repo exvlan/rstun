@@ -35,7 +35,7 @@
 | SBOM | 随 Release 上传（lean/full 各一份）；**内容不含 hashes/签名**（签名以独立 `<file>.bundle` 随 Release 提供，`SHA256SUMS` 覆盖其哈希）；`components` 含 build/proc-macro 闭包，**不是运行期 crate 数** |
 | 资产数量 | 13 个核心资产（8 zip + 2 cdx + 1 rb + 2 deb）必须齐全，缺 SBOM/deb 直接失败；keyless 签名（`11-23-rstun-cosign`）再加 `SHA256SUMS` + 3 个 `.bundle` = **17**（`sign=false` 时 13）|
 | 供应链门禁 | `cargo audit` 与 `cargo deny` **都**是必需作业（`deny` 无 `continue-on-error`）；豁免清单两处同步：`.cargo/audit.toml` 与 `deny.toml`，只 ignore `RUSTSEC-2026-0387` |
-| helm 多副本 | `contrib/helm` 一个 release 只渲染**一个** rstun 实例：`replicaCount > 1`（无论是否开 cluster）**模板期 fail**；`cluster.enabled` 要求 `replicaCount == 1` + 非空 `cluster.members`；通配 `cluster.listen`（`0.0.0.0` / `[::]` / `::`）必须给 `cluster.secret`（与二进制启动校验同口径）。多成员形态 = 每成员一份 release 或 `contrib/k8s/multi-instance.yaml`，**禁止**用 `replicaCount` 复制 |
+| helm 多副本 | `contrib/helm` 一个 release 只渲染**一个** rstun 实例：`replicaCount > 1`（无论是否开 cluster）**模板期 fail**。单成员模式（`cluster.enabled`）：要求 `replicaCount == 1`、非空 `cluster.members`（**每条**都做 `id@host:port` 格式/具体 IP/id 唯一校验，不只自己那条）、**`cluster.instanceId` 必填且出现在 `members` 里**；`--cluster-listen` 由该成员地址**推导**（`cluster.listen` 仅作显式覆盖，写了就必须与推导值逐字相等）；自成员地址必须是具体 IP（通配/主机名模板期 fail）。**集群 secret 契约（两种模式一致）**：`cluster.secret` 与 `cluster.existingSecret` 二选一且必须给一个（chart 比二进制更严，所有集群模式都强制）；`existingSecret` 用 `valueFrom.secretKeyRef`（key 默认 `RSTUN_CLUSTER_SECRET`）注入，**不得**同时渲染明文 env；两者同给 → fail。多成员形态 = 每成员一份 release、`cluster.deployments` 列表、或 `contrib/k8s/multi-instance.yaml`，**禁止**用 `replicaCount` 复制。`cluster.deployments` 非空时一个 release 渲染 N 个 Deployment + N 个 Service（`service.enabled` 控制是否出 Service），每成员固定且互不相同的 `node`、`hostNetwork: true`、具体 `listen` IP（两两不同）、全组同端口、`--cluster-listen` 取该成员自己的 `clusterAddr`、`--cluster-peer` 由同一列表推导；与 `cluster.enabled` 互斥、与 `rfc5780.enabled` 互斥。模板期 fail：重复 id、`fullname-id` > 63（前缀已占满时给出「缩短 fullnameOverride」提示）、`listen`/`clusterAddr`/`tlsListen`/`dtlsListen` 非 IP 字面量或缺失（IPv4 前导零、IPv6 全零通配同样拒绝）、`clusterAddr` 重复、`relayPorts` 缺失/非法、`tcpRelayPorts` **可选**但非法或两两重叠或与本成员 `relayPorts` 重叠（启用 `--turn-tcp-relay` 时仍需给，由二进制启动校验兜底）、`tlsListen`/`dtlsListen` 只写一部分或端口不一致、`service.externalTrafficPolicy != Local`（`service.enabled` 时）、`secret`/`existingSecret` 都缺或同时给、非 `hostNetwork`。`envFrom` 支持 Secret 批量注入；集群密钥用 `cluster.existingSecret`（`valueFrom.secretKeyRef`），与明文 `cluster.secret` 互斥、二者必居其一；渲染用的端口/端口段一律按**十进制**解析（`03478` → 3478），不得依赖 Helm `int` 的 base-0 行为；`RSTUN_*` 只在同名 flag 缺席时生效 |
 
 ## 4. Validation & Error Matrix
 
@@ -59,9 +59,21 @@
 
 1. `check-docs.sh` 正例 exit 0；**反证**：改一个 `--flag`、改 help 默认值、改 README→docs 链接、改跨章锚点 → 各 exit 1。
 2. `mdbook build docs/book` 成功；`book/` 在 `.gitignore`。
-3. `helm template contrib/helm` 默认渲染成功且与改动前**逐字节一致**；四个负例必须失败：
-   `replicaCount=2`、`replicaCount=2 + cluster.enabled`、`cluster.enabled` 缺 `members`、
-   通配 `cluster.listen` 缺 `secret`；正例渲染出 `--cluster-listen/--cluster-peer×N/--cluster-instance-id/--tcp-relay-ports`
+3. `helm template contrib/helm` 默认渲染成功且与改动前**逐字节一致**（单实例路径不受 `cluster.deployments` 影响）；
+   `cluster.deployments` 两成员渲染出 **2 个 Deployment + 2 个 Service**，两成员 `--cluster-peer` 列表完全相同、
+   `--cluster-listen` 等于各自 `clusterAddr`、`--cluster-instance-id` 各不相同、`nodeSelector` 指向各自节点、
+   `--relay-ports`/`--tcp-relay-ports` 按成员渲染；`service.enabled=false` 时不出 Service；
+   **用渲染出的 args 真启动两个二进制**（本地把 IP 换成 127.0.0.1/127.0.0.2）必须都成功并打印多实例启用日志。
+   单成员模式负例必须失败：`replicaCount=2`、`replicaCount=2 + cluster.enabled`、
+   `cluster.enabled` 缺 `members`、`members` 里有非法条目/重复 id、`cluster.enabled` 缺 `instanceId` /
+   `instanceId` 不在 `members` 里 / `cluster.listen` 与推导值不一致、
+   `secret` 与 `existingSecret` 都缺或同时给。
+   成员模式负例必须失败：与 `enabled` 互斥、重复 id、id 超长、`listen` 端口不一致、`listen` IP 重复、
+   `listen` 为通配/主机名、`clusterAddr` 非 IP、`tlsListen` 只写一部分或端口不一致、
+   `tcpRelayPorts` 两两重叠、`tcpRelayPorts` 与本成员 `relayPorts` 重叠、缺 node、缺 clusterAddr、
+   缺 relayPorts、缺 secret/existingSecret（或同时给）、`clusterAddr` 重复、`hostNetwork=false`、
+   `rfc5780.enabled`、`externalTrafficPolicy != Local`；
+   正例渲染出 `--cluster-listen/--cluster-peer×N/--cluster-instance-id/--tcp-relay-ports`
    且密钥只出现在 `RSTUN_CLUSTER_SECRET` 环境变量、不出现在 `args`。
 3. `cargo deny check` 四项 ok；`cargo audit` exit 0。
 4. `build-deb.sh`：版本不符 exit 1；`dpkg -c` 权限正确；`systemd-analyze verify` ok。

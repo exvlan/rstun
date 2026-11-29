@@ -9,6 +9,10 @@
 多实例必须每个成员一份部署并用 `--cluster-*` 串起来（见 contrib/k8s/multi-instance.yaml
 与 docs/book/src/turn.md「多实例」）。这里在模板期 fail，避免线上才发现。
 */ -}}
+{{- /* G：先判「成员列表 vs 单成员」互斥，避免用户同时写两者时先报 members 类错误。 */ -}}
+{{- if and .Values.cluster.deployments .Values.cluster.enabled }}
+{{- fail "cluster.deployments 与 cluster.enabled 互斥：前者自动渲染每个成员；后者用于「每个成员各装一份 release」" }}
+{{- end }}
 {{- if gt (int .Values.replicaCount) 1 }}
 {{- if not .Values.cluster.enabled }}
 {{- fail "replicaCount > 1 不受支持：本 chart 只渲染单个 rstun 实例，多副本会让每个 Pod 各自建 allocation，TURN 静默失效。多实例请参考 contrib/k8s/multi-instance.yaml 与 docs/book/src/turn.md「多实例」（每个成员一份部署）；只要单实例就保持 replicaCount=1。" }}
@@ -19,10 +23,29 @@
 {{- if not .Values.cluster.members }}
 {{- fail "cluster.enabled=true 需要 cluster.members（全部成员的 id@host:port；每个实例的列表必须完全一致）" }}
 {{- end }}
-{{- if and (not .Values.cluster.secret) (or (hasPrefix "0.0.0.0" .Values.cluster.listen) (hasPrefix "[::]" .Values.cluster.listen) (eq .Values.cluster.listen "::")) }}
-{{- fail "cluster.listen 是通配地址（0.0.0.0/::）时必须给 cluster.secret，或改绑具体私网 IP —— 与二进制的启动校验一致" }}
+{{- /* C：成员表的**每一条**都要合法（格式 + 具体 IP + id 唯一），不只自己那条。 */ -}}
+{{- include "rstun.validateMembers" .Values.cluster.members -}}
+{{- /* A：集群模式统一强制 secret；开两个入口互斥（env 同名会盖掉 envFrom）。 */ -}}
+{{- if and .Values.cluster.secret .Values.cluster.existingSecret }}
+{{- fail "cluster.secret 与 cluster.existingSecret 互斥：只能二选一（同名的 env 会覆盖 envFrom，混用会让 Secret 永远不生效）" }}
+{{- end }}
+{{- if not (or .Values.cluster.secret .Values.cluster.existingSecret) }}
+{{- fail "cluster.enabled=true 需要 cluster.existingSecret（推荐：valueFrom 注入 RSTUN_CLUSTER_SECRET）或 cluster.secret（明文便捷路径，仅本地/测试）—— chart 对所有集群模式强制 secret（比二进制更严）" }}
+{{- end }}
+{{- if not .Values.cluster.instanceId }}
+{{- fail "cluster.enabled=true 需要 cluster.instanceId，且它必须出现在 cluster.members 里 —— 二进制要求「--cluster-peer 中本实例那条的地址」逐字等于 --cluster-listen，chart 由 instanceId 推导 --cluster-listen" }}
+{{- end }}
+{{- $selfAddr := include "rstun.clusterMemberAddr" (dict "id" .Values.cluster.instanceId "members" .Values.cluster.members) }}
+{{- if not $selfAddr }}
+{{- fail (printf "cluster.instanceId=%q 不在 cluster.members 里 —— 成员表必须包含自己（例如 a@10.0.0.11:34970）" .Values.cluster.instanceId) }}
+{{- end }}
+{{- include "rstun.requireAddr" (dict "value" $selfAddr "what" "cluster.members 里本实例的地址") }}
+{{- if and .Values.cluster.listen (ne .Values.cluster.listen $selfAddr) }}
+{{- fail (printf "cluster.listen=%q 与 cluster.members 里本实例那条 %q 不一致 —— --cluster-listen 必须逐字等于 --cluster-peer 中自己的地址（二进制启动校验）；删掉 cluster.listen（留空）让它由成员表推导" .Values.cluster.listen $selfAddr) }}
 {{- end }}
 {{- end }}
+{{- /* cluster.deployments 非空时改由 templates/cluster-members.yaml 渲染每个成员，这里不再出单实例。 */ -}}
+{{- if not .Values.cluster.deployments }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -48,148 +71,5 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      {{- with .Values.imagePullSecrets }}
-      imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- if .Values.hostNetwork }}
-      hostNetwork: true
-      dnsPolicy: {{ .Values.dnsPolicy }}
-      {{- end }}
-      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
-      securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      containers:
-        - name: rstun
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args:
-            - server
-            {{- range .Values.listen.addresses }}
-            - --listen={{ . }}
-            {{- end }}
-            {{- range .Values.listen.v6 }}
-            - --listen-v6={{ . }}
-            {{- end }}
-            {{- if .Values.listen.tcp }}
-            - --tcp
-            {{- end }}
-            {{- if .Values.rfc5780.enabled }}
-            {{- if not .Values.rfc5780.altListen }}
-            {{- fail "rfc5780.enabled=true 需要 rfc5780.altListen（第二个公网 IP）" }}
-            {{- end }}
-            - --alt-listen={{ .Values.rfc5780.altListen }}
-            {{- if .Values.rfc5780.altPort }}
-            - --alt-port={{ .Values.rfc5780.altPort }}
-            {{- end }}
-            {{- end }}
-            {{- if .Values.health.enabled }}
-            - --health-listen={{ .Values.health.listen }}
-            {{- end }}
-            - --drain-timeout={{ .Values.drainTimeoutSeconds }}
-            {{- if .Values.abuse.rateLimit }}
-            - --rate-limit={{ .Values.abuse.rateLimit }}
-            {{- end }}
-            {{- if .Values.abuse.rateLimitPort }}
-            - --rate-limit-port={{ .Values.abuse.rateLimitPort }}
-            {{- end }}
-            {{- if .Values.abuse.globalRate }}
-            - --global-rate={{ .Values.abuse.globalRate }}
-            {{- end }}
-            {{- if .Values.abuse.maxInflight }}
-            - --max-inflight={{ .Values.abuse.maxInflight }}
-            {{- end }}
-            {{- if .Values.abuse.reflectRatio }}
-            - --reflect-ratio={{ .Values.abuse.reflectRatio }}
-            {{- end }}
-            {{- range .Values.abuse.allow }}
-            - --allow={{ . }}
-            {{- end }}
-            {{- range .Values.abuse.deny }}
-            - --deny={{ . }}
-            {{- end }}
-            {{- range .Values.extraArgs }}
-            - {{ . }}
-            {{- end }}
-            {{- if .Values.cluster.enabled }}
-            - --cluster-listen={{ .Values.cluster.listen }}
-            {{- range .Values.cluster.members }}
-            - --cluster-peer={{ . }}
-            {{- end }}
-            {{- if .Values.cluster.instanceId }}
-            - --cluster-instance-id={{ .Values.cluster.instanceId }}
-            {{- end }}
-            {{- if .Values.cluster.tcpRelayPorts }}
-            - --tcp-relay-ports={{ .Values.cluster.tcpRelayPorts }}
-            {{- end }}
-            {{- end }}
-          ports:
-            {{- range $index, $address := .Values.listen.addresses }}
-            {{- $port := 3478 }}
-            {{- if contains ":" $address }}
-            {{- $port = (splitList ":" $address | last) }}
-            {{- end }}
-            - name: {{ if eq $index 0 }}stun-udp{{ else }}stun-udp-{{ $index }}{{ end }}
-              containerPort: {{ $port | int }}
-              protocol: UDP
-            {{- if $.Values.listen.tcp }}
-            - name: {{ if eq $index 0 }}stun-tcp{{ else }}stun-tcp-{{ $index }}{{ end }}
-              containerPort: {{ $port | int }}
-              protocol: TCP
-            {{- end }}
-            {{- end }}
-            {{- if and .Values.rfc5780.enabled .Values.rfc5780.altPort }}
-            - name: stun-alt-udp
-              containerPort: {{ .Values.rfc5780.altPort | int }}
-              protocol: UDP
-            {{- end }}
-            {{- if .Values.health.enabled }}
-            - name: http-ops
-              containerPort: {{ splitList ":" .Values.health.listen | last | int }}
-              protocol: TCP
-            {{- end }}
-          {{- if or .Values.env .Values.cluster.enabled }}
-          env:
-            {{- range $name, $value := .Values.env }}
-            - name: {{ $name }}
-              value: {{ $value | quote }}
-            {{- end }}
-            {{- if and .Values.cluster.enabled .Values.cluster.secret }}
-            - name: RSTUN_CLUSTER_SECRET
-              value: {{ .Values.cluster.secret | quote }}
-            {{- end }}
-          {{- end }}
-          {{- if .Values.health.enabled }}
-          readinessProbe:
-            httpGet:
-              path: {{ .Values.health.path }}
-              port: http-ops
-            initialDelaySeconds: 2
-            periodSeconds: 5
-            timeoutSeconds: 2
-            failureThreshold: 3
-          livenessProbe:
-            httpGet:
-              path: {{ .Values.health.path }}
-              port: http-ops
-            initialDelaySeconds: 10
-            periodSeconds: 20
-            timeoutSeconds: 2
-            failureThreshold: 6
-          {{- end }}
-          resources:
-            {{- toYaml .Values.resources | nindent 12 }}
-          securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
-      {{- with .Values.nodeSelector }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.affinity }}
-      affinity:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.tolerations }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+{{ include "rstun.podSpec" (dict "root" . "member" nil) | trim | indent 6 }}
+{{- end }}

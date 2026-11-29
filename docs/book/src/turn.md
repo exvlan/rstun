@@ -176,7 +176,7 @@ bash script/lab/rstun-turn.sh --only ipv6relay  # IPv6 relay 单项（无 ::1 �
 
 ```bash
 # 实例 A（另一实例 B 用 127.0.0.2 上的同一组端口）
-rstun server --listen 127.0.0.1:3478 --turn   --realm example.org --auth-secret "$SECRET" --auth-file /etc/rstun/users.txt   --turn-tls-listen 127.0.0.1:5349 --tls-cert /etc/rstun/cert.pem --tls-key /etc/rstun/key.pem   --turn-dtls-listen 127.0.0.1:5350 --tls-cert /etc/rstun/cert.pem --tls-key /etc/rstun/key.pem   --turn-tcp-relay --tcp-relay-ports 51000-51099   --cluster-listen 127.0.0.1:34970   --cluster-peer a@127.0.0.1:34970 --cluster-peer b@127.0.0.2:34970   --cluster-instance-id a --cluster-secret "$CLUSTER_SECRET"
+rstun server --listen 127.0.0.1:3478 --turn   --realm example.org --auth-secret "$SECRET" --auth-file /etc/rstun/users.txt   --relay-ports 49152-50999   --turn-tls-listen 127.0.0.1:5349 --tls-cert /etc/rstun/cert.pem --tls-key /etc/rstun/key.pem   --turn-dtls-listen 127.0.0.1:5350   --turn-tcp-relay --tcp-relay-ports 51000-51099   --cluster-listen 127.0.0.1:34970   --cluster-peer a@127.0.0.1:34970 --cluster-peer b@127.0.0.2:34970   --cluster-instance-id a --cluster-secret "$CLUSTER_SECRET"
 ```
 
 | 项 | 契约 |

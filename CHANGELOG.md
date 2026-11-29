@@ -28,7 +28,7 @@
 - **部署前提**：成员间 `--listen`/TLS/DTLS **端口相同、IP 不同**（靠 IP/netns 区分实例）；
   UDP relay 段可共用（bind 失败自动分区），TCP relay 段必须每实例一段；回程源地址必须稳定
   （每实例独立公网 IP / 共享 VIP + DSR / NAT 型 LB）；成员表**静态**，改成员 = 排空重建。
-- **零变化**：不写 `--cluster-*` 时不建任何任务/监听，行为与 `26.410.107` 逐字节一致
+- **零变化**：不写 `--cluster-listen` 时不建任何任务/监听，行为与 `26.410.107` 逐字节一致
   （`frozen` 3 配置 × 17 请求比对）。
 - **测试**：新增 34 条单测（305 / `--all-features` 314）与 5 个 lab 项
   （`multi-instance-udp`、`-tcp`、`-tcp-relay`、`-tls`、`-dtls`，含跨实例 relay IP 断言）；

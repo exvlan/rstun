@@ -1,0 +1,209 @@
+{{- /*
+`cluster.deployments` 非空时：一个 release 渲染 N 个成员，每个成员一个 Deployment（固定节点、
+hostNetwork、各自的外部 IP）与一个 Service（`externalTrafficPolicy: Local`）。
+`--cluster-peer` 由**同一份列表**推导，结构上不可能出现「成员表不一致」；
+`--cluster-listen` 取该成员自己的 `clusterAddr`（二进制要求「自成员地址逐字等于 --cluster-listen」）。
+
+为什么不用 `replicaCount`: C1 要求每个实例有独立的外部 IP（回程源地址必须稳定），
+Deployment 无法按副本分配节点/IP。这里的成员必须显式给 `node` 与 `listen`。
+*/ -}}
+{{- if .Values.cluster.deployments }}
+{{- if .Values.cluster.enabled }}
+{{- fail "cluster.deployments 与 cluster.enabled 互斥：前者自动渲染每个成员；后者用于「每个成员各装一份 release」" }}
+{{- end }}
+{{- if not .Values.hostNetwork }}
+{{- fail "cluster.deployments 需要 hostNetwork: true —— 成员必须绑各自节点的具体 IP 与 relay 段（N12）" }}
+{{- end }}
+{{- if .Values.rfc5780.enabled }}
+{{- fail "cluster.deployments 多实例暂不支持 rfc5780.enabled（RFC 5780 依赖一个固定的公网主 IP，多成员会互相抢占）" }}
+{{- end }}
+{{- if and .Values.cluster.secret .Values.cluster.existingSecret }}
+{{- fail "cluster.secret 与 cluster.existingSecret 互斥：只能二选一（同名的 env 会覆盖 envFrom，混用会让 Secret 永远不生效）" }}
+{{- end }}
+{{- if not (or .Values.cluster.secret .Values.cluster.existingSecret) }}
+{{- fail "cluster.deployments 需要 cluster.existingSecret（推荐：valueFrom 注入 RSTUN_CLUSTER_SECRET）或 cluster.secret（明文便捷路径，仅本地/测试）—— chart 对所有集群模式强制 secret（比二进制更严）" }}
+{{- end }}
+{{- if and .Values.service.enabled (ne .Values.service.externalTrafficPolicy "Local") }}
+{{- fail "cluster.deployments 多实例必须 service.externalTrafficPolicy=Local（Cluster 策略的 DNAT 会换掉回程源地址）" }}
+{{- end }}
+{{- $prefix := include "rstun.fullname" . }}
+{{- $maxIdLen := sub 63 (add (len $prefix) 1) }}
+{{- if lt $maxIdLen 1 }}
+{{- fail (printf "资源名前缀 %q 已占满 63 字符，无法再拼成员 id（<prefix>-<id> 超长）—— 请缩短 fullnameOverride / release 名" $prefix) }}
+{{- end }}
+{{- $deps := .Values.cluster.deployments }}
+{{- $ids := dict }}
+{{- $nodes := dict }}
+{{- $listenHosts := list }}
+{{- $clusterAddrs := list }}
+{{- $listenPorts := list }}
+{{- $tlsPorts := list }}
+{{- $dtlsPorts := list }}
+{{- $tlsCount := 0 }}
+{{- $dtlsCount := 0 }}
+{{- $tcpRanges := list }}
+{{- $udpRanges := dict }}
+{{- range $m := $deps }}
+{{- if not $m.id }}
+{{- fail "cluster.deployments 的每一项都需要 id" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $m.id) }}
+{{- fail (printf "成员 id %q 只能是小写字母/数字/连字符，且首尾不能是连字符（它会进资源名）" $m.id) }}
+{{- end }}
+{{- if gt (len $m.id) $maxIdLen }}
+{{- fail (printf "成员 id %q 太长：%s-%s 超过 63 字符（id 最多 %d 个字符）" $m.id $prefix $m.id $maxIdLen) }}
+{{- end }}
+{{- if hasKey $ids $m.id }}
+{{- fail (printf "cluster.deployments 的 id 重复：%s" $m.id) }}
+{{- end }}
+{{- $_ := set $ids $m.id true }}
+{{- if not $m.node }}
+{{- fail (printf "成员 %s 需要 node（hostNetwork 多实例必须按节点固定）" $m.id) }}
+{{- end }}
+{{- if hasKey $nodes $m.node }}
+{{- fail (printf "成员 %s 与其它成员共用节点 %s —— hostNetwork 下会抢 3478/relay 端口，每成员必须独占一个节点" $m.id $m.node) }}
+{{- end }}
+{{- $_ := set $nodes $m.node true }}
+{{- if not $m.listen }}
+{{- fail (printf "成员 %s 需要 listen（具体 IP:port；IP 必须与其它成员不同）" $m.id) }}
+{{- end }}
+{{- include "rstun.requireAddr" (dict "value" $m.listen "what" (printf "成员 %s 的 listen" $m.id)) }}
+{{- $listenHosts = append $listenHosts (include "rstun.addrHost" $m.listen) }}
+{{- $listenPorts = append $listenPorts (include "rstun.dec" (include "rstun.addrPort" $m.listen)) }}
+{{- if not $m.clusterAddr }}
+{{- fail (printf "成员 %s 需要 clusterAddr（本实例的内部地址 host:port，会同时作为 --cluster-listen 与自己的 --cluster-peer）" $m.id) }}
+{{- end }}
+{{- include "rstun.requireAddr" (dict "value" $m.clusterAddr "what" (printf "成员 %s 的 clusterAddr" $m.id)) }}
+{{- $clusterAddrs = append $clusterAddrs $m.clusterAddr }}
+{{- if not $m.relayPorts }}
+{{- fail (printf "成员 %s 需要 relayPorts（lo-hi）" $m.id) }}
+{{- end }}
+{{- $relay := include "rstun.portRange" (dict "value" $m.relayPorts "what" (printf "成员 %s 的 relayPorts" $m.id)) }}
+{{- $relayParts := splitList " " $relay }}
+{{- $_ := set $udpRanges $m.id (dict "lo" (int (index $relayParts 0)) "hi" (int (index $relayParts 1))) }}
+{{- if $m.tcpRelayPorts }}
+{{- $tcp := include "rstun.portRange" (dict "value" $m.tcpRelayPorts "what" (printf "成员 %s 的 tcpRelayPorts" $m.id)) }}
+{{- $tcpParts := splitList " " $tcp }}
+{{- $tcpRanges = append $tcpRanges (dict "id" $m.id "lo" (int (index $tcpParts 0)) "hi" (int (index $tcpParts 1))) }}
+{{- end }}
+{{- if $m.tlsListen }}
+{{- include "rstun.requireAddr" (dict "value" $m.tlsListen "what" (printf "成员 %s 的 tlsListen" $m.id)) }}
+{{- $tlsPorts = append $tlsPorts (include "rstun.addrPort" $m.tlsListen) }}
+{{- $tlsCount = add1 $tlsCount }}
+{{- end }}
+{{- if $m.dtlsListen }}
+{{- include "rstun.requireAddr" (dict "value" $m.dtlsListen "what" (printf "成员 %s 的 dtlsListen" $m.id)) }}
+{{- $dtlsPorts = append $dtlsPorts (include "rstun.addrPort" $m.dtlsListen) }}
+{{- $dtlsCount = add1 $dtlsCount }}
+{{- end }}
+{{- end }}
+{{- $count := len $deps }}
+{{- if ne (len (uniq $listenHosts)) $count }}
+{{- fail "cluster.deployments 里有两个成员的 listen IP 相同 —— 每实例必须独立 IP（hostNetwork 下还要独占节点）" }}
+{{- end }}
+{{- if ne (len (uniq $clusterAddrs)) $count }}
+{{- fail "cluster.deployments 里有两个成员的 clusterAddr 相同 —— 每实例的内部地址（--cluster-listen）必须独立" }}
+{{- end }}
+{{- $firstPort := index $listenPorts 0 }}
+{{- range $i, $port := $listenPorts }}
+{{- if ne $port $firstPort }}
+{{- $bad := index $deps $i }}
+{{- fail (printf "成员 %s 的 listen 端口 %s 与首个成员的 %s 不同 —— 多实例要求端口相同、IP 不同" $bad.id $port $firstPort) }}
+{{- end }}
+{{- end }}
+{{- if and (gt $tlsCount 0) (ne $tlsCount $count) }}
+{{- fail "tlsListen 必须所有成员都写或都不写 —— HELLO 会逐成员比对 TLS 端口，缺一个就拒绝启动" }}
+{{- end }}
+{{- if gt (len (uniq $tlsPorts)) 1 }}
+{{- fail "各成员的 tlsListen 端口必须一致（多实例要求端口相同、IP 不同）" }}
+{{- end }}
+{{- if and (gt $dtlsCount 0) (ne $dtlsCount $count) }}
+{{- fail "dtlsListen 必须所有成员都写或都不写 —— HELLO 会逐成员比对 DTLS 端口，缺一个就拒绝启动" }}
+{{- end }}
+{{- if gt (len (uniq $dtlsPorts)) 1 }}
+{{- fail "各成员的 dtlsListen 端口必须一致（多实例要求端口相同、IP 不同）" }}
+{{- end }}
+{{- range $i, $a := $tcpRanges }}
+{{- range $j, $b := $tcpRanges }}
+{{- if and (lt $i $j) (le (get $a "lo") (get $b "hi")) (le (get $b "lo") (get $a "hi")) }}
+{{- fail (printf "成员 %s 与 %s 的 tcpRelayPorts 重叠（%d-%d vs %d-%d）—— TCP relay 段必须每实例独占（SO_REUSEPORT 会让两个实例抢同一个 peer）" (get $a "id") (get $b "id") (get $a "lo") (get $a "hi") (get $b "lo") (get $b "hi")) }}
+{{- end }}
+{{- end }}
+{{- $udp := get $udpRanges (get $a "id") }}
+{{- if and (le (get $a "lo") (get $udp "hi")) (le (get $udp "lo") (get $a "hi")) }}
+{{- fail (printf "成员 %s 的 tcpRelayPorts %d-%d 与自己的 relayPorts %d-%d 重叠 —— 二进制会拒绝启动" (get $a "id") (get $a "lo") (get $a "hi") (get $udp "lo") (get $udp "hi")) }}
+{{- end }}
+{{- end }}
+{{- range $m := $deps }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rstun.fullname" $ }}-{{ $m.id }}
+  labels:
+    {{- include "rstun.labels" $ | nindent 4 }}
+    rstun.io/member: {{ $m.id }}
+spec:
+  strategy:
+    type: Recreate
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "rstun.selectorLabels" $ | nindent 6 }}
+      rstun.io/member: {{ $m.id }}
+  template:
+    metadata:
+      labels:
+        {{- include "rstun.selectorLabels" $ | nindent 8 }}
+        rstun.io/member: {{ $m.id }}
+      {{- with $.Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+{{ include "rstun.podSpec" (dict "root" $ "member" $m) | trim | indent 6 }}
+{{- if $.Values.service.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rstun.fullname" $ }}-{{ $m.id }}
+  labels:
+    {{- include "rstun.labels" $ | nindent 4 }}
+    rstun.io/member: {{ $m.id }}
+spec:
+  type: {{ $.Values.service.type }}
+  {{- if ne $.Values.service.type "ClusterIP" }}
+  # 回程必须保持客户端发往的地址：Local 让节点保留真实源/目的。
+  externalTrafficPolicy: {{ $.Values.service.externalTrafficPolicy }}
+  {{- end }}
+  selector:
+    {{- include "rstun.selectorLabels" $ | nindent 4 }}
+    rstun.io/member: {{ $m.id }}
+  ports:
+    {{- $port := splitList ":" $m.listen | last }}
+    - name: stun-udp
+      port: {{ $.Values.service.port }}
+      targetPort: {{ include "rstun.dec" $port }}
+      protocol: UDP
+    {{- if $.Values.listen.tcp }}
+    - name: stun-tcp
+      port: {{ $.Values.service.port }}
+      targetPort: {{ include "rstun.dec" $port }}
+      protocol: TCP
+    {{- end }}
+    {{- if $m.tlsListen }}
+    - name: turn-tls
+      port: {{ include "rstun.dec" (splitList ":" $m.tlsListen | last) }}
+      targetPort: {{ include "rstun.dec" (splitList ":" $m.tlsListen | last) }}
+      protocol: TCP
+    {{- end }}
+    {{- if $m.dtlsListen }}
+    - name: turn-dtls
+      port: {{ include "rstun.dec" (splitList ":" $m.dtlsListen | last) }}
+      targetPort: {{ include "rstun.dec" (splitList ":" $m.dtlsListen | last) }}
+      protocol: UDP
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

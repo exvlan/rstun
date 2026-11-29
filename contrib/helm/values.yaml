@@ -19,19 +19,79 @@ cluster:
   #   - a@10.0.0.11:34970
   #   - b@10.0.0.12:34970
   members: []
-  # 本实例 id（多成员时建议显式写；缺省由 --cluster-listen 派生）。
+  # 本实例 id：`cluster.enabled=true` 时**必填**，且必须出现在 `cluster.members` 里。
+  # 模板用它在 members 里找到「自己那条」，并据此推导 `--cluster-listen`
+  # （二进制要求自成员地址逐字等于 `--cluster-listen`）。
   instanceId: ""
-  # 集群内部监听（TCP 控制/回推 + 同端口 UDP 数据面）。
-  listen: "0.0.0.0:34970"
-  # 内部帧 HMAC 密钥。通配/公网 listen 时**必须**提供（模板期也会校验）。
-  # 注意：它最终以 env 形式出现在 Pod spec 里；生产请用 Secret + 既有 `env` 机制注入，
-  # 不要把长期密钥明文写进 values 仓库。
+  # **已弃用 / 仅作显式覆盖**：`--cluster-listen` 默认由 `cluster.members` 里本实例的地址推导。
+  # 只有你确实要写死时才填，且必须与成员表里自己那条**逐字相同**，否则模板期 fail。
+  # 必须是本实例自己的**具体 IP**（不能是 0.0.0.0 / ::）。
+  # 集群内回程地址必须稳定：每实例独立 IP，或共享 VIP + DSR。
+  listen: ""
+  # 集群内部帧 HMAC。**集群模式必须二选一**（chart 比二进制更严：二进制只对公网/通配强制）：
+  #   existingSecret 非空（推荐）→ 用 valueFrom.secretKeyRef 注入 RSTUN_CLUSTER_SECRET，
+  #                    密钥不进 values / args / `kubectl describe` 的明文；
+  #   secret 非空（明文便捷路径，仅本地/测试）→ 渲染 `env: RSTUN_CLUSTER_SECRET=<value>`。
+  # 两者**同时给会模板期 fail**（同名 env 会盖掉 envFrom，混用时 Secret 永远不生效）。
   secret: ""
-  # RFC 6062 的 TCP relay 段（每实例必须不同，且与 `--relay-ports` 不重叠）。
+  existingSecret: ""
+  # existingSecret 里的 key 名（默认就是二进制认的变量名）。
+  existingSecretKey: "RSTUN_CLUSTER_SECRET"
+  # RFC 6062 的 TCP relay 段（**可选**：只有启用 `--turn-tcp-relay` 才需要）。
+  # 每实例必须不同，且与本实例的 relayPorts / 其它成员都不重叠（二进制启动校验兜底）。
   tcpRelayPorts: ""
+  # 另法：**一次渲染 N 个成员**（与上面的 enabled 互斥；`replicaCount` 仍为 1）。
+  # 每个成员必须给：
+  #   node         hostNetwork 固定节点（每成员独占一个节点）
+  #   listen       具体 IP:port（IP 两两不同、端口全组成相同；拒绝 0.0.0.0 / 主机名）
+  #   clusterAddr  本实例内部地址，会同时作为 --cluster-listen 与自己的 --cluster-peer
+  #   relayPorts   UDP relay 段（lo-hi）
+  #   tcpRelayPorts 可选；写了就与其它成员、以及本成员的 relayPorts 都不重叠
+  # 模板期还会校验：id 唯一且长度受 63 字符限制、tlsListen/dtlsListen 端口全组一致、
+  # service.externalTrafficPolicy=Local、hostNetwork=true、与 rfc5780 互斥。
+  # `--cluster-peer` 由本列表推导，成员表不可能写不一致。
+  #
+  # 例（注意 `--turn` 等 TURN 参数不在 chart 字段里，用 extraArgs 传；见文件底部）：
+  #   deployments:
+  #     - id: a
+  #       node: node-a
+  #       listen: 10.0.0.11:3478
+  #       clusterAddr: 10.0.0.11:34970
+  #       relayPorts: 49152-50999
+  #       tcpRelayPorts: 51000-51099
+  #       tlsListen: 10.0.0.11:5349      # 可选；写了就全组都要写且端口一致
+  #       dtlsListen: 10.0.0.11:5350     # 可选；同上
+  #     - id: b
+  #       node: node-b
+  #       listen: 10.0.0.12:3478
+  #       clusterAddr: 10.0.0.12:34970
+  #       relayPorts: 49152-50999
+  #       tcpRelayPorts: 51100-51199
+  # 配套 extraArgs（TURN 必需；用了 tcpRelayPorts 就必须给 --turn-tcp-relay）。
+  # 「能直接跑」的字面量写法（把 change-me 换掉）：
+  #   extraArgs:
+  #     - --turn
+  #     - --realm=example.org
+  #     - --auth-secret=change-me
+  #     - --auth-user=turnuser
+  #     - --auth-pass=change-me
+  #     - --turn-tcp-relay
+  #
+  # 生产：认证材料用 envFrom 挂 Secret 提供 RSTUN_AUTH_SECRET / RSTUN_AUTH_USER / RSTUN_AUTH_PASS，
+  # args 里**只留** `--turn --realm=...`；集群密钥**不要**塞进 envFrom —— 用 cluster.existingSecret
+  # （渲染成 env.valueFrom，而 K8s 里 env 优先于 envFrom，同名 key 会被忽略）。
+  # 关键语义：`RSTUN_*` 只在同名 flag **没有**出现在命令行时才生效（CLI 优先）；
+  # args 里再写 `--auth-secret` 会让 env/Secret 被静默忽略。
+  #   extraArgs: [--turn, --realm=example.org]
+  #   envFrom: [{secretRef: {name: rstun-auth}}]
+  # chart 目前**不支持 volumes**：`--auth-file` / TLS 证书文件需要自定义镜像或后续加 volumes。
+  # 镜像注意：默认 tag 26.410.107 **不认识 `--cluster-*`**；集群示例需要 26.410.108+
+  # 或自行构建 main。
+  deployments: []
 
 image:
   repository: ghcr.io/exvlan/rstun
+  # 26.410.107 是当前发版；`--cluster-*` 从 26.410.108 起才有 —— 多实例请用 .108+ 或自行构建 main。
   tag: "26.410.107"
   pullPolicy: IfNotPresent
 
@@ -82,6 +142,14 @@ extraArgs: []
 # 额外的环境变量（`RSTUN_*` 就写这里）。
 env: {}
   # RUST_LOG: info
+# 从 Secret/ConfigMap 批量注入环境变量（`kubectl create secret generic rstun-auth ...` 后挂上）。
+# 认证/集群材料推荐用它：Secret 里放 `RSTUN_AUTH_SECRET` / `RSTUN_AUTH_USER` / `RSTUN_AUTH_PASS`
+# （或 `RSTUN_CLUSTER_SECRET`）；args 里不要再写同名 flag（CLI 优先，会静默忽略 env）。
+# 注意：`cluster.existingSecret` 是**单独**的 valueFrom 通道，与这里的 envFrom 二选一即可，
+# 两者同时挂同一个变量会冲突。
+envFrom: []
+#  - secretRef:
+#      name: rstun-auth
 
 service:
   enabled: true

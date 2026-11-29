@@ -42,6 +42,9 @@
 - **每个实例的 `--listen` / TLS / DTLS 端口必须相同**，实例靠 **IP（或 netns）** 区分；
   同一实例上的多个监听地址也必须共用端口（启动时 `HELLO` 校验，端口不一致直接拒绝启动）。
 - `--cluster-peer` 在**每个实例**上写同一份完整成员表；`--cluster-secret` 相同。
+- **`--cluster-listen` 必须写本实例自己的具体地址**，并逐字等于成员表里自己那条
+  （`--cluster-peer a@10.0.0.11:34970` ⇒ `--cluster-listen 10.0.0.11:34970`）。
+  写 `0.0.0.0` 会被二进制拒绝启动（自成员地址不匹配），而且它也不是可被对端拨号的目标地址。
 - **UDP relay 段可共用**（第二个进程 bind 失败会自动跳过）；**TCP relay 段必须分片**：
   集群 + `--turn-tcp-relay` 时 `--tcp-relay-ports` 必填，且与 `--relay-ports` 及其它成员不重叠。
 - 客户端发往的地址在回程必须保持稳定：**每实例独立公网 IP**、或 **共享 VIP + DSR**、
@@ -52,7 +55,8 @@
 k8s 示例：[`k8s/multi-instance.yaml`](./k8s/multi-instance.yaml)。Docker 用两个容器、各自不同的
 `--listen` IP（或 host 网络下的不同宿主 IP）加同一份 `--cluster-peer`；Helm 为每个实例单独
 `helm install` 一份，并用 `--set cluster.enabled=true --set cluster.members={...} --set cluster.instanceId=<id>`
-把它接进集群（`replicaCount` 必须保持 1，模板会拒绝 >1）。
+把它接进集群（`--cluster-listen` 由成员表里自己那条推导，不要写 `0.0.0.0`；`replicaCount` 必须保持 1，
+模板会拒绝 >1）。
 
 ## 包管理器（只发 lean）
 
@@ -163,14 +167,95 @@ helm install rstun contrib/helm \
 多实例请为每个成员各 `helm install` 一份（或直接用 `k8s/multi-instance.yaml`）：
 
 ```bash
+# 集群内部帧密钥：推荐用 Secret（key 名默认 RSTUN_CLUSTER_SECRET）。
+kubectl create secret generic rstun-cluster --from-literal=RSTUN_CLUSTER_SECRET=change-me
+
 # 成员 a（另一个成员 b 用同样的 cluster.members + 不同的 instanceId / IP）
+# --cluster-listen 由 members 里自己那条推导（a@10.0.0.11:34970），不要写 0.0.0.0。
+# 凭据先用字面量占位，示例可直接渲染/启动；生产写法见本节末尾。
 helm install rstun-a contrib/helm \
   --set listen.addresses[0]=10.0.0.11:3478 \
   --set cluster.enabled=true \
   --set cluster.instanceId=a \
-  --set cluster.secret="$CLUSTER_SECRET" \
-  --set 'cluster.members={a@10.0.0.11:34970,b@10.0.0.12:34970}'
+  --set cluster.existingSecret=rstun-cluster \
+  --set 'cluster.members={a@10.0.0.11:34970,b@10.0.0.12:34970}' \
+  --set 'extraArgs={--turn,--realm=example.org,--auth-secret=change-me,--auth-user=turnuser,--auth-pass=change-me}'
 ```
+
+或者**一个 release 渲染 N 个成员**（`cluster.deployments`，与 `cluster.enabled` 互斥）：
+每个成员固定节点、独立外部 IP（`listen` 必须是具体 IP）、同端口，`--cluster-listen` 取各自的
+`clusterAddr`，`--cluster-peer` 由列表推导，成员表不可能写错。
+模板期会拒绝：重复 id、`listen` 端口不一致或 IP 重复、`clusterAddr` 重复、通配/主机名 `listen`、
+`tcpRelayPorts` 重叠（含与本成员 `relayPorts` 重叠；`tcpRelayPorts` **可选**，只在启用
+`--turn-tcp-relay` 时才需要）、`tlsListen`/`dtlsListen` 只写了一部分或端口不一致、
+缺 `node`/`clusterAddr`/`relayPorts`、既没 `cluster.secret` 也没 `cluster.existingSecret`、
+非 `hostNetwork`、`rfc5780.enabled`、`service.externalTrafficPolicy != Local`；
+`fullname-id` 超过 63 字符也会失败。
+
+```bash
+helm template rstun contrib/helm -f members.yaml   # 渲染出 N 个 Deployment + N 个 Service
+helm install rstun contrib/helm -f members.yaml
+```
+
+```yaml
+# members.yaml（节选，能直接渲染/启动；把 change-me 换掉）
+cluster:
+  existingSecret: rstun-cluster   # key 默认 RSTUN_CLUSTER_SECRET
+  deployments:
+    - id: a
+      node: node-a
+      listen: 10.0.0.11:3478
+      clusterAddr: 10.0.0.11:34970   # 同时是 --cluster-listen 与自己的 --cluster-peer
+      relayPorts: 49152-50999
+      tcpRelayPorts: 51000-51099
+    - id: b
+      node: node-b
+      listen: 10.0.0.12:3478
+      clusterAddr: 10.0.0.12:34970
+      relayPorts: 49152-50999
+      tcpRelayPorts: 51100-51199
+
+# TURN 参数与认证不在 chart 字段里，用 extraArgs 传（用了 tcpRelayPorts 就必须给
+# --turn-tcp-relay，二进制强制）：
+extraArgs:
+  - --turn
+  - --realm=example.org
+  - --auth-secret=change-me
+  - --auth-user=turnuser
+  - --auth-pass=change-me
+  - --turn-tcp-relay
+```
+
+**生产写法（Secret 注入）**：`RSTUN_AUTH_SECRET` / `RSTUN_AUTH_USER` / `RSTUN_AUTH_PASS` /
+`RSTUN_REALM` 都是受支持的变量，但 `RSTUN_*` **只在同名 flag 没有出现在命令行时**才生效
+（CLI 优先）。所以用 Secret 时，args 里要**去掉** `--auth-secret/--auth-user/--auth-pass`：
+
+```bash
+kubectl create secret generic rstun-auth \
+  --from-literal=RSTUN_AUTH_SECRET=... \
+  --from-literal=RSTUN_AUTH_USER=... \
+  --from-literal=RSTUN_AUTH_PASS=...
+```
+
+```yaml
+extraArgs:
+  - --turn
+  - --realm=example.org          # realm 也可以走 RSTUN_REALM
+envFrom:
+  - secretRef:
+      name: rstun-auth
+# 集群内部帧密钥走 cluster.existingSecret（上面），不要再用 envFrom 塞 RSTUN_CLUSTER_SECRET，
+# 也不要同时给 cluster.secret（模板期会 fail）。
+```
+
+**示例可运行性注意**：
+
+- chart **目前不支持 volumes**：`--auth-file`、`--tls-cert`/`--tls-key` 需要文件挂载，
+  得用自定义镜像或后续加 volumes 支持；多实例示例因此用 `--auth-user`/`--auth-pass`。
+- 默认镜像 tag 是 **`26.410.107`，不认识 `--cluster-*`**；集群示例需要 `26.410.108+`
+  或 `--set image.tag=<main 构建的 tag>`。
+- 模板只校验可用性（自成员地址 == `--cluster-listen`、端口一致、TCP 段不重叠），**不校验
+  地址可达性**：`--cluster-peer` 写错的后果是运行期 `500`，不是模板期失败（见 `turn.md`）。
 
 values 的语义：
 
@@ -184,6 +269,9 @@ values 的语义：
 | `abuse.*` | 限速 / 在途 / 反射防护 / CIDR 名单（默认全关） |
 | `drainTimeoutSeconds` | `--drain-timeout`（默认 5） |
 | `env` | 追加环境变量；`RSTUN_*` 只在没有同名 flag 时生效（模板里 flag 已写全，所以优先用 values） |
+| `envFrom` | 从 Secret/ConfigMap 批量注入环境变量（生产用它放认证材料；`RSTUN_*` 只在没有同名 flag 时生效） |
+| `cluster.existingSecret` / `existingSecretKey` | 集群内部帧 HMAC 的 Secret（推荐；`valueFrom` 注入 `RSTUN_CLUSTER_SECRET`），与 `cluster.secret` 互斥 |
+| `cluster.secret` | 集群内部帧 HMAC 的明文便捷路径（仅本地/测试），与 `cluster.existingSecret` 互斥 |
 | `extraArgs` | 追加命令行参数（最高优先级） |
 
 ## 排障

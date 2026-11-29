@@ -4,10 +4,16 @@
 # Contract (see docs/book/src/turn.md, "多实例"):
 #   * every instance serves the SAME ports (--listen / TLS / DTLS) and is told
 #     apart by IP — here `hostNetwork` on two different nodes;
-#   * --cluster-peer lists the whole member set with those node IPs;
+#   * --cluster-peer lists the whole member set with those node IPs, and
+#     --cluster-listen must be THIS instance's own entry from that list
+#     (`NODE_A:34970` for a) — the binary refuses to start when the self entry
+#     does not match --cluster-listen verbatim;
 #   * UDP relay ranges may be shared (bind failure partitions them), but the
-#     RFC 6062 TCP range must be per-instance and disjoint;
+#     RFC 6062 TCP range must be per-instance and disjoint from --relay-ports;
 #   * the cluster port (34970 here) must be reachable between the nodes.
+#
+# Image: 26.410.107 does NOT understand --cluster-*; use 26.410.108+ or a build
+# of main (the `:latest` tag below must resolve to one of those).
 #
 # Replace NODE_A / NODE_B with the two node IPs (or use a headless Service and
 # stable pod IPs). The clients must send their traffic to an address that is
@@ -41,15 +47,17 @@ spec:
             - example.org
             - --auth-secret
             - "$(AUTH_SECRET)"
-            - --auth-file
-            - /etc/rstun/users.txt
+            - --auth-user
+            - "$(TURN_USER)"
+            - --auth-pass
+            - "$(TURN_PASS)"
             - --relay-ports
-            - 49152-65535
+            - 49152-50999
             - --turn-tcp-relay
             - --tcp-relay-ports
             - 51000-51099
             - --cluster-listen
-            - 0.0.0.0:34970
+            - NODE_A:34970
             - --cluster-peer
             - a@NODE_A:34970
             - --cluster-peer
@@ -65,6 +73,10 @@ spec:
               valueFrom: { secretKeyRef: { name: rstun, key: auth-secret } }
             - name: CLUSTER_SECRET
               valueFrom: { secretKeyRef: { name: rstun, key: cluster-secret } }
+            - name: TURN_USER
+              valueFrom: { secretKeyRef: { name: rstun, key: turn-user } }
+            - name: TURN_PASS
+              valueFrom: { secretKeyRef: { name: rstun, key: turn-pass } }
           securityContext:
             runAsNonRoot: true
             readOnlyRootFilesystem: true
@@ -102,15 +114,17 @@ spec:
             - example.org
             - --auth-secret
             - "$(AUTH_SECRET)"
-            - --auth-file
-            - /etc/rstun/users.txt
+            - --auth-user
+            - "$(TURN_USER)"
+            - --auth-pass
+            - "$(TURN_PASS)"
             - --relay-ports
-            - 49152-65535
+            - 49152-50999
             - --turn-tcp-relay
             - --tcp-relay-ports
             - 51100-51199
             - --cluster-listen
-            - 0.0.0.0:34970
+            - NODE_B:34970
             - --cluster-peer
             - a@NODE_A:34970
             - --cluster-peer
@@ -126,6 +140,10 @@ spec:
               valueFrom: { secretKeyRef: { name: rstun, key: auth-secret } }
             - name: CLUSTER_SECRET
               valueFrom: { secretKeyRef: { name: rstun, key: cluster-secret } }
+            - name: TURN_USER
+              valueFrom: { secretKeyRef: { name: rstun, key: turn-user } }
+            - name: TURN_PASS
+              valueFrom: { secretKeyRef: { name: rstun, key: turn-pass } }
           securityContext:
             runAsNonRoot: true
             readOnlyRootFilesystem: true
