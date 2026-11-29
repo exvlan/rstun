@@ -34,6 +34,26 @@
   （`multi-instance-udp`、`-tcp`、`-tcp-relay`、`-tls`、`-dtls`，含跨实例 relay IP 断言）；
   macOS CI 增加 `lo0` 别名（`127.0.0.2`），无别名时相关单测显式 skip 而非失败。
 
+### Helm / 部署
+
+- **多副本误配护栏**：`contrib/helm` 一个 release 只渲染一个实例 —— `replicaCount > 1`、
+  `cluster.enabled` 但 `replicaCount != 1`、缺 `cluster.members`、通配 `--cluster-listen` 缺 secret，
+  全部在**模板期** `fail`（此前改成 2 副本只会让多个 Pod 各自建 allocation，TURN 静默坏掉）。
+  单成员模式的 `--cluster-listen` 由成员表里本实例那条**推导**（二进制要求两者逐字相等）。
+- **一次渲染 N 个成员**：`cluster.deployments` 列表可让一个 release 生成 N 个 Deployment + N 个 Service
+  （每成员固定节点、hostNetwork、具体 IP、全组同端口、各自的 relay/TCP 段），`--cluster-peer`
+  由同一列表推导，成员表结构上不可能写错；模板期校验重复 id、端口不一致、TCP 段区间重叠、
+  同节点、通配/主机名地址、TLS/DTLS 端口不一致等。
+- **集群密钥**：新增 `cluster.existingSecret` / `existingSecretKey`（`valueFrom.secretKeyRef` 注入
+  `RSTUN_CLUSTER_SECRET`），与明文 `cluster.secret` 互斥、二者必居其一；`envFrom` 只承担
+  `RSTUN_AUTH_*`（`env` 优先于 `envFrom`，同名 key 会被忽略）。
+- **CI 覆盖**：新增 `script/ci/check-helm.sh`（54 条断言：lint 4 组 values + 正例渲染不变量 +
+  6 条负例 + IPv6 四正六负）与独立 `helm` job（helm v3.16.4），模板期护栏从此可回归。
+- **修正既有产物**：`contrib/k8s/multi-instance.yaml`（`--cluster-listen 0.0.0.0` 会被二进制拒绝、
+  UDP/TCP relay 段重叠）与 `docs/book/src/turn.md` 的多实例示例（缺 `--relay-ports`、TLS 参数重复）
+  都已改成能真正启动的形态。
+
+### 文档
 ### 文档
 
 - `turn.md` 补 `EVEN-PORT(R=1)` 的容量口径：每个 allocation 会**预留下一个奇数端口 30 秒**
