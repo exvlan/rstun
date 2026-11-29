@@ -1,0 +1,9 @@
+# 测试固件（`helm lint/template -f` 用）不打进 chart 包；CI 直接读工作树里的文件。
+test/
+
+# 常规忽略项
+.git/
+.gitignore
+.DS_Store
+*.tgz
+*.swp

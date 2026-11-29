@@ -56,7 +56,9 @@ find_helm() {
     return 2
   fi
   local candidate
-  for candidate in helm /tmp/opencode/linux-amd64/helm; do
+  # 只查 PATH：脚本要能在任何机器/CI 上复跑，不内置本机路径。
+  # 本地 helm 不在 PATH 时用 `HELM=/path/to/helm bash script/ci/check-helm.sh`。
+  for candidate in helm; do
     # `command -v` 对裸名查 PATH、对绝对路径查可执行位 —— 两种情况都覆盖，
     # 且不会把当前目录下同名的普通文件误当成 helm。
     if command -v "$candidate" >/dev/null 2>&1; then

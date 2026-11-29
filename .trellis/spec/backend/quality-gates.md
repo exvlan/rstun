@@ -26,7 +26,7 @@
 | 覆盖率 | `--ignore-filename-regex` 必须**同时**作用于 lcov 与 `report --summary-only`；CI 非阻塞 + artifact |
 | 定时任务 | 每周 cron + `workflow_dispatch`；action 固定 SHA；`permissions: {contents: read, issues: write}` |
 | `schedule-guard.yml` | 触发 `schedule`（每日 06:00 UTC）+ **`push` 到 `main`** + `workflow_dispatch`（`max_age_days` 默认 8、`dry_run` 默认 false）；`permissions: {contents: read, issues: write, actions: read}`（`actions: read` 是 `gh run list` 必需，缺了会 403）|
-| `check-helm.sh` | chart 模板期护栏回归：① `helm lint --strict` 四组 values；② 正例**渲染结果**断言（不含模板文本）；③ 负例必须非 0 退出**且** stderr 含关键字；④ IPv6 字面量四正六负。`HELM` 环境变量覆盖二进制；`$HELM`→`helm`→`/tmp/opencode/linux-amd64/helm` 都找不到时 **SKIP + exit 0**（显式给了错的 `HELM` 则 exit 2，不静默跳过）|
+| `check-helm.sh` | chart 模板期护栏回归：① `helm lint --strict` 四组 values；② 正例**渲染结果**断言（不含模板文本）；③ 负例必须非 0 退出**且** stderr 含关键字；④ IPv6 字面量四正六负。`HELM` 环境变量覆盖二进制；`$HELM`→PATH 里的 `helm` 都找不到时 **SKIP + exit 0**（显式给了错的 `HELM` 则 exit 2，不静默跳过；脚本**不内置**任何机器路径）|
 | `ci.yml` 的 `helm` job | 独立作业（不依赖 test 矩阵）；`azure/setup-helm` 钉 **v3.16.4**（本地开发用 v4 → 每次 PR 顺带验证 v3 仍能渲染）；只跑 `bash script/ci/check-helm.sh` |
 | 守卫判据 | 只认 `event=schedule` 的运行；`age > max_age_days` 或 **0 次运行** → stale。手动 `workflow_dispatch` **不计入**（它产生的 run 不是 schedule）|
 
