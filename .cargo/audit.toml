@@ -22,4 +22,21 @@ ignore = [
   #   2. full 构建里只有显式给 `--turn-dtls-listen` 才执行到该代码；
   #   3. 每次发版前重跑 `cargo audit`，上游一旦有兼容版本立刻升级并删掉这条。
   "RUSTSEC-2026-0387",
+  # curve25519-dalek 4.1.3：AVX-512 后端的标量乘算术缺陷（RUSTSEC-2026-0620，2026-11-29）。
+  # 唯一可达路径是 DTLS：`--turn-dtls-listen` → webrtc-dtls 0.12 → x25519-dalek 2 →
+  # curve25519-dalek 4.1.3。上游修复版是 >=5.1.0，而 webrtc-dtls 0.12（最新）仍锁
+  # `x25519-dalek ^2`，没有兼容升级路径。
+  #
+  # 豁免依据（公告原文）：
+  #   1. 公告写明「x-only multiplication used in `x25519-dalek` is unaffected」——
+  #      我们只经 x25519-dalek 使用它，没有 Edwards / Ristretto 标量乘；
+  #   2. 公告写明 4.0.0–4.1.3 的 AVX-512 后端需要 **nightly** 编译 + CPU 支持
+  #      `avx512ifma`/`avx512vl`；本项目钉 stable 1.95（`rust-toolchain.toml`），走 serial/simd；
+  #   3. lean（默认）构建不含该依赖；full 也只有显式 `--turn-dtls-listen` 才走到 DTLS。
+  #
+  # 任一前提变化就删掉本条并升级：
+  #   * 工具链改 nightly，或构建加 `-C target-cpu=native` / `target_feature=+avx512*`；
+  #   * 我们或依赖开始用 ed25519 / Ristretto 标量乘；
+  #   * webrtc-dtls 放开 `x25519-dalek ^3` / `curve25519-dalek >= 5.1`。
+  "RUSTSEC-2026-0620",
 ]

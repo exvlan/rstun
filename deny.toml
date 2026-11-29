@@ -14,8 +14,8 @@ all-features = true
 
 [advisories]
 version = 2
-# 与 `.cargo/audit.toml` 的 ignore 保持同一份（RUSTSEC-2026-0387 的处置写在那里）。
-ignore = ["RUSTSEC-2026-0387"]
+# 与 `.cargo/audit.toml` 的 ignore 保持同一份（两条的处置依据都写在那里）。
+ignore = ["RUSTSEC-2026-0387", "RUSTSEC-2026-0620"]
 # unmaintained 类公告**不在 deny 里判**（`none` = 不检查这一族），口径交给 `cargo audit`：
 # 它把 unmaintained 记为 warning、不影响退出码（bincode / pin-utils / rustls-pemfile 三条）。
 # 若在 deny 里按 deny 处理，本地 `cargo deny check` 会与 CI 的 `cargo audit` 结论相反。
