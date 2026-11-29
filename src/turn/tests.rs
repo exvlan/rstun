@@ -3305,9 +3305,11 @@ fn shared_loopback_port() -> u16 {
         let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe bind");
         let port = probe.local_addr().expect("probe addr").port();
         drop(probe);
-        let first = std::net::UdpSocket::bind(("127.0.0.1", port));
-        let second = std::net::UdpSocket::bind(("127.0.0.2", port));
-        if first.is_ok() && second.is_ok() {
+        let dual_free = ["127.0.0.1", "127.0.0.2"].iter().all(|ip| {
+            std::net::UdpSocket::bind((*ip, port)).is_ok()
+                && std::net::TcpListener::bind((*ip, port)).is_ok()
+        });
+        if dual_free {
             return port;
         }
     }
@@ -3341,6 +3343,23 @@ fn test_cluster_config(
     }
 }
 
+/// Bind a test cluster, retrying with a fresh port when the OS hands out one
+/// that only half-binds: `Cluster::bind` takes the port from the TCP listener
+/// and then binds UDP on it, and Windows can refuse the UDP half with
+/// `WSAEACCES` when that port sits in a Hyper-V excluded range.
+async fn bind_test_cluster(
+    config: cluster::Config,
+) -> std::io::Result<(Arc<cluster::Cluster>, tokio::net::TcpListener)> {
+    let mut last = None;
+    for _ in 0..20 {
+        match cluster::Cluster::bind(config.clone()).await {
+            Ok(bound) => return Ok(bound),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no bind attempt")))
+}
+
 async fn start_cluster_pair(config: Config) -> ClusterPair {
     start_cluster_pair_with(config, None).await
 }
@@ -3351,11 +3370,11 @@ async fn start_cluster_pair_with(config: Config, secret: Option<&[u8]>) -> Clust
     let a = start_on(&format!("127.0.0.1:{port}"), config, long_term_auth()).await;
     let b = start_on(&format!("127.0.0.2:{port}"), config, long_term_auth()).await;
     let (cluster_a, listener_a) =
-        cluster::Cluster::bind(test_cluster_config("a", "127.0.0.1:0", secret, port))
+        bind_test_cluster(test_cluster_config("a", "127.0.0.1:0", secret, port))
             .await
             .expect("bind cluster a");
     let (cluster_b, listener_b) =
-        cluster::Cluster::bind(test_cluster_config("b", "127.0.0.2:0", secret, port))
+        bind_test_cluster(test_cluster_config("b", "127.0.0.2:0", secret, port))
             .await
             .expect("bind cluster b");
     let members = vec![
@@ -3424,7 +3443,7 @@ async fn a_cluster_key_ignores_the_server_address() {
 
     let turn = Turn::new(Config::default(), "rstun/test");
     let (cluster, _listener) =
-        cluster::Cluster::bind(test_cluster_config("t", "127.0.0.1:0", None, 3478))
+        bind_test_cluster(test_cluster_config("t", "127.0.0.1:0", None, 3478))
             .await
             .expect("bind");
     turn.set_cluster(cluster);
@@ -3739,11 +3758,11 @@ async fn start_tcp_cluster_pair_each(config_a: Config, config_b: Config) -> TcpC
     let a = start_tcp_on(&format!("127.0.0.1:{port}"), config_a, long_term_auth()).await;
     let b = start_tcp_on(&format!("127.0.0.2:{port}"), config_b, long_term_auth()).await;
     let (cluster_a, listener_a) =
-        cluster::Cluster::bind(tcp_cluster_config("a", "127.0.0.1:0", port, &config_a))
+        bind_test_cluster(tcp_cluster_config("a", "127.0.0.1:0", port, &config_a))
             .await
             .expect("bind cluster a");
     let (cluster_b, listener_b) =
-        cluster::Cluster::bind(tcp_cluster_config("b", "127.0.0.2:0", port, &config_b))
+        bind_test_cluster(tcp_cluster_config("b", "127.0.0.2:0", port, &config_b))
             .await
             .expect("bind cluster b");
     let members = vec![
@@ -3877,11 +3896,11 @@ async fn cluster_hello_rejects_a_different_listen_port() {
     require_cluster_loopback!("cluster_hello_rejects_a_different_listen_port");
     let _serial = cluster_test_lock().lock_owned().await;
     let (cluster_a, listener_a) =
-        cluster::Cluster::bind(test_cluster_config("a", "127.0.0.1:0", None, 3478))
+        bind_test_cluster(test_cluster_config("a", "127.0.0.1:0", None, 3478))
             .await
             .expect("bind a");
     let (cluster_b, listener_b) =
-        cluster::Cluster::bind(test_cluster_config("b", "127.0.0.2:0", None, 3479))
+        bind_test_cluster(test_cluster_config("b", "127.0.0.2:0", None, 3479))
             .await
             .expect("bind b");
     let members = vec![
@@ -4162,10 +4181,10 @@ async fn cluster_hello_rejects_a_member_list_mismatch() {
     require_cluster_loopback!("cluster_hello_rejects_a_member_list_mismatch");
     let _serial = cluster_test_lock().lock_owned().await;
     let (cluster_a, listener_a) =
-        cluster::Cluster::bind(test_cluster_config("a", "127.0.0.1:0", None, 3478))
+        bind_test_cluster(test_cluster_config("a", "127.0.0.1:0", None, 3478))
             .await
             .expect("bind a");
-    let (cluster_b, listener_b) = cluster::Cluster::bind(cluster::Config {
+    let (cluster_b, listener_b) = bind_test_cluster(cluster::Config {
         instance_id: "b".to_string(),
         listen: "127.0.0.2:0".parse().unwrap(),
         peers: vec![cluster::Member {
