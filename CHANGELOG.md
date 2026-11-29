@@ -3,6 +3,43 @@
 版本线**独立于任何宿主项目**：`YY.QMM.Mmpp`（年.季度月.月日+序号），首发 `26.410.100`。
 `rstun-v*` 的 Release tag / 镜像 tag / 资产名都用这里给出的版本号。
 
+## Unreleased
+
+### TURN：多实例（`--cluster-listen`，默认关闭）
+
+- **归属与转发**：N 个实例在**不要求 5 元组粘性**的负载均衡后仍能正确服务 TURN：确定性成员环
+  （FNV-1a + 16 个虚拟点，静态成员表）决定归属，非归属实例把请求转给归属实例执行。
+  `Refresh` / `CreatePermission` / `ChannelBind` / `Connect` 不再回 `437`，`Send` / `ChannelData`
+  不再静默丢弃；同一 5 元组**并发或重传** `Allocate` 只产生一份 allocation（落败者 `437`，
+  同事务 id 重传幂等 `200`）。归属实例不可达 → `500`（不回 `437`、不静默丢）。
+- **数据面**：UDP 由归属实例直接回给客户端；TCP/TLS/DTLS 的 peer→client 字节经**入口实例**的
+  连接写队列回推（`PUSH_CLIENT`），控制连接断开时立即释放归属实例的 allocation 与 relay socket
+  （不等 TTL）。relay 绑定地址按传输类别取归属实例自己的监听地址，同机多 IP 下
+  `XOR-RELAYED-ADDRESS` 仍正确。
+- **RFC 6062 跨实例**：`ConnectionBind` 落在任意实例都能绑定（按 `CONNECTION-ID` 的实例下标路由，
+  绑定后为 `RAW_RELAY` 双向裸字节，半关闭按方向传播、溢出/错误 `ABORT`）；被动模式的
+  `ConnectionAttempt` 回推到控制连接所在实例。
+- **内部协议**：`--cluster-listen` 同端口 **TCP**（请求/响应/回推/裸字节）+ **UDP**（数据面单向）；
+  12 字节帧头 + 可选 HMAC-SHA256；`HELLO v2` 校验 `--listen`/TLS/DTLS 端口、TCP relay 段与**成员表摘要**，
+  任一不一致**启动即拒绝**；通配或公网 `--cluster-listen` 必须配 `--cluster-secret`。
+- **配置**：新增 `--cluster-listen`、`--cluster-peer <id>@<addr>`（可重复）、`--cluster-secret`、
+  `--cluster-instance-id`、`--tcp-relay-ports`（缺省等于 `--relay-ports`；集群 + `--turn-tcp-relay`
+  必填，且与 UDP 段、其它成员的段不重叠）。
+- **部署前提**：成员间 `--listen`/TLS/DTLS **端口相同、IP 不同**（靠 IP/netns 区分实例）；
+  UDP relay 段可共用（bind 失败自动分区），TCP relay 段必须每实例一段；回程源地址必须稳定
+  （每实例独立公网 IP / 共享 VIP + DSR / NAT 型 LB）；成员表**静态**，改成员 = 排空重建。
+- **零变化**：不写 `--cluster-*` 时不建任何任务/监听，行为与 `26.410.107` 逐字节一致
+  （`frozen` 3 配置 × 17 请求比对）。
+- **测试**：新增 34 条单测（305 / `--all-features` 314）与 5 个 lab 项
+  （`multi-instance-udp`、`-tcp`、`-tcp-relay`、`-tls`、`-dtls`，含跨实例 relay IP 断言）；
+  macOS CI 增加 `lo0` 别名（`127.0.0.2`），无别名时相关单测显式 skip 而非失败。
+
+### 文档
+
+- `turn.md` 补 `EVEN-PORT(R=1)` 的容量口径：每个 allocation 会**预留下一个奇数端口 30 秒**
+  （RFC 8656 §7.2），一段 N 个端口在 30 秒窗口内约服务 N/2 个带 `EVEN-PORT` 的分配 ——
+  紧端口段连续分配撞 `508` 属规范行为，不是泄漏。
+
 ## 26.410.107
 
 ### TURN：RFC 6062 被动模式（`ConnectionAttempt`）
