@@ -2217,12 +2217,38 @@ async fn start_tcp_with(config: Config, auth: auth::Auth) -> TcpHarness {
 }
 
 async fn start_tcp_on(bind: &str, config: Config, auth: auth::Auth) -> TcpHarness {
-    let listener = crate::tcp_listener(bind.parse().unwrap()).unwrap();
-    let server = listener.local_addr().unwrap();
     // Production `--turn` always has a UDP `--listen` on the same port; the
     // owner resolves its relay address from that table, so the harness mirrors
-    // it instead of leaving `context.udp` empty.
-    let udp = Arc::new(udp_socket(server).expect("UDP listener on the same port"));
+    // it instead of leaving `context.udp` empty. A wildcard bind asks the OS
+    // for an ephemeral port, and another test's UDP socket may already hold the
+    // number it hands out (macOS answers EADDRINUSE rather than picking
+    // another), so retry with a fresh TCP port instead of failing the suite.
+    let (listener, server, udp) = if bind.ends_with(":0") {
+        let mut last_error = None;
+        let mut bound = None;
+        for _ in 0..50 {
+            let listener = crate::tcp_listener(bind.parse().unwrap()).unwrap();
+            let server = listener.local_addr().unwrap();
+            match udp_socket(server) {
+                Ok(socket) => {
+                    bound = Some((listener, server, Arc::new(socket)));
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        bound.unwrap_or_else(|| {
+            panic!(
+                "UDP listener on the same port as TCP: {}",
+                last_error.expect("at least one attempt")
+            )
+        })
+    } else {
+        let listener = crate::tcp_listener(bind.parse().unwrap()).unwrap();
+        let server = listener.local_addr().unwrap();
+        let socket = udp_socket(server).expect("UDP listener on the same port");
+        (listener, server, Arc::new(socket))
+    };
     let turn = Arc::new(Turn::new(config, "rstun/test"));
     let stats = Arc::new(ServerStats::default());
     stats.set_turn(turn.clone());
