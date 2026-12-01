@@ -108,7 +108,7 @@ jobs:
       #   * 同时把 apt 的 golang-go 从安装列表里去掉：它会把 `/usr/bin/go`（1.22）
       #     留在系统 PATH 里，一旦某个 shell 解析到它，就又会触发 toolchain 下载
       #     —— 版本错配必须只有一种来源。
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.24.x'
           cache: false
