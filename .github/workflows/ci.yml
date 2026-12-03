@@ -113,7 +113,15 @@ jobs:
           if ! command -v cargo-audit >/dev/null 2>&1; then
             cargo install cargo-audit --locked
           fi
-          cargo audit
+          # `cargo audit` 只把「yanked」记为 warning（退出码仍 0），但 Cargo.lock 里钉一个
+          # 已被 crates.io 撤回的版本会让 CI 能过、`cargo install`/下游解析却选到别的版本
+          # （2026-12-03 就经 Dependabot 合进过 sha2 0.11.2）。这里把 yanked 当硬失败。
+          out="$(cargo audit 2>&1)" || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          if grep -q 'Warning:   yanked' <<<"$out"; then
+            echo "::error::Cargo.lock 含已被撤回（yanked）的 crate：用 cargo update -p <crate> --precise <未撤回版本> 修掉"
+            exit 1
+          fi
 
   # 供应链门禁（licenses / bans / sources）。**必需作业**：不是 `continue-on-error`。
   #
