@@ -155,7 +155,7 @@ jobs:
       #   * 同时把 golang-go 从 apt 列表里去掉：它会把 `/usr/bin/go`（1.22）留在
       #     系统 PATH 里，一旦某个 shell 解析到它就又触发下载 —— 版本只能有一个来源。
       # 容器内没有 sudo：setup-go 解压到 runner 的 tool cache（root 可写），不需要 sudo。
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.24.x'
           cache: false
