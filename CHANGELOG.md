@@ -5,10 +5,6 @@
 
 ## Unreleased
 
-（下一版条目写在这里；`release-prep` 会把它收口为版本段。）
-
-## 26.410.108-dev.0
-
 ### TURN：多实例（`--cluster-listen`，默认关闭）
 
 - **归属与转发**：N 个实例在**不要求 5 元组粘性**的负载均衡后仍能正确服务 TURN：确定性成员环
@@ -58,11 +54,22 @@
   都已改成能真正启动的形态。
 
 ### 文档
-### 文档
 
 - `turn.md` 补 `EVEN-PORT(R=1)` 的容量口径：每个 allocation 会**预留下一个奇数端口 30 秒**
   （RFC 8656 §7.2），一段 N 个端口在 30 秒窗口内约服务 N/2 个带 `EVEN-PORT` 的分配 ——
   紧端口段连续分配撞 `508` 属规范行为，不是泄漏。
+### dev.0 之后的修复（正式版独有）
+
+- **安全**：`cargo audit` 新增 `RUSTSEC-2026-0620`（`curve25519-dalek 4.1.3` 的 AVX-512 后端算术缺陷）。
+  评估为**不可达**：公告明确 `x25519-dalek` 使用的 x-only 乘法不受影响，且 4.1.3 启用该后端需要
+  nightly + `avx512ifma`/`avx512vl`，本项目钉 stable 1.95；`webrtc-dtls 0.12`（最新）仍锁
+  `x25519-dalek ^2`，暂无兼容升级路径。已写入 `.cargo/audit.toml` / `deny.toml` 并注明失效条件。
+- **依赖**：`sha2 0.11.3`（避开事后被 crates.io 撤回的 0.11.2）、`pin-project-lite 0.2.19`、
+  `clap 4.6.10`；CI actions 升级（cosign-installer 4.1.4 / setup-rust-toolchain / setup-go 7）。
+- **CI**：`cargo audit` 的 `yanked` 从 warning 改为**硬失败**（锁文件钉撤回版本会让 CI 与
+  `cargo install`/下游解析不一致）。
+- **测试**：nonce 过期用例改用 2s 寿命 + 2.5s 等待（1s 寿命在秒级取整边界上会让续期 nonce
+  出生即过期，Windows CI 必现）。
 
 ## 26.410.107
 
