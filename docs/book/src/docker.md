@@ -7,7 +7,7 @@
 # 发行版镜像（推荐）：版本号与 Release tag 的版本串一致
 docker run -d --name rstun \
   -p 3478:3478/udp -p 3478:3478/tcp \
-  ghcr.io/exvlan/rstun:26.410.108-dev.0 server --tcp
+  ghcr.io/exvlan/rstun:26.410.108 server --tcp
 # 上面这行的 tag 跟随 Cargo.toml 的当前版本：预发布窗口里会是 `-dev.N`。
 # 稳定版请用 `:latest`（或 releases/latest 里的版本串）。
 

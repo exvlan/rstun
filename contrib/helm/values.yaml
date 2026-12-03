@@ -92,7 +92,7 @@ cluster:
 image:
   repository: ghcr.io/exvlan/rstun
   # 26.410.107 是当前发版；`--cluster-*` 从 26.410.108 起才有 —— 多实例请用 .108+ 或自行构建 main。
-  tag: "26.410.108-dev.0"
+  tag: "26.410.108"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
