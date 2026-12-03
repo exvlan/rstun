@@ -1164,7 +1164,11 @@ async fn tcp_transport_relays_and_frames_channel_data() {
 
 #[tokio::test]
 async fn wrong_password_is_401_and_an_expired_nonce_is_438() {
-    // One-second nonce lifetime: the challenge goes stale while we hold it.
+    // Two-second nonce lifetime, and wait longer than that before reusing the
+    // challenge. A one-second lifetime made this test depend on where the
+    // request landed inside the second: the *renewed* nonce could be minted at
+    // the very end of its window and be born expired, which failed as `438`
+    // instead of the expected `200` (seen on Windows CI).
     let auth = auth::Auth::long_term(
         REALM.to_string(),
         b"nonce-secret".to_vec(),
@@ -1172,7 +1176,7 @@ async fn wrong_password_is_401_and_an_expired_nonce_is_438() {
             username: USER.to_string(),
             password: PASS.to_string(),
         }],
-        Duration::from_secs(1),
+        Duration::from_secs(2),
         false,
     );
     let harness = start_with(Config::default(), auth).await;
@@ -1187,7 +1191,7 @@ async fn wrong_password_is_401_and_an_expired_nonce_is_438() {
     let mut client = Client::connect(harness.server).await;
     assert_eq!(error_code(&client.challenge().await), Some(401));
     let stale_nonce = client.nonce.clone();
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     let response = client.allocate().await;
     assert_eq!(error_code(&response), Some(438));
     let renewed = attributes_of(&response)
