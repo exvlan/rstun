@@ -54,6 +54,7 @@
 | 无 root 跑混沌 | 每例 SKIP + 原因；整体 exit 0 但汇总打印 `skipped: N` |
 | 日志目录不可写 | `exit 2` + 明确文案；启动打印 `df -h` 一行 |
 | 定时任务里环境性 SKIP | 仅白名单（`probe/ipv6`、`webrtc-stun/ipv6`）；其它 SKIP 红 |
+| CI 作业被平台 cancelled（`runner_name` 为空、`steps` 为空，约 15 分钟后取消）| 属 GitHub hosted runner 供给失败，**不是代码失败**，不改代码。用 `gh run rerun <id> --failed` 重跑；连续复现再评估 `timeout-minutes` / 重试规程。判据：同提交其余作业全绿（如 2026-12-17 run `50050296489` 仅 `smoke udp+tcp (macos-latest)` 被取消）|
 | fuzz 崩溃 | 用固定 label（`fuzz`）+ `gh issue list --label fuzz --state open` 去重；无则创建 |
 | 守卫检测到 stale | 正常模式 **exit 0**（可见性靠 issue）；只在 `dry_run=true` 时 exit 1（演练断言）|
 | 守卫的 issue 写入失败 | **exit 1**（守卫自己坏了必须可见，不能被当成 OK）|
