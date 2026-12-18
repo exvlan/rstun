@@ -54,3 +54,32 @@ EXVlan 回执（同一 thread）：
   - 停 owner 后向非归属发请求 → `500 Server Error`，日志 `cluster="forward" peer_instance=a`。
 - 生产：暂保持单实例 `26.410.108`（不加 `--cluster-*`，RFC 5780 现状）；生产多实例灰度
   待 EXVlan 定 DNS 多 A / 客户端直连与维护窗口后再约。
+
+## 5. 生产多实例命令行复核（2026-12-18，更正版）
+
+EXVlan 发来更正后的三实例生产命令行（脱敏）：
+- 共同：`--listen <LOCAL_IP>:3478 --tcp --turn --realm exvlan --auth-secret <redacted>
+  --auth-file /etc/rstun/users.txt --relay-ports 40000-40100
+  --turn-tls-listen <LOCAL_IP>:5349 --turn-dtls-listen <LOCAL_IP>:5349
+  --tls-cert /caddy-certs/... --tls-key /etc/rstun/tls/stun.key
+  --turn-bandwidth 1048576 --rate-limit 200 --reflect-ratio 3
+  --max-allocations-per-user 8 --tls-cert-poll 0
+  --health-listen 127.0.0.1:<9101|9102|9103>
+  --cluster-listen <LOCAL_IP>:34970 --cluster-instance-id <a|b|c>
+  --cluster-peer a@10.254.66.5:34970 --cluster-peer b@10.254.66.7:34970
+  --cluster-peer c@10.254.66.8:34970`；`RSTUN_CLUSTER_SECRET` 从 `/etc/rstun/cluster-secret`
+  读入并 export，argv 无值。
+- stun-a：LOCAL_IP=10.254.66.5 + 额外 `--listen-v6 [::]:3478`，health 9101，id=a；
+  stun-b：.7，health 9102，id=b；stun-c：.8，health 9103，id=c；无 `--alt-listen` /
+  `--turn-tcp-relay`。
+
+我方复核要点（已回执）：
+1. 形态符合约束（每实例具体 IP、同端口、同成员表、cluster-listen 等于自己、共享 relay 段）；
+2. `--tls-cert-poll 0` + 3 实例：cert-watch 必须对三个实例都发 SIGHUP，确认各自
+   `reload_total{ok}` 增长、容器未重启；
+3. `--listen-v6 [::]:3478` 仅在 stun-a：STUN IPv6 Binding 可用，但集群转发只传 listen 端口，
+   IPv6 TURN Allocate 落到 B/C 时可能因缺 v6 local 回 440——需确认 IPv6 只用于 STUN；
+4. 配额与指标按实例计：`max-allocations-per-user 8` × 3 = 24 全局；`rate-limit 200` × 3 = 600/s；
+   metrics 需分别抓 9101/9102/9103；auth-file/auth-secret 三实例须一致；
+5. 请求补发上一条（三 A + 四端点 TXT、14:27 CST 已切换、验收与已知限制、回滚备份）摘要——
+   该条正文未进入消息记录（疑似服务重启时丢失）。
