@@ -34,3 +34,23 @@
 - 验收建议：三实例 healthz/日志、跨实例控制面 200、幂等 allocation（同 txn 200 同 relay /
   新 txn 437）、数据面经非归属实例、断连即释放、停实例回 500、TLS/DTLS 跨实例、
   改成员=排空重建。
+
+## 4. 测试环境多实例验收结果（2026-12-18，全部通过）
+
+EXVlan 回执（同一 thread）：
+- 产物：release zip SHA256 与 SHA256SUMS 一致，binary `rstun 26.410.108+5b88fc`。
+- 官方 lab（`--no-build`）：`multi-instance-udp` / `-tcp` / `-tls` / `-dtls` 全绿
+  （udp 5/5 含 15 条跨实例断言、LIFETIME=0 经非归属释放无残留、轮询 LB uclient 0 丢包；
+  tcp 4/4；tls 4/4 `uclient -S -t` 2000/2000；dtls 4/4 `uclient -S` 4000/4000）。
+- 3 实例同机 loopback `127.0.0.11/.12/.13`（listen 34780、TLS/DTLS 35349、cluster 34970，
+  同成员表与 cluster-secret，共享 relay 40000-40100，无 alt-listen / listen-v6 / turn-tcp-relay，
+  每实例仅绑自己 IP，health 各 9100）：
+  - `/healthz` 200（listeners=4）；
+  - 同 5 元组 A Allocate → owner=B；B/C 重传同 txn → 200 同 relay `127.0.0.12:40000`；
+    新 txn → B/C 均 437；Refresh / CreatePermission / ChannelBind 经非归属均 200；
+  - Send 经 C/B、ChannelData 经 B 到达 peer，源地址 = owner relay `127.0.0.12:40000`；
+    peer→client ChannelData 正常；
+  - 经非归属 `Refresh(0)` 后 relay 端口 40000 立即消失，owner 回 437；
+  - 停 owner 后向非归属发请求 → `500 Server Error`，日志 `cluster="forward" peer_instance=a`。
+- 生产：暂保持单实例 `26.410.108`（不加 `--cluster-*`，RFC 5780 现状）；生产多实例灰度
+  待 EXVlan 定 DNS 多 A / 客户端直连与维护窗口后再约。
