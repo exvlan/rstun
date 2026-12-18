@@ -126,6 +126,32 @@
   全零（`::`、`0:0:…:0`）仍按**通配**拒绝。字符集正则（`^[0-9a-fA-F:]+$`）不够：
   `[1:2:3]`、`[::1::2]`、`[:::]` 都能过，要到二进制启动才被拒。
 
+### 5.4 Rust 单测的时序稳定性（2026-12-18 确立）
+
+- **事实**：macOS CI 上 `ops::tests::the_close_drain_is_clamped_by_the_connection_deadline`
+  曾假红（commit `87991f0` 首次 CI；重跑 attempt 2 全绿）：50 ms 的 tokio 定时器在负载下晚醒
+  **~170 ms**，墙钟 `elapsed` 为 220 ms，越过 `HTTP_DRAIN_TIMEOUT`（200 ms）上界。逻辑正确，
+  是 150 ms 余量小于调度抖动；同类隐患另见 `turn` 1s 轮询上限、TLS reload 半写竞态、
+  限流用例 300 ms 观察窗口（commit `d525ec4` / `efe6d51`）。
+- **墙钟上界不得贴边**：断言内部截止时间时，期望值与上界之间至少留 **500 ms** 或 4× 余量；
+  两侧间距不够时，把 budget / deadline 参数化（如 `drain_input_with_budget`），用宽对比
+  （2 s budget vs 50 ms deadline，断言 `< 1 s`）代替紧判（`< HTTP_DRAIN_TIMEOUT`）。
+  放宽上界后必须仍能杀死「忽略 deadline / 去掉 budget」的变异体（保留对侧约束）。
+- **禁止固定短 sleep 等异步**（accept loop、后台任务、状态释放、文件写入）：用轮询 predicate
+  + 总预算（≥2 s，例 `eventually` 200×10 ms）；正常路径命中即返回，耗时不变。
+  现存 1 s 轮询（100×10 ms）统一按 200×10 ms。
+- **真实时间竞态**：让本应更早发生的一方跑在独立 `std::thread`（不受 async runtime 停顿影响），
+  或注入时钟/间隔；不要依赖同一 runtime 内两个定时器的唤醒顺序。不为可避免的测试启用
+  tokio `test-util`（本仓运行期不启用）。
+- **观察窗口与约束解耦**：UDP drain 等固定窗口计数（限流 burst 断言）可把窗口 300 ms → 1 s
+  吸收调度停顿，但 burst 上限等的判据不得随之放宽；扩大窗口不能削弱变异体检出。
+- **到期等待只允许偏晚**：`sleep(寿命 + 余量)`（nonce 2 s 寿命 + 2.5 s 等待）；
+  禁止 `sleep` 恰好等于寿命；秒粒度边界（1 s 寿命）会让续期 nonce 出生即过期。
+- **正向等待取值**：socket 正向等 ≥1 s（turn UDP 1–1.5 s、TCP/跨实例 2 s、主路径 5 s）；
+  negative wait（超时即断言无数据）不会因慢而假红，但不得用来掩盖正向路径的短超时。
+- **断言审计要求**：新增/修改时序断言时，按本节逐条检查，并在 PR/commit 说明中写明
+  余量或变异体反证（例：去 budget 后客户端持续 1.2 s / 连接 deadline 2 s → 断言转红）。
+
 ## 6. Tests Required（断言点）
 
 1. `rstun-load.sh`：未限速 100% 应答且 `dropped=0`；限速组放行 ≈ 理论值且 `rate_limited_ip>0`；放行请求 p99 与未限速同量级。
