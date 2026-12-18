@@ -852,7 +852,15 @@ async fn write_reply(
 /// is parsed — the request was refused, not understood — so the documented
 /// "one request per connection" is preserved.
 async fn drain_input(stream: &mut TcpStream, deadline: tokio::time::Instant) {
-    let drain_deadline = deadline.min(tokio::time::Instant::now() + HTTP_DRAIN_TIMEOUT);
+    drain_input_with_budget(stream, deadline, HTTP_DRAIN_TIMEOUT).await;
+}
+
+async fn drain_input_with_budget(
+    stream: &mut TcpStream,
+    deadline: tokio::time::Instant,
+    budget: Duration,
+) {
+    let drain_deadline = deadline.min(tokio::time::Instant::now() + budget);
     let mut sink = [0_u8; 1024];
     loop {
         match tokio::time::timeout_at(drain_deadline, stream.read(&mut sink)).await {
@@ -1949,7 +1957,7 @@ mod tests {
         for flood in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let address = listener.local_addr().expect("local address");
-            // 600 ms is three times the drain budget: an unbounded drain would
+            // 1.2 s is six times the drain budget: an unbounded drain would
             // still be reading (or waiting) when the assertion runs.
             let client = tokio::spawn(async move {
                 let mut stream = tokio::net::TcpStream::connect(address)
@@ -1957,7 +1965,7 @@ mod tests {
                     .expect("connect");
                 let _ = stream.write_all(b"junk").await;
                 if flood {
-                    for _ in 0..30 {
+                    for _ in 0..60 {
                         if stream.write_all(&[b'!'; 512]).await.is_err() {
                             return;
                         }
@@ -1966,7 +1974,7 @@ mod tests {
                 } else {
                     // Open but silent: the drain must end on its budget, since
                     // it will never see EOF.
-                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
                 }
             });
 
@@ -1985,8 +1993,11 @@ mod tests {
             // Bound the *drain budget* itself, not just the connection deadline:
             // a drain that ignored `HTTP_DRAIN_TIMEOUT` (and only respected the
             // 2 s connection deadline) would slip through with the old assertion.
+            // The +500 ms slack absorbs scheduler stalls (a macOS CI runner once
+            // woke the 50 ms timer 170 ms late) while staying well below the
+            // 1.2 s the client keeps the connection open.
             assert!(
-                elapsed < HTTP_DRAIN_TIMEOUT + std::time::Duration::from_millis(150),
+                elapsed < HTTP_DRAIN_TIMEOUT + Duration::from_millis(500),
                 "flood={flood}: the drain outlived its own budget: {elapsed:?}"
             );
             client.abort();
@@ -2004,19 +2015,24 @@ mod tests {
                 .await
                 .expect("connect");
             let _ = stream.write_all(b"junk").await;
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
         });
 
         let (mut server_stream, _peer) = listener.accept().await.expect("accept");
         let started = std::time::Instant::now();
-        drain_input(
+        // Two seconds of drain budget against a 50 ms connection deadline: the
+        // gap is wide enough that a late timer wake (macOS CI can delay it by
+        // >150 ms) cannot make a clamped drain look like one that ignored the
+        // deadline. The 1 s bound still rejects the 2 s unclamped wait.
+        drain_input_with_budget(
             &mut server_stream,
             tokio::time::Instant::now() + Duration::from_millis(50),
+            Duration::from_secs(2),
         )
         .await;
         let elapsed = started.elapsed();
         assert!(
-            elapsed < HTTP_DRAIN_TIMEOUT,
+            elapsed < Duration::from_secs(1),
             "the connection deadline must clamp the drain: {elapsed:?}"
         );
         client.abort();

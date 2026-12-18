@@ -101,13 +101,16 @@ SIGTERM → 标记 draining（/healthz 503 draining）
 ## 6. Tests Required（断言点）
 
 1. 慢速客户端（每 1.5s 1 字节）在 ≈2s 内被关闭。
-   **排空预算本身的断言**必须用 `HTTP_DRAIN_TIMEOUT + 150ms` 作上界（不是 2s）：
-   用 2s 时，把 200ms 上限去掉的变异体也能通过。
+   **排空预算本身的断言**必须用 `HTTP_DRAIN_TIMEOUT + 500ms` 作上界
+   （客户端持续 1.2s，仍远小于 2s 连接 deadline）：
+   用 2s 时，把 200ms 上限去掉的变异体也能通过；留 500ms 余量是为了吸收调度抖动
+   （macOS CI 曾观察到 50ms 定时器晚醒 ~170ms 导致假红，commit `87991f0` 首次 CI）。
 2. `--health-max-connections 4` + 10 条空转连接 → 多数 503，fd 不增长；`/healthz` 仍 200。
 3. 头长 8192 → 200；8193 → 400。
    3a. 两种拒绝路径后面再跟垃圾字节：客户端仍必须读到**完整**的 503 / 400（不是 `ECONNRESET`）。
    3b. 排空有界：客户端持续发字节或在排空期间保持静默（永不 EOF）时，服务端仍在 `HTTP_DRAIN_TIMEOUT` 内结束阅读；
-   连接 deadline 更小时以 deadline 为准。
+   连接 deadline 更小时以 deadline 为准（该死循环用例用显式 2s budget vs 50ms deadline 对比，断言
+   `< 1s`，避免定时器晚醒把「被夹住」误判成「忽略 deadline」）。
 4. `RSTUN_VERBOSE=1` 与 `--verbose` 的 DEBUG 行数一致（0 vs 1 对照）。
 5. `RSTUN_LISTEN` 生效且被 `--listen` 覆盖；空值视为未设置；非法值失败并指明来源。
 6. drain：在途完成、超时仍 exit 0、二次 SIGTERM 立即退出、sweeper 不拖慢退出。
