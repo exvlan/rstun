@@ -109,3 +109,6 @@ RFC 5780（`--alt-listen` / CHANGE-REQUEST）不在本提案范围，同意按�
 - 文档：`docs/book/src/turn.md`（A 形态部署前提改为入口回推、HELLO v3 升级提示）、
   `.trellis/spec/backend/turn.md`（5c 协议/UDP 入口回推/C1/测试点）、`CHANGELOG.md` `Unreleased`。
 - 约束保持：不新增指标名、无持久化入口会话表、单实例 `frozen` 与 TLS/DTLS/TCP/RFC 6062 路径不变。
+- 发布：随 **`26.410.109`** 正式发布（tag `rstun-v26.410.109`，镜像 digest
+  `sha256:f16690d7d7dec28efa7025172a1981fcf18024bf90aba78e82a4836bbcdeeb6f`，
+  `post-release-verify` 14/14）；`HELLO_VERSION=3` 与 `.108` 集群不兼容，升级需三实例同时切换。
