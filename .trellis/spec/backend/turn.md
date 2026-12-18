@@ -241,8 +241,11 @@ RFC 6062 出站（`cluster_raw_relay_binds_and_carries_bytes_both_ways`）与被
 （`cluster_passive_attempt_is_pushed_to_the_entry`）；B2（`concurrent_allocate_for_one_five_tuple_yields_one_allocation`，120 轮双 200=0）；B3（`cluster_hello_rejects_a_member_list_mismatch`）；B4（`a_wildcard_cluster_listener_needs_a_secret`、`a_push_client_from_the_wrong_instance_is_dropped`）；S1（`owner_local_resolves_each_transport_listener` + lab `multi-instance-tls-relay-ip`）；N2（`a_full_raw_relay_queue_aborts_the_session`、`a_full_owner_raw_queue_aborts_the_relay`）；lab `multi-instance-{udp,tcp,tcp-relay,tls,dtls}`。
 
 **已知部署前提（C1）**：`turnutils_uclient` 的 UDP socket 是 `connect` 过的（`ss -uanp` 显示 `ESTAB`），
-只接受来自它发送目标的响应。因此「客户端 → 共享 VIP」的部署必须让回程源地址稳定：每实例独立公网 IP
-（客户端直接发往该实例）、DSR（源地址仍是 VIP），或 NAT 型 LB 转发回程。探针（未 `connect`）覆盖
+只接受来自它发送目标的响应。**明文 UDP TURN** 的 peer→client 由 owner 用自己的监听/relay IP 直接发出，
+所以「客户端直连某入口 IP 但 owner 是另一 IP」时 connected UDP 客户端会丢回程（2026-12-18 EXVlan 生产
+三 EIP A 形态实测；仅 STUN 不受影响，因为 STUN 在入口直接应答）。明文 UDP TURN 跨实例要求回程源地址
+稳定：共享 VIP + DSR（源地址仍是 VIP）、回程经 NAT 型 LB，或客户端接受 owner 源地址/直连 owner；
+TLS/DTLS/TCP 经入口连接 `PUSH_CLIENT` 回推（源 = 入口），不受此限。探针（未 `connect`）覆盖
 owner 直发路径；lab 的假 LB 覆盖 NAT 形态。
 
 ## 6. Wrong vs Correct

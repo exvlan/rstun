@@ -83,3 +83,28 @@ EXVlan 发来更正后的三实例生产命令行（脱敏）：
    metrics 需分别抓 9101/9102/9103；auth-file/auth-secret 三实例须一致；
 5. 请求补发上一条（三 A + 四端点 TXT、14:27 CST 已切换、验收与已知限制、回滚备份）摘要——
    该条正文未进入消息记录（疑似服务重启时丢失）。
+
+## 6. 生产三实例切换完成（2026-12-18 14:27 CST）
+
+EXVlan 回执（thread `t_mxsja7yj_7awl`）：
+- 切换：sips `/root/deploy`，仅重建 exvlan Pod（std-x 未动）；未再等窗口，测试验收通过后按排期切。
+- DNS：三 A `43.98.203.136 / 8.219.211.50 / 8.219.215.202`（均非代理）；TXT 四端点
+  `43.98.203.136:3478 8.219.211.50:3478 8.219.215.202:3478 [240b:4000:19:2b42:7eae:64d:e459:d730]:3478`；
+  `AAAA .730` 未变；客户端无需改造（Exvlan 只消费 STUN/DNS 多 A）。
+- 配置：三实例绑定 .5/.7/.8；同 `--cluster-peer` 与 34970；`RSTUN_CLUSTER_SECRET` 经 0600 文件 + env；
+  `--alt-listen`/RFC 5780 已按约束去掉；`--listen-v6 [::]:3478` 仅 stun-a 保留；无 `--turn-tcp-relay`；
+  health 9101/9102/9103。
+  （注：回执摘要里的 `--listen-port`/`--relay-port`、重复 `--listen` 无端口、`--cluster-listen a@...`
+  是笔误；实际 deploy.yaml 以更正版为准，已回执要求核对。）
+- 验收：healthz 6/4/4 监听；三实例日志 `TURN multi-instance ownership enabled` 且成员表一致；
+  生产私网集群探针 failures=0（跨入口 Allocate 幂等同 relay、437/Refresh/Permission/ChannelBind/
+  Send/ChannelData/peer 回包/立即释放、dead-owner 500 与恢复）；外部三 EIP STUN UDP/TCP、
+  IPv6 .730 UDP/TCP、TLS1.3/DTLS1.2 握手 Verify OK；cert-watch 三目标 SIGHUP 热载成功
+  （StartedAt/RestartCount 不变），watchdog 21/21。
+- **已确认限制（用户决定保留三实例）**：A 形态明文 UDP TURN 跨实例时 owner 直接以自身 IP 回程，
+  入口≠owner 的 connected UDP 客户端会丢回程（DTLS/TLS 正常，走入口 `PUSH_CLIENT`）；
+  RFC 5780 CHANGE-REQUEST 不可保留。Exvlan 仅用 STUN 不受影响。
+  → 已据此修正 `docs/book/src/turn.md` 与 `.trellis/spec/backend/turn.md` 的部署前提说明。
+- 回滚预案保留：备份在 `/root/deploy/backup/rstun-multi3-20261218-142621-rstun-multi3/`
+  （deploy/compose/cert-watch/watchdog）；回滚 = 去 `--cluster-*` 恢复单实例 `.108` 备份 →
+  仅 `podman play kube --replace` exvlan 文档 → DNS 删两条新 A 并还原 TXT（.136 + AAAA）；未触发回滚。

@@ -189,7 +189,7 @@ rstun server --listen 127.0.0.1:3478 --turn   --realm example.org --auth-secret 
 | `EVEN-PORT` | 第一份 allocation 保留下一个奇数端口；`RESERVATION-TOKEN` 的第二份 allocation 若哈希到别的实例，优先用**同一端口号**（在该实例自己的 relay IP 上），被占用时改用该实例的空闲奇数端口。返回 `508` 会让 coturn `uclient` 直接退出，而跨实例的端口相邻本来就无从保证（客户端从响应读地址）|
 | 端口 | 每实例的 `--listen` / TLS / DTLS **端口相同、IP 不同**；**UDP relay 段可共用**（bind 失败自动分区）；**TCP relay 段必须分片**：`--tcp-relay-ports` 在集群 + `--turn-tcp-relay` 时**必填**，且与 `--relay-ports` 及其它成员的段不重叠（TCP relay listener 用 `SO_REUSEPORT`，重叠会让两个实例抢同一个 peer）|
 | RFC 6062 | 出站 `Connect` 在归属实例；`ConnectionBind` 落到任意实例都按 id 路由到归属实例；被动 `ConnectionAttempt` 经 `PUSH_CLIENT` 回入口；半关闭按方向传播（客户端 EOF 只关 peer 写半边，peer EOF 只关客户端写半边），allocation 删除/错误才关双向 |
-| 部署前提 | 回程源地址必须被客户端接受：每实例独立公网 IP，或共享 VIP + DSR（客户端把请求发到 VIP）。NAT 型 LB（客户端只认 LB 地址）要求 LB 同时转发回程（lab 的假 LB 即此形态）|
+| 部署前提 | 回程源地址必须被客户端接受。**明文 UDP TURN** 的 peer→client 由**归属实例**用自己的监听/relay IP 直接发出：connected UDP 客户端（uclient/WebRTC 等只接受来自其发送目标的响应）在「客户端直连入口 IP ≠ owner IP」时会丢回程；要么客户端能接受 owner 的源地址 / 直连 owner，要么使用共享 VIP + DSR（源地址仍是 VIP）或回程经 NAT 型 LB（lab 的假 LB 即此形态）。TLS/DTLS/TCP 的 peer→client 经入口连接 `PUSH_CLIENT` 回推（源地址 = 入口），STUN Binding 在入口直接应答，均不受此限（2026-12-18 生产 A 形态实测：三 EIP 直连 + 仅 STUN 可用；明文 UDP TURN 跨实例受限）|
 | 默认关闭 | 不写 `--cluster-listen` 时零新任务、零新键，行为与旧版本逐字节一致（`frozen` 3×17）|
 
 > 成员表一致性**只校验 id**（成员数 + 排序 id 摘要）：`--cluster-peer` 的**地址写错/漂移不会 fail-fast**，
