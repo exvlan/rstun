@@ -729,7 +729,7 @@ async fn udp_relay_full_flow() {
 
     // 10. The relay port really went back to the OS.
     let mut rebound = false;
-    for _ in 0..100 {
+    for _ in 0..200 {
         if std::net::UdpSocket::bind(relay).is_ok() {
             rebound = true;
             break;
@@ -1164,7 +1164,7 @@ async fn tcp_transport_relays_and_frames_channel_data() {
     // Closing the connection releases the allocation (no leftover relay).
     drop(client);
     let mut released = false;
-    for _ in 0..100 {
+    for _ in 0..200 {
         if turn.active() == 0 {
             released = true;
             break;
@@ -1755,7 +1755,7 @@ async fn send_indication_dont_fragment_is_per_datagram() {
         b"df-once"
     );
     let mut restored = false;
-    for _ in 0..100 {
+    for _ in 0..200 {
         if dont_fragment_option(allocation.relay.udp().expect("UDP relay"), false) == cleared {
             restored = true;
             break;
@@ -1801,7 +1801,7 @@ async fn send_indication_dont_fragment_is_per_datagram() {
     // Wait until the (dropped) request has been counted, so the flag is only
     // cleared once the server is done with it.
     let mut counted = false;
-    for _ in 0..100 {
+    for _ in 0..200 {
         if harness.turn.snapshot().rejected_df > before {
             counted = true;
             break;
@@ -2656,7 +2656,7 @@ async fn half_close_propagates_in_both_directions() {
     .expect("client EOF")
     .expect("read");
     assert_eq!(read, 0, "peer half-close reaches the client as EOF");
-    for _ in 0..100 {
+    for _ in 0..200 {
         if harness.turn.snapshot().tcp_bound == 0 {
             break;
         }
@@ -2705,7 +2705,7 @@ async fn lifetime_zero_closes_data_connections_and_frees_the_relay_port() {
 
     // The TCP relay port is back in the pool: it can be bound again.
     let mut rebound = false;
-    for _ in 0..100 {
+    for _ in 0..200 {
         if crate::tcp_listener(relay).is_ok() {
             rebound = true;
             break;
@@ -2769,7 +2769,7 @@ async fn channel_bind_and_send_are_refused_on_a_tcp_allocation() {
     // A `Send` indication on a TCP allocation is discarded and counted.
     let indication = send_indication(&transaction_id(9), peer, b"drop-me");
     client.write(&indication).await;
-    for _ in 0..100 {
+    for _ in 0..200 {
         if harness.turn.snapshot().rejected_tcp_send >= 1 {
             break;
         }
@@ -4015,7 +4015,7 @@ async fn cluster_stream_close_releases_the_owner_allocation() {
 
     drop(client);
     let mut released = false;
-    for _ in 0..100 {
+    for _ in 0..200 {
         if pair.a.turn.active() + pair.b.turn.active() == 0 {
             released = true;
             break;

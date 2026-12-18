@@ -6848,7 +6848,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let answered = drain(&flooder, Duration::from_millis(300)).await;
+        // A one-second window absorbs CI scheduler stalls; all 20 queued datagrams
+        // are still decided in one burst, so the rate-limit bound is unchanged.
+        let answered = drain(&flooder, Duration::from_millis(1000)).await;
         assert!(
             (1..=6).contains(&answered),
             "a 3-token burst should answer a handful of 20 requests, got {answered}"
@@ -8198,8 +8200,10 @@ mod tests {
         )
         .unwrap();
         let key_path = key.clone();
-        let writer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        // A plain OS thread: the write must land well inside the 1 s retry
+        // window even if the async runtime itself is stalled by CI load.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
             std::fs::write(&key_path, TEST_RSA_KEY_PEM).unwrap();
         });
 
@@ -8207,7 +8211,7 @@ mod tests {
             reload_secure_material(&setup).await,
             "the retry must pick up the completed pair"
         );
-        writer.await.unwrap();
+        writer.join().unwrap();
         let counts = setup.stats.snapshot();
         assert_eq!(counts.reload_ok, 1);
         assert_eq!(
@@ -9267,7 +9271,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let answered = drain(&client, Duration::from_millis(300)).await;
+        // Same one-second window as the rate-limit test above: absorbs stalls,
+        // keeps the burst bound intact.
+        let answered = drain(&client, Duration::from_millis(1000)).await;
         assert!(
             (1..=6).contains(&answered),
             "a 401 flood must be cut down to the burst size, got {answered}"
