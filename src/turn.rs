@@ -509,6 +509,14 @@ enum ClientSink {
         peer: String,
         session: u32,
     },
+    /// A plain UDP client lives on another instance (multi-instance return
+    /// path): peer→client datagrams go back over `PUSH_CLIENT_UDP` and the
+    /// entry sends them from its listener socket `local`.
+    UdpRemote {
+        cluster: Arc<Cluster>,
+        entry: String,
+        local: SocketAddr,
+    },
 }
 
 impl std::fmt::Debug for ClientSink {
@@ -517,19 +525,31 @@ impl std::fmt::Debug for ClientSink {
             Self::Udp(_) => f.write_str("Udp"),
             Self::Queue(_) => f.write_str("Queue"),
             Self::Remote { session, .. } => write!(f, "Remote({session})"),
+            Self::UdpRemote { entry, .. } => write!(f, "UdpRemote({entry})"),
         }
     }
 }
 
-/// The entry-side connection a forwarded request came from (multi-instance).
+/// The entry-side client a forwarded request came from (multi-instance).
 ///
-/// The owner stores it in the allocation so [`ClientSink::Remote`] can push
-/// peer→client bytes back to that exact connection, and so `CLIENT_CLOSED`
-/// finds the allocation immediately instead of waiting for the TTL.
+/// The owner stores it in the allocation so the peer→client path can push
+/// bytes back through the entry instead of sending from the owner's own
+/// address: `Stream` targets a connection's writer queue (and lets
+/// `CLIENT_CLOSED` release the allocation immediately); `Udp` targets the
+/// entry's listener socket so the datagram's source address is the entry's.
 #[derive(Debug, Clone)]
-pub(crate) struct RemoteSink {
-    pub peer: String,
-    pub session: u32,
+pub(crate) enum RemoteSink {
+    Stream { peer: String, session: u32 },
+    Udp { peer: String, local: SocketAddr },
+}
+
+impl RemoteSink {
+    fn session(&self) -> u32 {
+        match self {
+            Self::Stream { session, .. } => *session,
+            Self::Udp { .. } => 0,
+        }
+    }
 }
 
 /// One channel binding (RFC 8656 §11).
@@ -1457,7 +1477,7 @@ impl Turn {
             client_transport,
             context,
             sink,
-            remote.map(|remote| remote.session).unwrap_or(0),
+            remote.map(RemoteSink::session).unwrap_or(0),
             remote,
             false,
         )
@@ -1667,8 +1687,7 @@ impl Turn {
         let Some(cluster) = self.cluster.get() else {
             return Decision::Ignore("TURN request without a cluster");
         };
-        let payload =
-            cluster::encode_payload(session, client, transport.into(), local.port(), datagram);
+        let payload = cluster::encode_payload(session, client, transport.into(), local, datagram);
         // Bind the session to this owner before the request is sent: any
         // PUSH_CLIENT/RAW_RELAY for it must come from this instance.
         if session != 0 {
@@ -1714,8 +1733,7 @@ impl Turn {
         let Some(cluster) = self.cluster.get() else {
             return;
         };
-        let payload =
-            cluster::encode_payload(session, client, transport.into(), local.port(), datagram);
+        let payload = cluster::encode_payload(session, client, transport.into(), local, datagram);
         cluster.push_data(owner, &payload).await;
     }
 
@@ -2224,31 +2242,42 @@ impl Turn {
         }
 
         let sink = match transport {
-            ClientTransport::Udp => match context.socket_for(local) {
-                Some(socket) => ClientSink::Udp(socket.clone()),
-                None => {
-                    self.release_port(relay_addr.port(), tcp_relay);
-                    return Decision::Respond(signed_error(
-                        transaction_id,
-                        ALLOCATE_METHOD,
-                        protocol::ERROR_SERVER_ERROR,
-                        "Server Error",
-                        identity,
-                    ));
-                }
-            },
-            ClientTransport::Tcp | ClientTransport::Dtls => match (remote, sink) {
-                (Some(remote), _) => ClientSink::Remote {
+            ClientTransport::Udp => match remote {
+                Some(RemoteSink::Udp { peer, local }) => ClientSink::UdpRemote {
                     cluster: self
                         .cluster
                         .get()
                         .expect("a remote sink only exists with a cluster")
                         .clone(),
-                    peer: remote.peer.clone(),
-                    session: remote.session,
+                    entry: peer.clone(),
+                    local: *local,
+                },
+                _ => match context.socket_for(local) {
+                    Some(socket) => ClientSink::Udp(socket.clone()),
+                    None => {
+                        self.release_port(relay_addr.port(), tcp_relay);
+                        return Decision::Respond(signed_error(
+                            transaction_id,
+                            ALLOCATE_METHOD,
+                            protocol::ERROR_SERVER_ERROR,
+                            "Server Error",
+                            identity,
+                        ));
+                    }
+                },
+            },
+            ClientTransport::Tcp | ClientTransport::Dtls => match (remote, sink) {
+                (Some(RemoteSink::Stream { peer, session }), _) => ClientSink::Remote {
+                    cluster: self
+                        .cluster
+                        .get()
+                        .expect("a remote sink only exists with a cluster")
+                        .clone(),
+                    peer: peer.clone(),
+                    session: *session,
                 },
                 (None, Some(sink)) => ClientSink::Queue(sink.clone()),
-                (None, None) => {
+                (Some(RemoteSink::Udp { .. }), _) | (None, None) => {
                     self.release_port(relay_addr.port(), tcp_relay);
                     return Decision::Respond(signed_error(
                         transaction_id,
@@ -2308,8 +2337,11 @@ impl Turn {
             lifetime: granted,
             client: peer,
             dont_fragment,
-            session: remote.map(|remote| remote.session).unwrap_or(0),
-            session_peer: remote.map(|remote| remote.peer.clone()).unwrap_or_default(),
+            session: remote.map(RemoteSink::session).unwrap_or(0),
+            session_peer: match remote {
+                Some(RemoteSink::Stream { peer, .. }) => peer.clone(),
+                _ => String::new(),
+            },
             df_lock: Mutex::new(()),
             state,
             relay_task,
@@ -3921,6 +3953,15 @@ async fn send_to_client(sink: &ClientSink, payload: Vec<u8>, client: SocketAddr)
         } => cluster
             .member_by_id(peer)
             .is_some_and(|entry| cluster.push_client(&entry, *session, client, payload)),
+        // Multi-instance UDP: the entry sends it from the listener socket the
+        // request arrived on, so the source address is the entry's.
+        ClientSink::UdpRemote {
+            cluster,
+            entry,
+            local,
+        } => cluster
+            .member_by_id(entry)
+            .is_some_and(|entry| cluster.push_client_udp(&entry, client, *local, payload)),
     }
 }
 

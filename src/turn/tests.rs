@@ -165,6 +165,9 @@ struct Client {
     user: String,
     key: Vec<u8>,
     sequence: u8,
+    /// A connected UDP socket only accepts datagrams from `server` (the
+    /// connected-UDP client shape that catches wrong-source return paths).
+    connected: bool,
 }
 
 impl Client {
@@ -183,6 +186,15 @@ impl Client {
             user: USER.to_string(),
             key: auth::long_term_key(KeyAlgorithm::Md5, USER, REALM, PASS),
             sequence: 0,
+            connected: false,
+        }
+    }
+
+    async fn send_frame_to(&self, frame: &[u8], to: SocketAddr) {
+        if self.connected {
+            self.socket.send(frame).await.expect("send");
+        } else {
+            send(&self.socket, frame, to).await;
         }
     }
 
@@ -241,7 +253,7 @@ impl Client {
     async fn challenge(&mut self) -> Vec<u8> {
         let transaction_id = self.next_id();
         let frame = request(ALLOCATE_METHOD, &transaction_id, &self.alloc_attributes());
-        send(&self.socket, &frame, self.server).await;
+        self.send_frame_to(&frame, self.server).await;
         let response = recv(&self.socket, 1000).await.expect("401 challenge");
         for (attr_type, value) in attributes_of(&response) {
             if attr_type == protocol::ATTR_NONCE {
@@ -269,7 +281,7 @@ impl Client {
         attributes.push((protocol::ATTR_REALM, REALM.as_bytes().to_vec()));
         attributes.push((protocol::ATTR_NONCE, self.nonce.as_bytes().to_vec()));
         let frame = self.sign(request(method, transaction_id, &attributes));
-        send(&self.socket, &frame, self.server).await;
+        self.send_frame_to(&frame, self.server).await;
         recv(&self.socket, 1000).await.expect("TURN response")
     }
 
@@ -313,7 +325,7 @@ impl Client {
             &transaction_id,
             &attributes,
         ));
-        send(&self.socket, &frame, self.server).await;
+        self.send_frame_to(&frame, self.server).await;
         recv(&self.socket, 1000).await.expect("CreatePermission")
     }
 }
@@ -3432,7 +3444,7 @@ async fn bind_channel(
     attributes.push((protocol::ATTR_REALM, REALM.as_bytes().to_vec()));
     attributes.push((protocol::ATTR_NONCE, client.nonce.as_bytes().to_vec()));
     let frame = client.sign(request(CHANNEL_BIND_METHOD, &transaction_id, &attributes));
-    send(&client.socket, &frame, server).await;
+    client.send_frame_to(&frame, server).await;
     recv(&client.socket, 1000).await.expect("ChannelBind")
 }
 
@@ -3546,7 +3558,7 @@ async fn cluster_retransmitted_allocate_converges_to_one_allocation() {
 
 /// R2: `Send` and `ChannelData` received by the entry are relayed by the owner
 /// (permission checks and the relay socket stay there), and the peer's reply
-/// comes back from the owner.
+/// comes back through the entry that created the allocation.
 #[tokio::test]
 async fn cluster_send_and_channel_data_are_relayed_from_a_non_owner() {
     require_cluster_loopback!("cluster_send_and_channel_data_are_relayed_from_a_non_owner");
@@ -3593,11 +3605,19 @@ async fn cluster_send_and_channel_data_are_relayed_from_a_non_owner() {
         "ChannelData forwarded by the entry must reach the peer"
     );
 
-    // Peer → client still uses the owner's relay socket and its client sink.
+    // Peer → client still uses the owner's relay socket and its client sink;
+    // the entry that received `Allocate` sends the datagram.
     send(&peer, b"back", relay).await;
-    let frame = recv(&client.socket, 1500)
-        .await
-        .expect("payload from the owner");
+    let mut reply = vec![0_u8; 65535];
+    let (length, source) = tokio::time::timeout(
+        Duration::from_millis(1500),
+        client.socket.recv_from(&mut reply),
+    )
+    .await
+    .expect("payload via the entry")
+    .expect("recv");
+    assert_eq!(source, pair.a.server, "the Allocate entry sends the reply");
+    let frame = &reply[..length];
     assert_eq!(u16::from_be_bytes([frame[0], frame[1]]), channel);
     assert_eq!(&frame[4..], b"back");
 
@@ -3607,6 +3627,123 @@ async fn cluster_send_and_channel_data_are_relayed_from_a_non_owner() {
     assert!(owner_counts.bytes_in >= (b"via-entry-send".len() + b"via-entry-channel".len()) as u64);
     assert!(owner_counts.bytes_out >= b"back".len() as u64);
     assert_eq!(entry.turn.snapshot().bytes_in, 0);
+}
+
+/// Pick an ephemeral UDP client port whose 5-tuple belongs to `owner_id`, then
+/// connect the socket to `entry`. A connected socket only accepts datagrams
+/// whose source is `entry`, so the peer reply proves the return path (and its
+/// source address) really comes from the entry.
+async fn udp_client_for_owner_connected(
+    entry: SocketAddr,
+    owner_id: &str,
+    cluster: &Arc<cluster::Cluster>,
+) -> Client {
+    for _ in 0..256 {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = socket.local_addr().unwrap();
+        let key = cluster::NodeKey::new(local, cluster::TransportClass::Udp, entry);
+        if cluster
+            .owner_for(&key)
+            .is_some_and(|member| member.id == owner_id)
+        {
+            socket.connect(entry).await.expect("connect");
+            return Client {
+                socket,
+                server: entry,
+                nonce: String::new(),
+                user: USER.to_string(),
+                key: auth::long_term_key(KeyAlgorithm::Md5, USER, REALM, PASS),
+                sequence: 0,
+                connected: true,
+            };
+        }
+    }
+    panic!("no ephemeral UDP port mapped to owner {owner_id}");
+}
+
+/// R1: a connected UDP client on the entry (whose allocation lives on the
+/// other instance) receives peer→client bytes from the entry's own listener
+/// socket, not from the owner's address.
+#[tokio::test]
+async fn cluster_udp_reply_returns_via_the_entry_socket() {
+    require_cluster_loopback!("cluster_udp_reply_returns_via_the_entry_socket");
+    let pair = start_cluster_pair(Config::default()).await;
+    let entry = pair.a.server;
+    let owner = &pair.b;
+    let mut client = udp_client_for_owner_connected(entry, "b", &pair.cluster_a).await;
+    client.challenge().await;
+    let allocated = client.allocate().await;
+    assert_eq!(
+        error_code(&allocated),
+        None,
+        "Allocate forwarded to the owner"
+    );
+    let relay = relayed_address(&allocated);
+    assert_eq!(relay.ip(), owner.server.ip(), "the relay is on the owner");
+    assert_eq!(owner.turn.active(), 1);
+    assert_eq!(pair.a.turn.active(), 0);
+
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    assert_eq!(
+        error_code(&client.create_permission(&[peer_addr]).await),
+        None
+    );
+
+    // Client → peer through the connected entry socket.
+    let transaction_id = client.next_id();
+    let indication = send_indication(&transaction_id, peer_addr, b"connected-out");
+    client.send_frame_to(&indication, entry).await;
+    assert_eq!(
+        recv(&peer, 1500).await.as_deref(),
+        Some(&b"connected-out"[..])
+    );
+
+    // Data indication: owner → entry → client, source = entry.
+    send(&peer, b"connected-back", relay).await;
+    let mut buffer = vec![0_u8; 65535];
+    let (length, source) = tokio::time::timeout(
+        Duration::from_millis(1500),
+        client.socket.recv_from(&mut buffer),
+    )
+    .await
+    .expect("Data indication via the entry")
+    .expect("recv");
+    assert_eq!(
+        source, entry,
+        "reply source must be the entry, not the owner"
+    );
+    let message = protocol::parse(&buffer[..length]).expect("Data indication");
+    let data = protocol::attributes(message.body)
+        .find(|attribute| attribute.attr_type == ATTR_DATA)
+        .expect("DATA")
+        .value;
+    assert_eq!(data, b"connected-back");
+
+    // ChannelData: same path.
+    let channel = CHANNEL_MIN + 4;
+    assert_eq!(
+        error_code(&bind_channel(&mut client, entry, channel, peer_addr).await),
+        None
+    );
+    send(&peer, b"connected-channel", relay).await;
+    let (length, source) = tokio::time::timeout(
+        Duration::from_millis(1500),
+        client.socket.recv_from(&mut buffer),
+    )
+    .await
+    .expect("ChannelData via the entry")
+    .expect("recv");
+    assert_eq!(source, entry, "ChannelData source is the entry");
+    assert_eq!(u16::from_be_bytes([buffer[0], buffer[1]]), channel);
+    assert_eq!(&buffer[4..length], b"connected-channel");
+
+    assert_eq!(
+        owner.turn.snapshot().bytes_out,
+        (b"connected-back".len() + b"connected-channel".len()) as u64,
+        "the owner still counts the outbound relayed bytes"
+    );
+    assert_eq!(pair.a.turn.snapshot().bytes_in, 0);
 }
 
 /// R6 / design D7: an unreachable owner is an explicit `500`, not `437` (which

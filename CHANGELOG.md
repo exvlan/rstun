@@ -3,6 +3,28 @@
 版本线**独立于任何宿主项目**：`YY.QMM.Mmpp`（年.季度月.月日+序号），首发 `26.410.100`。
 `rstun-v*` 的 Release tag / 镜像 tag / 资产名都用这里给出的版本号。
 
+## Unreleased
+
+### TURN：多实例明文 UDP TURN 入口回推（`PUSH_CLIENT_UDP`）
+
+- **问题修复**：多实例下明文 UDP TURN 的 peer→client `Data indication` / `ChannelData` 此前由归属
+  实例直接用自己的监听 IP 发出；客户端 connected UDP socket 只接受来自发送目标的响应，因此「直连
+  入口 IP、owner 是另一实例」（A 形态每实例独立公网 IP、无 LB）时丢回程。
+- **入口回推**：归属实例的 `ClientSink::UdpRemote` 把 peer→client 字节经内部控制链路
+  `PUSH_CLIENT_UDP`（`0x0C`）推回**创建该 allocation 的入口**；入口校验发送方 ==
+  `owner_for(NodeKey(client, Udp, entry_local))` 且本进程确实绑定了该入口监听 socket 后，从该 socket
+  `send_to` 客户端（源地址 = 入口）。无持久化入口会话表，不新增指标名。
+- **内部协议（不兼容变更）**：`HELLO_VERSION` 2 → 3；`REQUEST`/`PUSH_DATA` 载荷中的
+  `listen_port(2)` 改为完整 `entry_local` endpoint；新增 `PUSH_CLIENT_UDP` 帧（`client endpoint |
+  entry_local endpoint | bytes`）。**升级注意**：v2 及更早成员在 HELLO 握手即被拒绝
+  （`version N is not supported (expected 3)`），静态成员表需**集群全组同时切换/重启**。
+- **兼容性**：不写集群参数（无 `--cluster-listen`）的单实例路径逐字节不变（`frozen` 3×17 仍通过）；
+  TLS/DTLS/TCP 的 `PUSH_CLIENT`、`dead-owner → 500`、`Refresh(0)` 立即释放、RFC 6062 行为不变。
+- **测试**：新增 `cluster_udp_reply_returns_via_the_entry_socket`（connected UDP 跨入口、断言回程源
+  地址 = 入口，含 `Data indication` 与 `ChannelData`）、入口发送方/未知 socket 丢弃单测、
+  `PUSH_CLIENT_UDP` 帧与 payload 双族往返、HELLO v2/v1 拒绝；lab `multi-instance-udp` 增加 connected
+  UDP 跨入口断言（入口 B、owner A）。
+
 ## 26.410.108
 
 ### TURN：多实例（`--cluster-listen`，默认关闭）

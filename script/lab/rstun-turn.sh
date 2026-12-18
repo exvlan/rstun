@@ -1585,8 +1585,10 @@ run_cleanup() {
 # Two instances on the same port of two loopback addresses (the deployment
 # shape the normalized key assumes). The probe drives the same client socket
 # through both: everything after the first Allocate must be forwarded to the
-# owner and answered as if the client had never moved. A fake round-robin LB
-# then puts a real turnutils_uclient through the same cluster.
+# owner and answered as if the client had never moved. Its connected-UDP step
+# sends from entry B while owner A holds the allocation and asserts the peer
+# reply arrives from B's listener socket. A fake round-robin LB then puts a
+# real turnutils_uclient through the same cluster.
 
 run_multi_instance_udp() {
   local name=multi-instance-udp

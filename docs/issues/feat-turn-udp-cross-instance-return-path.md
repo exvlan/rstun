@@ -1,8 +1,8 @@
 # feat: 多实例 TURN 明文 UDP 的 owner→client 数据面应经入口回推（PUSH_CLIENT）
 
-- **状态**：已复核 · 成立（能力增强，待排期；未实施）
+- **状态**：已实现 · 闭环（2026-12-18；工作区改动，待 rstun owner 复核提交）
 - **范围**：后端（rstun TURN 多实例数据面）
-- **关联**：提出方工作区 `/data/project/exvlan`；跟踪任务 `.trellis/tasks/archive/2026-12/12-18-rstun-prod-multi-instance/`（证据：`research/acceptance-2026-12-18.md`）；对端版本 `26.410.108+5b88fc`（镜像 digest `sha256:8d9cd5797400c7a722e3d9ce9c429f006a2c9f5d49efc0e508192dd691f33ddf`）
+- **关联**：提出方工作区 `/data/project/exvlan`；跟踪任务 `.trellis/tasks/archive/2026-12/12-18-rstun-prod-multi-instance/`（证据：`research/acceptance-2026-12-18.md`）；对端版本 `26.410.108+5b88fc`（镜像 digest `sha256:8d9cd5797400c7a722e3d9ce9c429f006a2c9f5d49efc0e508192dd691f33ddf`）；实施任务 `.trellis/tasks/12-18-turn-udp-return-path/`
 - **日期**：2026-12-18
 
 ## 问题
@@ -88,4 +88,24 @@ TLS/DTLS/TCP 客户端存在入口连接会话，owner 通过 `ClientSink::Remot
    （断言源 IP = 入口）的用例；TCP/TLS/DTLS/RFC 6062 回归不退化。
 
 RFC 5780（`--alt-listen` / CHANGE-REQUEST）不在本提案范围，同意按「拓扑/多 IP 支持后再评估」处理。
-本提案落盘于 rstun 仓 `docs/issues/`（唯一真源，由目标仓 owner 复核提交）；尚无实施任务。
+本提案落盘于 rstun 仓 `docs/issues/`（唯一真源，由目标仓 owner 复核提交）；实施任务见
+`.trellis/tasks/12-18-turn-udp-return-path/`。
+
+## 实施结果（rstun 仓，2026-12-18）
+
+**已实现**（实施任务 `.trellis/tasks/12-18-turn-udp-return-path/`）：
+
+- `src/cluster.rs`：`HELLO_VERSION = 3`；`FrameType::PushClientUdp = 0x0C`；
+  `encode_payload`/`decode_payload` 携带完整 `entry_local` endpoint（替代 `listen_port(2)`）；
+  `Cluster::push_client_udp`、入口 `deliver_push_client_udp`（校验发送方 ==
+  `owner_for(NodeKey(client, Udp, entry_local))` 且 `context.socket_for(entry_local)` 存在，
+  从入口监听 socket `send_to`）；`execute_request` 构造 `RemoteSink::{Stream,Udp}`。
+- `src/turn.rs`：`RemoteSink` 枚举、`ClientSink::UdpRemote`、`Allocate` 对转发 UDP 使用入口回推、
+  `send_to_client` 路由 `push_client_udp`；`forward_request`/`push_to_owner` 传完整本地地址。
+- 测试：`cluster_udp_reply_returns_via_the_entry_socket`（connected UDP 跨入口、Data indication 与
+  ChannelData 均断言源 = 入口）、`a_push_client_udp_from_the_wrong_instance_is_dropped`、
+  `a_push_client_udp_for_an_unknown_entry_socket_is_dropped`、payload/帧双族往返、HELLO v2/v1 拒绝；
+  lab `multi-instance-udp` 探针新增 connected UDP（owner A / 入口 B）断言。
+- 文档：`docs/book/src/turn.md`（A 形态部署前提改为入口回推、HELLO v3 升级提示）、
+  `.trellis/spec/backend/turn.md`（5c 协议/UDP 入口回推/C1/测试点）、`CHANGELOG.md` `Unreleased`。
+- 约束保持：不新增指标名、无持久化入口会话表、单实例 `frozen` 与 TLS/DTLS/TCP/RFC 6062 路径不变。

@@ -79,9 +79,11 @@ fn unknown_types_and_flags_are_refused() {
 fn endpoint_and_payload_round_trip_both_families() {
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 5000);
     let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 6000);
-    for (client, transport, payload) in [
-        (v4, TransportClass::Udp, b"v4".as_slice()),
-        (v6, TransportClass::Tcp, b"v6".as_slice()),
+    let local_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8)), 3478);
+    let local_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3478);
+    for (client, transport, local, payload) in [
+        (v4, TransportClass::Udp, local_v4, b"v4".as_slice()),
+        (v6, TransportClass::Tcp, local_v6, b"v6".as_slice()),
     ] {
         let endpoint = encode_endpoint(client);
         let expected_endpoint = if client.is_ipv4() { 10 } else { 22 };
@@ -90,20 +92,37 @@ fn endpoint_and_payload_round_trip_both_families() {
         assert_eq!(decoded_client, client);
         assert!(rest.is_empty());
 
-        // Full payload: session | endpoint | transport | listen_port | datagram.
-        let encoded = encode_payload(42, client, transport, 3478, payload);
-        let (session, decoded_client, decoded_transport, listen_port, datagram) =
+        // Full payload: session | endpoint | transport | entry_local | datagram.
+        let encoded = encode_payload(42, client, transport, local, payload);
+        let (session, decoded_client, decoded_transport, entry_local, datagram) =
             decode_payload(&encoded).expect("payload must decode");
         assert_eq!(session, 42);
         assert_eq!(decoded_client, client);
         assert_eq!(decoded_transport, transport);
-        assert_eq!(listen_port, 3478);
+        assert_eq!(entry_local, local);
         assert_eq!(datagram, payload);
     }
     // A truncated endpoint/payload is a refusal, never a panic.
     assert!(decode_endpoint(&[0x02, 0, 0, 0, 0, 1]).is_none());
     assert!(decode_endpoint(&[0x03, 0, 0, 0, 0, 1, 0, 0]).is_none());
     assert!(decode_payload(&[0, 0]).is_none());
+}
+
+#[test]
+fn push_client_udp_frames_carry_both_endpoints_and_bytes() {
+    let client: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+    let local: SocketAddr = "203.0.113.7:3478".parse().unwrap();
+    let mut body = encode_endpoint(client);
+    body.extend_from_slice(&encode_endpoint(local));
+    body.extend_from_slice(b"indication-bytes");
+    let bytes = encode_frame(FrameType::PushClientUdp, 0, &body, Some(SECRET));
+    let frame = decode_datagram(&bytes, Some(SECRET)).expect("frame must decode");
+    assert_eq!(frame.kind, FrameType::PushClientUdp);
+    let (decoded_client, rest) = decode_endpoint(&frame.payload).expect("client endpoint");
+    assert_eq!(decoded_client, client);
+    let (decoded_local, datagram) = decode_endpoint(rest).expect("entry local endpoint");
+    assert_eq!(decoded_local, local);
+    assert_eq!(datagram, b"indication-bytes");
 }
 
 /// Design D2/D3: the wildcard address a UDP listener sees and the concrete
@@ -407,6 +426,121 @@ async fn a_push_client_from_the_wrong_instance_is_dropped() {
     assert!(receiver.try_recv().is_err());
 }
 
+async fn start_cluster_with_context(
+    config: Config,
+    context: Arc<ServerContext>,
+) -> (Arc<Cluster>, Arc<crate::turn::Turn>) {
+    let (cluster, listener) = Cluster::bind(config).await.expect("bind");
+    let turn = Arc::new(crate::turn::Turn::new(
+        crate::turn::Config::default(),
+        "rstun/test",
+    ));
+    cluster.start(Arc::downgrade(&turn), context, listener);
+    (cluster, turn)
+}
+
+#[tokio::test]
+async fn a_push_client_udp_from_the_wrong_instance_is_dropped() {
+    let entry_socket = Arc::new(crate::udp_socket("127.0.0.1:0".parse().unwrap()).unwrap());
+    let entry_local = entry_socket.local_addr().unwrap();
+    let context = Arc::new(ServerContext {
+        udp: vec![(entry_local, entry_socket.clone())],
+        ..ServerContext::default()
+    });
+    let (cluster, _turn) =
+        start_cluster_with_context(cluster_config("a", "127.0.0.1:0"), context).await;
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_addr = client.local_addr().unwrap();
+    let mut body = encode_endpoint(client_addr);
+    body.extend_from_slice(&encode_endpoint(entry_local));
+    body.extend_from_slice(b"pushed");
+    let mut writer = Vec::new();
+    cluster
+        .serve_inbound_frame(
+            Frame {
+                kind: FrameType::PushClientUdp,
+                session: 0,
+                payload: body.clone(),
+            },
+            &mut writer,
+            Some("b"),
+        )
+        .await
+        .unwrap();
+    let mut buffer = [0_u8; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), client.recv_from(&mut buffer))
+            .await
+            .is_err(),
+        "a non-owner must not be able to push datagrams through the entry"
+    );
+    cluster
+        .serve_inbound_frame(
+            Frame {
+                kind: FrameType::PushClientUdp,
+                session: 0,
+                payload: body,
+            },
+            &mut writer,
+            Some("a"),
+        )
+        .await
+        .unwrap();
+    let (length, source) =
+        tokio::time::timeout(Duration::from_millis(500), client.recv_from(&mut buffer))
+            .await
+            .expect("pushed datagram")
+            .expect("recv");
+    assert_eq!(
+        source, entry_local,
+        "the entry's listener socket is the source"
+    );
+    assert_eq!(&buffer[..length], b"pushed");
+    cluster.shutdown();
+}
+
+#[tokio::test]
+async fn a_push_client_udp_for_an_unknown_entry_socket_is_dropped() {
+    // A socket on the same loopback IP but different port: bound here, but not
+    // present in `context.udp`. Avoids requiring the `127.0.0.2` alias on macOS.
+    let bound_elsewhere = Arc::new(crate::udp_socket("127.0.0.1:0".parse().unwrap()).unwrap());
+    let unknown_local = bound_elsewhere.local_addr().unwrap();
+    let entry_socket = Arc::new(crate::udp_socket("127.0.0.1:0".parse().unwrap()).unwrap());
+    let entry_local = entry_socket.local_addr().unwrap();
+    let context = Arc::new(ServerContext {
+        udp: vec![(entry_local, entry_socket.clone())],
+        ..ServerContext::default()
+    });
+    let (cluster, _turn) =
+        start_cluster_with_context(cluster_config("a", "127.0.0.1:0"), context).await;
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_addr = client.local_addr().unwrap();
+    let mut body = encode_endpoint(client_addr);
+    body.extend_from_slice(&encode_endpoint(unknown_local));
+    body.extend_from_slice(b"dropped");
+    let mut writer = Vec::new();
+    cluster
+        .serve_inbound_frame(
+            Frame {
+                kind: FrameType::PushClientUdp,
+                session: 0,
+                payload: body,
+            },
+            &mut writer,
+            Some("a"),
+        )
+        .await
+        .unwrap();
+    let mut buffer = [0_u8; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), client.recv_from(&mut buffer))
+            .await
+            .is_err(),
+        "a datagram naming a socket this process does not hold must be dropped"
+    );
+    cluster.shutdown();
+}
+
 /// N2: a full raw-relay queue must not silently truncate the byte stream; the
 /// entry aborts the session instead (the client sees a closed connection).
 #[tokio::test]
@@ -524,7 +658,13 @@ fn a_hello_from_another_protocol_version_is_refused() {
     peer.version = 1;
     let error = check_hello_version(&peer).expect_err("v1 must be refused");
     assert!(
-        error.contains("version 1 is not supported (expected 2)"),
+        error.contains("version 1 is not supported (expected 3)"),
+        "{error}"
+    );
+    peer.version = 2;
+    let error = check_hello_version(&peer).expect_err("v2 must be refused");
+    assert!(
+        error.contains("version 2 is not supported (expected 3)"),
         "{error}"
     );
 }

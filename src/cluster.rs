@@ -114,6 +114,9 @@ pub enum FrameType {
     PushData = 0x03,
     /// Owner → entry: bytes for a stream client's write queue (M2).
     PushClient = 0x04,
+    /// Owner → entry: peer→client datagrams for a forwarded UDP client; the
+    /// entry sends them from its own listener socket.
+    PushClientUdp = 0x0C,
     /// Entry → owner: the client connection is gone (M2).
     ClientClosed = 0x05,
     /// Raw bytes of a bound RFC 6062 data connection (M3).
@@ -144,6 +147,7 @@ impl FrameType {
             0x09 => Self::Hello,
             0x0A => Self::Bound,
             0x0B => Self::RawClosed,
+            0x0C => Self::PushClientUdp,
             _ => return None,
         })
     }
@@ -155,7 +159,7 @@ impl FrameType {
 
 /// Wire version of [`Hello`]. A member speaking another version is refused
 /// instead of being served with mismatched semantics.
-pub const HELLO_VERSION: u8 = 2;
+pub const HELLO_VERSION: u8 = 3;
 
 /// Payload of a [`FrameType::Hello`] frame.
 ///
@@ -592,40 +596,36 @@ fn decode_endpoint(payload: &[u8]) -> Option<(SocketAddr, &[u8])> {
 }
 
 /// Wire form of one `REQUEST` / `PUSH_DATA` payload:
-/// `stream_session(4) | endpoint(10|22) | transport(1) | listen_port(2) |
+/// `stream_session(4) | endpoint(10|22) | transport(1) | entry_local(10|22) |
 /// datagram`.
 ///
 /// `stream_session` is the entry-side client connection (0 for UDP): the owner
 /// uses it to push peer→client bytes back through `PUSH_CLIENT` and to release
-/// the allocation on `CLIENT_CLOSED`.
+/// the allocation on `CLIENT_CLOSED`. `entry_local` is the entry's listener
+/// socket: a UDP owner sends peer→client datagrams back through it so their
+/// source address is the entry's.
 pub(crate) fn encode_payload(
     stream_session: u32,
     client: SocketAddr,
     transport: TransportClass,
-    listen_port: u16,
+    entry_local: SocketAddr,
     datagram: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(36 + datagram.len());
+    let mut out = Vec::with_capacity(46 + datagram.len());
     out.extend_from_slice(&stream_session.to_be_bytes());
     out.extend_from_slice(&encode_endpoint(client));
     out.push(transport.as_byte());
-    out.extend_from_slice(&listen_port.to_be_bytes());
+    out.extend_from_slice(&encode_endpoint(entry_local));
     out.extend_from_slice(datagram);
     out
 }
 
-fn decode_payload(payload: &[u8]) -> Option<(u32, SocketAddr, TransportClass, u16, &[u8])> {
+fn decode_payload(payload: &[u8]) -> Option<(u32, SocketAddr, TransportClass, SocketAddr, &[u8])> {
     let stream_session = u32::from_be_bytes(payload.get(..4)?.try_into().ok()?);
     let (client, rest) = decode_endpoint(payload.get(4..)?)?;
     let transport = TransportClass::from_byte(*rest.first()?)?;
-    let listen_port = u16::from_be_bytes([*rest.get(1)?, *rest.get(2)?]);
-    Some((
-        stream_session,
-        client,
-        transport,
-        listen_port,
-        rest.get(3..)?,
-    ))
+    let (entry_local, datagram) = decode_endpoint(rest.get(1..)?)?;
+    Some((stream_session, client, transport, entry_local, datagram))
 }
 
 fn decode_push_client(payload: &[u8]) -> Option<Vec<u8>> {
@@ -1431,6 +1431,21 @@ impl Cluster {
         self.send_sync(owner_entry, FrameType::PushClient, session, &body)
     }
 
+    /// Owner → entry: peer→client datagrams for a plain UDP client that
+    /// reached this owner through `entry`'s listener socket `local`.
+    pub fn push_client_udp(
+        self: &Arc<Self>,
+        owner_entry: &Member,
+        client: SocketAddr,
+        local: SocketAddr,
+        payload: Vec<u8>,
+    ) -> bool {
+        let mut body = encode_endpoint(client);
+        body.extend_from_slice(&encode_endpoint(local));
+        body.extend_from_slice(&payload);
+        self.send_sync(owner_entry, FrameType::PushClientUdp, 0, &body)
+    }
+
     /// Entry → owner: this client connection is gone; release its allocation.
     pub fn client_closed(self: &Arc<Self>, owner: &Member, session: u32) {
         self.send_sync(owner, FrameType::ClientClosed, session, &[]);
@@ -1681,6 +1696,7 @@ impl Cluster {
             FrameType::PushClient => {
                 self.deliver_push_client(peer_id, frame.session, &frame.payload)
             }
+            FrameType::PushClientUdp => self.deliver_push_client_udp(peer_id, &frame.payload).await,
             FrameType::ClientClosed => {
                 if let Some(peer) = peer_id {
                     self.execute_client_closed(peer, frame.session);
@@ -1917,21 +1933,35 @@ impl Cluster {
     // -- owner-side execution --------------------------------------------
 
     async fn execute_request(self: &Arc<Self>, payload: &[u8], peer_id: Option<&str>) -> Reply {
-        let Some((session, client, transport, listen_port, datagram)) = decode_payload(payload)
+        let Some((session, client, transport, entry_local, datagram)) = decode_payload(payload)
         else {
             return Reply::Response(Vec::new());
         };
         let Some((turn, context)) = self.run_time() else {
             return Reply::Response(Vec::new());
         };
-        let Some(peer_id) = (session == 0).then_some("").or(peer_id) else {
-            return Reply::Response(Vec::new());
+        let peer_id = if session == 0 {
+            peer_id.unwrap_or("")
+        } else {
+            let Some(peer_id) = peer_id else {
+                return Reply::Response(Vec::new());
+            };
+            peer_id
         };
-        let remote = (session != 0).then(|| crate::turn::RemoteSink {
-            peer: peer_id.to_string(),
-            session,
-        });
-        let local = owner_local(&self.config, &context, transport.into(), listen_port);
+        let remote = if session != 0 {
+            Some(crate::turn::RemoteSink::Stream {
+                peer: peer_id.to_string(),
+                session,
+            })
+        } else if transport == TransportClass::Udp && !peer_id.is_empty() {
+            Some(crate::turn::RemoteSink::Udp {
+                peer: peer_id.to_string(),
+                local: entry_local,
+            })
+        } else {
+            None
+        };
+        let local = owner_local(&self.config, &context, transport.into(), entry_local.port());
         match turn
             .handle_as_owner(
                 datagram,
@@ -1963,14 +1993,14 @@ impl Cluster {
     }
 
     async fn execute_push(&self, payload: &[u8]) {
-        let Some((session, client, transport, listen_port, datagram)) = decode_payload(payload)
+        let Some((session, client, transport, entry_local, datagram)) = decode_payload(payload)
         else {
             return;
         };
         let Some((turn, context)) = self.run_time() else {
             return;
         };
-        let local = owner_local(&self.config, &context, transport.into(), listen_port);
+        let local = owner_local(&self.config, &context, transport.into(), entry_local.port());
         let _ = turn
             .handle_as_owner(
                 datagram,
@@ -2066,6 +2096,58 @@ impl Cluster {
             let _ = entry.writer.try_send(bytes);
         } else {
             tracing::debug!(session, "rstun: TURN PUSH_CLIENT for an unknown session");
+        }
+    }
+
+    /// Entry side: send one owner-pushed peer→client datagram from the exact
+    /// listener socket that received the client's request. Stateless: the
+    /// frame names both endpoints and the sender must be this key's owner.
+    async fn deliver_push_client_udp(&self, peer: Option<&str>, payload: &[u8]) {
+        let Some(peer) = peer else {
+            tracing::warn!("rstun: TURN PUSH_CLIENT_UDP without a HELLO identity");
+            return;
+        };
+        let Some((client, rest)) = decode_endpoint(payload) else {
+            return;
+        };
+        let Some((entry_local, bytes)) = decode_endpoint(rest) else {
+            return;
+        };
+        let key = NodeKey::new(client, TransportClass::Udp, entry_local);
+        let Some(owner) = self.owner_for(&key) else {
+            tracing::warn!(from = %peer, "rstun: TURN PUSH_CLIENT_UDP without a member list");
+            return;
+        };
+        if owner.id != peer {
+            tracing::warn!(
+                from = %peer,
+                owner = %owner.id,
+                %client,
+                %entry_local,
+                "rstun: TURN PUSH_CLIENT_UDP from an instance that does not own the client"
+            );
+            return;
+        }
+        let Some((_, context)) = self.run_time() else {
+            return;
+        };
+        let Some(socket) = context.socket_for(entry_local).cloned() else {
+            tracing::debug!(
+                from = %peer,
+                %client,
+                %entry_local,
+                "rstun: TURN PUSH_CLIENT_UDP for an unknown entry socket"
+            );
+            return;
+        };
+        if let Err(error) = socket.send_to(bytes, client).await {
+            tracing::debug!(
+                from = %peer,
+                %client,
+                %entry_local,
+                %error,
+                "rstun: TURN PUSH_CLIENT_UDP send failed"
+            );
         }
     }
 

@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/turn.md", "reason": "多实例 TURN 协议/归属/部署前提契约；本次新增 UDP 入口回推必须同步"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "测试/lab/CI 门禁与 check-docs 口径"}
+{"file": "docs/issues/feat-turn-udp-cross-instance-return-path.md", "reason": "EXVlan 提案与复核结论（需求与验收来源）"}
+{"file": "docs/book/src/turn.md", "reason": "行为单一真源文档：多实例章节需同步"}

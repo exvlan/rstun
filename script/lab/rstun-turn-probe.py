@@ -110,6 +110,8 @@ class Probe:
         self.show_relay = args.show_relay
         self.socket = socket.socket(self.af, socket.SOCK_DGRAM)
         self.socket.settimeout(args.timeout)
+        self.connected = False
+        self.prefix = ""
         self.nonce = ""
         self.sequence = 0
         self.failures = 0
@@ -198,8 +200,14 @@ class Probe:
         frame = self._encode(method, CLASS_REQUEST, transaction, attributes)
         return self._seal(frame) if authenticate else frame
 
+    def _send(self, frame: bytes) -> None:
+        if self.connected:
+            self.socket.send(frame)
+        else:
+            self.socket.sendto(frame, self.server)
+
     def exchange(self, frame: bytes) -> bytes:
-        self.socket.sendto(frame, self.server)
+        self._send(frame)
         reply, _ = self.socket.recvfrom(65535)
         return reply
 
@@ -269,6 +277,7 @@ class Probe:
     # -- assertions ------------------------------------------------------
 
     def check(self, name: str, condition: bool, detail: str = "") -> None:
+        name = f"{self.prefix}{name}"
         if condition:
             print(f"ok: {name}" + (f" {detail}" if detail else ""))
         else:
@@ -288,7 +297,7 @@ class Probe:
                 self._attribute(ATTR_EVEN_PORT, b"\x80"),
             ],
         )
-        self.socket.sendto(frame, self.server)
+        self._send(frame)
         reply, _ = self.socket.recvfrom(65535)
         msg_type, attributes, _ = self._parse(reply, transaction)
         code = self._error_code(attributes)
@@ -436,7 +445,7 @@ class Probe:
                 self._attribute(ATTR_NONCE, self.nonce.encode()),
             ],
         )
-        self.socket.sendto(self._seal(frame), self.server)
+        self._send(self._seal(frame))
         reply, received_transaction = self._recv()
         _, attributes, _ = self._parse(reply, received_transaction)
         self.check(
@@ -459,7 +468,7 @@ class Probe:
                 self._attribute(ATTR_NONCE, self.nonce.encode()),
             ],
         )
-        self.socket.sendto(self._seal(frame), self.server)
+        self._send(self._seal(frame))
         reply, received_transaction = self._recv()
         _, attributes, _ = self._parse(reply, received_transaction)
         self.check(
@@ -483,18 +492,20 @@ class Probe:
                 self._attribute(ATTR_DATA, payload),
             ],
         )
-        self.socket.sendto(frame, self.server)
+        self._send(frame)
 
     def send_channel_data(self, payload: bytes) -> None:
         frame = struct.pack("!HH", CHANNEL, len(payload)) + payload
-        self.socket.sendto(frame, self.server)
+        self._send(frame)
 
     def recv_indication(self) -> tuple[bytes | None, str | None]:
         """Return `(data, kind)` of the next Data indication or ChannelData."""
         try:
-            reply, _ = self.socket.recvfrom(65535)
+            reply, source = self.socket.recvfrom(65535)
         except socket.timeout:
             return None, None
+        if self.connected and source != self.server:
+            return None, f"wrong-source={source}"
         first = reply[0]
         if first & 0xC0 == 0x40:  # ChannelData
             return reply[4:], "ChannelData"
@@ -1249,6 +1260,44 @@ def canonical_relay(probe: Probe) -> None:
     peer.close()
 
 
+def _fnv1a(data: bytes) -> int:
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value ^= byte
+        value = (value * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def _cluster_owner(
+    client_ip: str, client_port: int, listen_port: int, ids: tuple[str, ...]
+) -> str:
+    """Mirror rstun's member ring (`src/cluster.rs`) for test port selection."""
+    points = []
+    for member_id in sorted(ids):
+        for replica in range(16):
+            raw = member_id.encode() + b"#" + struct.pack("!I", replica)
+            points.append((_fnv1a(raw), member_id))
+    points.sort()
+    if ":" in client_ip:
+        address = socket.inet_pton(socket.AF_INET6, client_ip)
+        family = b"\x06"
+    else:
+        address = socket.inet_aton(client_ip)
+        family = b"\x04"
+    raw_key = (
+        family
+        + address
+        + struct.pack("!H", client_port)
+        + b"\x00"
+        + struct.pack("!H", listen_port)
+    )
+    target = _fnv1a(raw_key)
+    for point, member_id in points:
+        if point >= target:
+            return member_id
+    return points[0][1]
+
+
 def canonical_multi_instance(probe: Probe, server_b: tuple[str, int]) -> None:
     """Cross-instance ownership: the same 5-tuple driven through two instances.
 
@@ -1321,7 +1370,8 @@ def canonical_multi_instance(probe: Probe, server_b: tuple[str, int]) -> None:
         f"bytes={len(received) if received else 0}",
     )
 
-    # 7. Peer → relay → client is answered by the owner instance.
+    # 7. Peer → relay → client is delivered through the entry instance that
+    #    created the allocation.
     peer.sendto(b"multi-back", relayed)
     data, kind = probe.recv_indication()
     probe.check(
@@ -1340,6 +1390,84 @@ def canonical_multi_instance(probe: Probe, server_b: tuple[str, int]) -> None:
         [probe._attribute(ATTR_LIFETIME, struct.pack("!I", 300))],
         437,
     )
+
+    # 9. Connected UDP client on entry B whose allocation lives on owner A:
+    #    peer→client must arrive from B's listener socket (a connected socket
+    #    accepts only that source, so the old owner-direct path times out).
+    listener_port = server_b[1]
+    connected = None
+    for _ in range(256):
+        candidate = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        candidate.bind(("127.0.0.1", 0))
+        source_port = candidate.getsockname()[1]
+        if (
+            _cluster_owner("127.0.0.1", source_port, listener_port, ("a", "b"))
+            == "a"
+        ):
+            candidate.settimeout(probe.timeout)
+            candidate.connect(server_b)
+            connected = candidate
+            break
+        candidate.close()
+    probe.check(
+        "multi-connected-port",
+        connected is not None,
+        "owner=a entry=b" if connected is not None else "no port owned by a",
+    )
+    if connected is None:
+        return
+    probe.socket.close()
+    probe.socket = connected
+    probe.connected = True
+    probe.server = server_b
+    probe.nonce = ""
+    probe.prefix = "connected-"
+    probe.challenge()
+    relayed = probe.allocate()
+    if relayed is None:
+        return
+    peer = socket.socket(probe.af, socket.SOCK_DGRAM)
+    peer.bind(probe.bind)
+    peer.settimeout(1.0)
+    peer_address = peer.getsockname()
+    probe.create_permission(peer_address)
+    probe.send_to_peer(peer_address, b"connected-out")
+    try:
+        received = peer.recvfrom(65535)[0]
+    except socket.timeout:
+        received = None
+    probe.check(
+        "out-via-entry",
+        received == b"connected-out",
+        f"bytes={len(received) if received else 0}",
+    )
+    peer.sendto(b"connected-indication", relayed)
+    data, kind = probe.recv_indication()
+    probe.check(
+        "data-indication-via-entry",
+        data == b"connected-indication",
+        f"kind={kind} bytes={len(data) if data else 0}",
+    )
+    probe.channel_bind(peer_address)
+    probe.send_channel_data(b"connected-channel-out")
+    try:
+        received = peer.recvfrom(65535)[0]
+    except socket.timeout:
+        received = None
+    probe.check(
+        "channel-out-via-entry",
+        received == b"connected-channel-out",
+        f"bytes={len(received) if received else 0}",
+    )
+    peer.sendto(b"connected-channel-back", relayed)
+    data, kind = probe.recv_indication()
+    probe.check(
+        "channel-data-via-entry",
+        data == b"connected-channel-back",
+        f"kind={kind} bytes={len(data) if data else 0}",
+    )
+    peer.close()
+    probe.refresh(0)
 
 
 def canonical_wrong_user(

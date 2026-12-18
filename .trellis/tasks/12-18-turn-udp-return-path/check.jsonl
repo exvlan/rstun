@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/backend/turn.md", "reason": "复核协议字段/安全校验/部署前提更新是否与实现一致"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "复核验证命令与门禁要求"}
+{"file": "docs/issues/feat-turn-udp-cross-instance-return-path.md", "reason": "逐条核对提案验收点与复核契约"}
