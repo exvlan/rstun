@@ -17,6 +17,10 @@ Actions 日志/artifact 定位实例启动失败原因。
   任一失败时上传 `/tmp/opencode/rstun-turn/logs` artifact（沿用仓库固定的
   `actions/upload-artifact` SHA），否则 CI 失败后日志随 runner 销毁无法复核。
 - 不改变被测行为/断言语义；不弱化任何既有断言。
+- 多实例 TLS/DTLS 跨实例（`*-cross`）断言确定性：LB 上游源端口固定取自 owner-B ring 端口池
+  （UDP/TCP LB `--source-port` 可重复），不再依赖 OS 临时端口随机落 B；避免
+  `multi-instance-dtls-cross — no allocation landed on the other instance` 假红
+  （preflight run `50508018216`）。
 
 ## Acceptance Criteria
 
@@ -26,4 +30,5 @@ Actions 日志/artifact 定位实例启动失败原因。
 - [x] `release-preflight.yml` YAML 可解析，失败上传 step 仅在
   `turn_lean` / `turn_full` outcome 为 `failure` 时触发。
 - [x] `.trellis/spec/backend/quality-gates.md` 记录 15 s 就绪预算与失败 artifact。
+- [x] 跨实例 TLS/DTLS 测试使用 owner-B 源端口池（本地 3 轮全绿，B 侧 bytes 确定性 >0）。
 - [ ] 本地/CI 验收命令全绿；随后在 preflight 上复核。

@@ -158,6 +158,10 @@
   `release-preflight.yml` 在 `turn_lean` / `turn_full` outcome 为 `failure` 时上传
   `turn-lab-logs-<run_id>-<attempt>` artifact（7 天）——两个 lab step 是 `continue-on-error`，
   不能用 `failure()` 判定。
+- **跨实例测试不得依赖 OS 临时端口**：UDP/TCP lab LB 的 `--source-port` 可重复，上游 socket
+  按 `mi_owner_b_ports` 预计算的 owner-B ring 端口池绑定（transport byte 0/1/2，listen_port
+  取请求到达的 TLS/DTLS/明文端口）；`multi-instance-{tls,dtls}-cross` 曾因 active allocation
+  随机落 A 而假红（preflight run `50508018216` 实测 B 有 2 个空 allocation、bytes=0）。
 
 ## 6. Tests Required（断言点）
 

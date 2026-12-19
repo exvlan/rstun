@@ -37,32 +37,57 @@ def split_address(text: str) -> tuple[str, int]:
     return host, int(port)
 
 
+class SourcePortPool:
+    """Hand out the next unused upstream source port under a lock."""
+
+    def __init__(self, host: str, ports: list[int]) -> None:
+        self.host = host
+        self.ports = list(ports)
+        self.lock = threading.Lock()
+
+    def take(self) -> int | None:
+        with self.lock:
+            return self.ports.pop(0) if self.ports else None
+
+
 class Relay(threading.Thread):
     def __init__(
         self,
         client: socket.socket,
         backend: tuple[str, int],
-        source: tuple[str, int] | None,
+        pool: SourcePortPool | None,
     ) -> None:
         super().__init__(daemon=True)
         self.client = client
         self.backend = backend
-        self.source = source
+        self.pool = pool
 
     def run(self) -> None:
         try:
-            if self.source is None:
+            upstream = None
+            if self.pool is not None:
+                while True:
+                    port = self.pool.take()
+                    if port is None:
+                        break
+                    candidate = socket.socket(
+                        socket.AF_INET6 if ":" in self.pool.host else socket.AF_INET,
+                        socket.SOCK_STREAM,
+                    )
+                    candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        # Fixed upstream source port: lets the multi-instance lab
+                        # pick 5-tuples whose owner it computed in advance.
+                        candidate.bind((self.pool.host, port))
+                        candidate.connect(self.backend)
+                        upstream = candidate
+                        break
+                    except OSError:
+                        candidate.close()
+                if upstream is None:
+                    print("lb: source-port pool exhausted; falling back to ephemeral", flush=True)
+            if upstream is None:
                 upstream = socket.create_connection(self.backend)
-            else:
-                # Fixed upstream source port: lets the multi-instance lab pick a
-                # 5-tuple whose owner it computed in advance.
-                upstream = socket.socket(
-                    socket.AF_INET6 if ":" in self.source[0] else socket.AF_INET,
-                    socket.SOCK_STREAM,
-                )
-                upstream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                upstream.bind(self.source)
-                upstream.connect(self.backend)
         except OSError as error:
             print(f"lb: backend {self.backend} unreachable: {error}", flush=True)
             self.client.close()
@@ -103,8 +128,9 @@ def main() -> int:
     parser.add_argument("--backend", action="append", required=True, type=split_address)
     parser.add_argument("--ready-file", default="")
     parser.add_argument(
-        "--source-port", type=int, default=0,
-        help="bind every upstream connection to this local port (lab determinism)",
+        "--source-port", action="append", type=int, default=[],
+        help="bind upstream connections to these local ports in order "
+        "(repeatable; lab determinism); ephemeral when exhausted",
     )
     args = parser.parse_args()
 
@@ -124,13 +150,13 @@ def main() -> int:
         flush=True,
     )
     turn = 0
+    pool = SourcePortPool(host, args.source_port) if args.source_port else None
     try:
         while True:
             client, _ = listener.accept()
             backend = args.backend[turn % len(args.backend)]
             turn += 1
-            source = (host, args.source_port) if args.source_port else None
-            Relay(client, backend, source).start()
+            Relay(client, backend, pool).start()
     except KeyboardInterrupt:
         return 0
     finally:

@@ -46,6 +46,11 @@ def main() -> int:
         "--sticky", action="store_true",
         help="pin each client address to one backend (stateful transports such as DTLS)",
     )
+    parser.add_argument(
+        "--source-port", action="append", type=int, default=[],
+        help="preferred upstream source ports, used in order for new client sockets "
+        "(repeatable; lab determinism for multi-instance ownership); ephemeral when exhausted",
+    )
     args = parser.parse_args()
 
     host, port = args.listen
@@ -63,6 +68,7 @@ def main() -> int:
     # one upstream socket per client, so the backends see a stable endpoint
     upstream_by_client: dict[tuple, socket.socket] = {}
     backend_by_client: dict[tuple, tuple[str, int]] = {}
+    source_ports = list(args.source_port)
     backends = args.backend
     turn = 0
     print(
@@ -80,8 +86,19 @@ def main() -> int:
                     client = source
                     upstream = upstream_by_client.get(client)
                     if upstream is None:
-                        upstream = socket.socket(family, socket.SOCK_DGRAM)
-                        upstream.bind((host, 0))
+                        upstream = None
+                        while source_ports:
+                            candidate = source_ports.pop(0)
+                            probe = socket.socket(family, socket.SOCK_DGRAM)
+                            try:
+                                probe.bind((host, candidate))
+                                upstream = probe
+                                break
+                            except OSError:
+                                probe.close()
+                        if upstream is None:
+                            upstream = socket.socket(family, socket.SOCK_DGRAM)
+                            upstream.bind((host, 0))
                         upstream.setblocking(False)
                         selector.register(upstream, selectors.EVENT_READ, ("upstream", client))
                         upstream_by_client[client] = upstream

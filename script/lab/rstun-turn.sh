@@ -277,6 +277,55 @@ dump_log_tail() { # name...
   done
 }
 
+mi_owner_b_ports() { # service_port transport_byte count [start]
+  # Source ports whose normalized 5-tuple hashes to member B (the lab's
+  # deterministic ring: FNV-1a, 16 vnodes, 127.0.0.1). Used as LB upstream
+  # source ports so cross-instance assertions do not depend on OS ephemeral
+  # port luck (multi-instance-dtls-cross flaked when the active allocation
+  # happened to land on A).
+  python3 - "$1" "$2" "$3" "${4:-45000}" <<'RING_PY'
+import struct, sys
+
+service = int(sys.argv[1])
+transport = int(sys.argv[2])  # 0=Udp, 1=Tcp, 2=Dtls
+count = int(sys.argv[3])
+start = int(sys.argv[4])
+
+
+def fnv(bs):
+    h = 0xCBF29CE484222325
+    for b in bs:
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def point(member, replica):
+    return fnv(member.encode() + b"#" + struct.pack("!I", replica))
+
+
+ring = sorted((point(m, r), m) for m in ("a", "b") for r in range(16))
+
+
+def owner(port):
+    key = bytes([4]) + bytes([127, 0, 0, 1]) + struct.pack("!H", port)
+    key += bytes([transport]) + struct.pack("!H", service)
+    h = fnv(key)
+    for p, member in ring:
+        if p >= h:
+            return member
+    return ring[0][1]
+
+
+found = []
+port = start
+while len(found) < count and port <= 65535:
+    if owner(port) == "b":
+        found.append(port)
+    port += 1
+print(" ".join(str(p) for p in found))
+RING_PY
+}
+
 relay_listeners() {
   # Listening UDP sockets whose local port is inside the relay range.
   ss -lunH 2>/dev/null | awk '{print $4}' | awk -F: -v lo="$RELAY_LO" -v hi="$RELAY_HI" '
@@ -2115,23 +2164,41 @@ run_mi_secure() { # name proto(tls|dtls)
   fi
 
   # The balancer pins the entry to A (one backend), so every allocation that
-  # hashes to B exercises the cross-instance return path.
+  # hashes to B exercises the cross-instance return path. Force the LB's
+  # upstream source ports to owner-B ring points so the check is deterministic
+  # instead of waiting for an ephemeral port to land on B by luck.
   local cross=0 relay_ok=0 attempt code bytes_in bytes_out owner_b
   # DTLS relay-address check needs to know whether **this** run had an owner-B
   # allocation; the byte counter is cumulative across attempts.
   local before_b after_b this_b dtls_relay_ok=0 dtls_relay_bad=0
+  local owner_b_ports port
+  local -a lb_src_args=()
+  if [[ "$proto" == tls ]]; then
+    owner_b_ports="$(mi_owner_b_ports "$service_port" 1 20 45200)"
+  else
+    owner_b_ports="$(mi_owner_b_ports "$service_port" 2 20 45300)"
+  fi
+  if [[ -z "$owner_b_ports" ]]; then
+    fail "$name" "could not compute owner-B source ports for $proto"
+    stop_server "$name-b"
+    stop_server "$name-a"
+    return
+  fi
+  for port in $owner_b_ports; do
+    lb_src_args+=(--source-port "$port")
+  done
   for attempt in 1 2 3; do
     local lb_log="$LOG_DIR/$name-lb.log"
     local lb_ready="$WORK/$name-lb.ready"
     rm -f "$lb_ready"
     if [[ "$proto" == tls ]]; then
       python3 "$ROOT/script/lab/rstun-turn-tcp-lb.py" --listen "127.0.0.1:$lb_port" \
-        --backend "127.0.0.1:$service_port" --ready-file "$lb_ready" \
-        >"$lb_log" 2>&1 &
+        --backend "127.0.0.1:$service_port" "${lb_src_args[@]}" \
+        --ready-file "$lb_ready" >"$lb_log" 2>&1 &
     else
       python3 "$ROOT/script/lab/rstun-turn-lb.py" --listen "127.0.0.1:$lb_port" \
-        --sticky --backend "127.0.0.1:$service_port" --ready-file "$lb_ready" \
-        >"$lb_log" 2>&1 &
+        --sticky --backend "127.0.0.1:$service_port" "${lb_src_args[@]}" \
+        --ready-file "$lb_ready" >"$lb_log" 2>&1 &
     fi
     local lb_pid=$!
     PIDS+=("$lb_pid")
@@ -2206,44 +2273,7 @@ run_mi_secure() { # name proto(tls|dtls)
   # uses (deterministic, no retry guessing).
   if [[ "$proto" == tls ]]; then
     local s1_port relay_ip relay_port owner_b
-    s1_port="$(python3 - "$TLS_PORT" <<'RING_PY'
-import struct, sys
-
-service = int(sys.argv[1])
-
-
-def fnv(bs):
-    h = 0xCBF29CE484222325
-    for b in bs:
-        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-    return h
-
-
-def point(member, replica):
-    return fnv(member.encode() + b"#" + struct.pack("!I", replica))
-
-
-ring = sorted((point(m, r), m) for m in ("a", "b") for r in range(16))
-
-
-def owner(port):
-    key = bytes([4]) + bytes([127, 0, 0, 1]) + struct.pack("!H", port)
-    key += bytes([1]) + struct.pack("!H", service)  # Tcp, TLS listen port
-    h = fnv(key)
-    for p, member in ring:
-        if p >= h:
-            return member
-    return ring[0][1]
-
-
-for port in range(45000, 45100):
-    if owner(port) == "b":
-        print(port)
-        break
-else:
-    sys.exit(1)
-RING_PY
-)"
+    s1_port="$(mi_owner_b_ports "$service_port" 1 1 45000)"
     if [[ -z "$s1_port" ]]; then
       fail "$name-relay-ip" "could not find a 5-tuple whose owner is B"
     else
