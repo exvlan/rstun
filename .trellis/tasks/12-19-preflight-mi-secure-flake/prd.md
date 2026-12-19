@@ -35,4 +35,4 @@ Actions 日志/artifact 定位实例启动失败原因。
   `turn_lean` / `turn_full` outcome 为 `failure` 时触发。
 - [x] `.trellis/spec/backend/quality-gates.md` 记录 15 s 就绪预算与失败 artifact。
 - [x] 跨实例 TLS/DTLS 测试使用 owner-B 源端口池（本地 3 轮全绿，B 侧 bytes 确定性 >0）。
-- [ ] 本地/CI 验收命令全绿；随后在 preflight 上复核。
+- [x] 本地/CI 验收命令全绿；随后在 preflight 上复核。证据见 `research/verification.md`。
