@@ -1,0 +1,29 @@
+# 加固 preflight 多实例 TLS/DTLS 就绪等待
+
+## Goal
+
+消除 `release-preflight` 的 `TURN acceptance (full --tls --dtls)` 中
+`multi-instance-tls` / `multi-instance-dtls` 偶发 `instances did not become healthy`
+的假红（2026-12-19 发布 `26.410.110` 时 run `50501645407` attempt 1/2 连续复现；
+同一命令本地全绿，新 run `50503297194` 全绿），并让未来复发时能直接从
+Actions 日志/artifact 定位实例启动失败原因。
+
+## Requirements
+
+- 多实例就绪等待：`wait_health_at` 的默认等待预算从 5 s 提高（≥15 s），
+  `run_mi_secure` 失败信息指出哪个端点（`127.0.0.1` / `127.0.0.2`）未就绪，
+  并打印两个实例日志尾部（已有 `dump_log_tail`，保留并在超时路径生效）。
+- preflight 失败可观测：`release-preflight.yml` 在 `TURN acceptance`（lean/full）
+  任一失败时上传 `/tmp/opencode/rstun-turn/logs` artifact（沿用仓库固定的
+  `actions/upload-artifact` SHA），否则 CI 失败后日志随 runner 销毁无法复核。
+- 不改变被测行为/断言语义；不弱化任何既有断言。
+
+## Acceptance Criteria
+
+- [x] `bash -n script/lab/rstun-turn.sh` 通过；本地 `--tls --dtls` 全绿。
+- [x] 本地构造一个 healthy 失败场景（或单测脚本逻辑）能看到
+  `unhealthy=...` + 实例日志尾部输出。
+- [x] `release-preflight.yml` YAML 可解析，失败上传 step 仅在
+  `turn_lean` / `turn_full` outcome 为 `failure` 时触发。
+- [x] `.trellis/spec/backend/quality-gates.md` 记录 15 s 就绪预算与失败 artifact。
+- [ ] 本地/CI 验收命令全绿；随后在 preflight 上复核。

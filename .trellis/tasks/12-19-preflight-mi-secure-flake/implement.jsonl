@@ -1,0 +1,2 @@
+{"file":".trellis/spec/backend/quality-gates.md","reason":"preflight / QA 作业门禁与 Flake 记录口径"}
+{"file":".trellis/spec/backend/distribution.md","reason":"release-preflight 与发布自动化契约"}

@@ -1,0 +1,2 @@
+{"file":".trellis/spec/backend/quality-gates.md","reason":"核对 15s 就绪预算与失败 artifact 已写入规范"}
+{"file":".trellis/spec/backend/release-artifacts.md","reason":"核对 preflight 只读与失败可观测契约"}

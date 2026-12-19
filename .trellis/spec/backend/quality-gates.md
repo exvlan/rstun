@@ -151,6 +151,13 @@
   negative wait（超时即断言无数据）不会因慢而假红，但不得用来掩盖正向路径的短超时。
 - **断言审计要求**：新增/修改时序断言时，按本节逐条检查，并在 PR/commit 说明中写明
   余量或变异体反证（例：去 budget 后客户端持续 1.2 s / 连接 deadline 2 s → 断言转红）。
+- **进程就绪等待**：`wait_health_at` 默认 **15 s**（`150 × 100 ms`；原 5 s 预算在 GitHub runner 上
+  曾让 `multi-instance-tls` / `multi-instance-dtls` 偶发 `instances did not become healthy`，
+  发布 `26.410.110` 时 preflight run `50501645407` attempt 1/2 连续复现、本地与新 run 全绿）。
+  失败必须打印未就绪端点（`127.0.0.1`/`127.0.0.2`）与两个实例日志尾部（`dump_log_tail`）；
+  `release-preflight.yml` 在 `turn_lean` / `turn_full` outcome 为 `failure` 时上传
+  `turn-lab-logs-<run_id>-<attempt>` artifact（7 天）——两个 lab step 是 `continue-on-error`，
+  不能用 `failure()` 判定。
 
 ## 6. Tests Required（断言点）
 

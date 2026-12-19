@@ -173,6 +173,18 @@ jobs:
         continue-on-error: true
         run: bash script/lab/rstun-turn.sh --tls --dtls
 
+      # lab 的实例日志默认随 runner 销毁；失败时带出，供排查启动/端口竞态
+      # （2026-12-19 发布 26.410.110 时 multi-instance-tls/dtls 曾偶发健康检查超时）。
+      # 两步都有 `continue-on-error: true`，所以用 step outcome 而不是 failure()。
+      - name: Upload TURN lab logs (on failure)
+        if: always() && (steps.turn_lean.outcome == 'failure' || steps.turn_full.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: turn-lab-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/opencode/rstun-turn/logs
+          if-no-files-found: warn
+          retention-days: 7
+
       # ---- 段 4：SBOM --------------------------------------------------------
       - name: SBOM (lean + full)
         id: sbom

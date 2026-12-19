@@ -252,7 +252,9 @@ finally:
 
 wait_health_at() { # ip [tries]
   local ip="$1"
-  local tries="${2:-50}"
+  # 15 s（原 5 s）：full 多实例启动在慢 runner 上可能超过 5 s（preflight run 50501645407
+  # 曾两次健康等待失败）；留足余量，避免把启动抖动误判为 FAIL。
+  local tries="${2:-150}"
   local i=0
   while (( i < tries )); do
     if curl -fsS "http://$ip:$HEALTH_PORT/healthz" >/dev/null 2>&1; then
@@ -2101,8 +2103,11 @@ run_mi_secure() { # name proto(tls|dtls)
     --cluster-secret "$SECRET" \
     --cluster-listen "127.0.0.2:$cluster_port" --cluster-instance-id b \
     --health-listen "127.0.0.2:$HEALTH_PORT"
-  if ! wait_health_at 127.0.0.1 || ! wait_health_at 127.0.0.2; then
-    fail "$name" "instances did not become healthy (see $LOG_DIR/$name-*.log)"
+  local unhealthy=""
+  wait_health_at 127.0.0.1 || unhealthy="127.0.0.1:$HEALTH_PORT"
+  [[ -n "$unhealthy" ]] || wait_health_at 127.0.0.2 || unhealthy="127.0.0.2:$HEALTH_PORT"
+  if [[ -n "$unhealthy" ]]; then
+    fail "$name" "instances did not become healthy (unhealthy=$unhealthy; see $LOG_DIR/$name-*.log)"
     dump_log_tail "$name-a" "$name-b"
     stop_server "$name-b"
     stop_server "$name-a"
