@@ -1,0 +1,3 @@
+{"file":".trellis/spec/backend/turn.md","reason":"协议与多实例行为表的单一真源，核对评估结论与文档同步点"}
+{"file":".trellis/spec/backend/quality-gates.md","reason":"验收命令与证据门槛，核对实现方案 A 的测试点"}
+{"file":".trellis/tasks/12-20-rfc5780-multi-ip/research/assessment.md","reason":"本任务评估证据与本地复现记录"}

@@ -1,0 +1,3 @@
+{"file":".trellis/spec/backend/turn.md","reason":"多实例 TURN 契约、部署前提与「同机多实例下 --alt-listen 不在范围」的现行口径"}
+{"file":".trellis/spec/backend/quality-gates.md","reason":"测试/验收门禁与时序稳定性要求（若后续实施需补单测/lab）"}
+{"file":".trellis/spec/backend/distribution.md","reason":"文档站/发布同步与版本说明约束（若后续实施改 CLI/文档）"}
