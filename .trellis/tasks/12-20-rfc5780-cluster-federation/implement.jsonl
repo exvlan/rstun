@@ -1,0 +1,4 @@
+{"file":".trellis/spec/backend/turn.md","reason":"多实例 TURN 契约、HELLO/内部帧/部署前提与现有 --alt-listen 口径"}
+{"file":".trellis/spec/backend/quality-gates.md","reason":"验收命令、时序与测试证据门槛"}
+{"file":".trellis/spec/backend/distribution.md","reason":"HELLO 版本升级的发布说明/文档站同步约束"}
+{"file":".trellis/tasks/archive/2026-12/12-20-rfc5780-multi-ip/research/assessment.md","reason":"前置评估证据、拓扑矩阵与方案 C 边界"}

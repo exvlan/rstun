@@ -1,0 +1,4 @@
+{"file":".trellis/spec/backend/turn.md","reason":"协议/多实例行为单一真源，核对联邦契约与文档同步"}
+{"file":".trellis/spec/backend/quality-gates.md","reason":"验收命令与测试覆盖门槛"}
+{"file":".trellis/tasks/12-20-rfc5780-cluster-federation/prd.md","reason":"需求与验收标准"}
+{"file":".trellis/tasks/12-20-rfc5780-cluster-federation/design.md","reason":"联邦设计、路由/安全不变量与测试矩阵"}
