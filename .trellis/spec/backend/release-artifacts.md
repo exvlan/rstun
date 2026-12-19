@@ -76,6 +76,7 @@
 | prep 版本单调 | `release-prep` 的新版本必须**严格大于** `Cargo.toml` 当前值（同版本 = 重复发版、更小 = 回退）；同 core 的正式版 > 预发布版；同 core 同通道（`dev.1`→`dev.2`）视为「不严格大于」 | 撞已发布的 tag / crates.io 上已存在的版本 |
 | prep 的 tag | tag 已存在于 origin → 失败，**绝不 force**；tag 用 `git tag -a` 并先 `git ls-remote --tags` 检查 | 已发布 tag 被移动，消费者拿到不同树 |
 | prep 的 dispatch | `gh workflow run release.yml --ref rstun-v<version>`：让 release 从 **tag 指向的树**构建（否则期间有人 push，资产 `+sha6` 与 tag 不符）| `post-release-verify` 的 sha6 检查红 |
+| prep 的 docs dispatch | commit + push 后必须 `gh workflow run docs.yml --ref "$GITHUB_REF_NAME"`：`GITHUB_TOKEN` 推送不触发 push 类 workflow，而本次 commit 改了 `CHANGELOG.md` / `docs/book/src/docker.md`（版本钉死点）| GitHub Pages 的 changelog/docker 停在上一版（2026-12-18 `26.410.109` 实测停在 `.108`）|
 | prep 的 dry_run | 默认 `true`：只改工作树 + 打印 `git diff` 与计划；写入步骤 `if: env.DRY_RUN == '0'` 正向开启，且脚本内再断言一次 | 演练变成真发版（push/tag/Release 不可撤）|
 | prep 的 CHANGELOG | 必须有 `## Unreleased` 段；该版本已在 CHANGELOG 出现 → 失败（重复发版）| 发出去没有 changelog 的版本 |
 | prep 的权限 | 作业需 `contents: write`（commit/push/tag）**+ `actions: write`**（`gh workflow run` 的 dispatch 事件）| dispatch 步骤 403 `Resource not accessible by integration` |
@@ -86,7 +87,7 @@
 ```
 release-preflight（只读：pins / tests / clippy / fmt / interop / TURN lean+full / SBOM / deb / brew / publish dry-run）
         ↓ 全绿
-release-prep（dry_run=true 先看 diff；dry_run=false：bump + CHANGELOG 收口 + 6 处钉死点 + commit + push + tag + dispatch）
+release-prep（dry_run=true 先看 diff；dry_run=false：bump + CHANGELOG 收口 + 6 处钉死点 + commit + push + tag + dispatch release.yml + dispatch docs.yml）
         ↓
 release.yml ──┬── build（四平台 × lean/full）→ release（13 核心资产；签名时 +4 = 17）
               ├── image（amd64+arm64）→ manifest（<version> + latest）→ sign-image（cosign，digest 签名）

@@ -5,6 +5,7 @@ name: Release prep
 #   bump Cargo.toml → 刷新 Cargo.lock → CHANGELOG `## Unreleased` 收口
 #   → 6 处版本钉死点 → 自检（check-version-pins 必须绿）
 #   → commit + push → tag `rstun-v<version>` + push → dispatch `release.yml`
+#   → dispatch `docs.yml`（GITHUB_TOKEN 的 push 不触发 push 事件，必须显式重建 Pages）
 #
 # 为什么需要它：这些步骤每一步都「差一点就错」，而错了要等发版之后才被发现
 # （`check-version-pins.sh` 在 CI 上红、`post-release-verify` 在资产里红）。手工发版
@@ -274,6 +275,7 @@ jobs:
           echo "2) git push origin HEAD:${GITHUB_REF_NAME}"
           echo "3) git tag -a ${TAG} -m \"rstun ${VERSION}\" && git push origin refs/tags/${TAG}"
           echo "4) gh workflow run release.yml --ref ${TAG} -f version=${VERSION}"
+          echo "5) gh workflow run docs.yml --ref ${GITHUB_REF_NAME}"
 
       - name: Commit and push
         id: commit
@@ -318,6 +320,17 @@ jobs:
           # （`post-release-verify` 会因此红）。tag 一定包含 release.yml（就在这次提交里）。
           gh workflow run release.yml --ref "$TAG" -f version="$VERSION" -R "$REPO"
 
+      - name: Dispatch docs workflow
+        id: docs
+        if: steps.v.outputs.dry_run == '0'
+        run: |
+          set -euo pipefail
+          [ "${DRY_RUN:-?}" = "0" ] || { echo "::error::DRY_RUN=${DRY_RUN:-?} 却进入写入步骤，拒绝执行"; exit 1; }
+          # 本次 commit 改了 CHANGELOG.md / docs/book/src/docker.md（版本钉死点），
+          # 但 GITHUB_TOKEN 推送不会触发 push 事件的 docs.yml；必须显式 dispatch，
+          # 否则 GitHub Pages 的 changelog / docker 页会停留在上一个版本。
+          gh workflow run docs.yml --ref "$GITHUB_REF_NAME" -R "$REPO"
+
       # 单条 summary：用进程环境里的 DRY_RUN（`$GITHUB_ENV` 在 run 脚本里一定可见）
       # 与各步 outcome 组合，dry_run / 正式 / 失败三种形态都能看懂。
       - name: Summary
@@ -326,6 +339,7 @@ jobs:
           COMMIT: ${{ steps.commit.outcome || 'skipped' }}
           TAG_STEP: ${{ steps.tag.outcome || 'skipped' }}
           DISPATCH: ${{ steps.dispatch.outcome || 'skipped' }}
+          DOCS: ${{ steps.docs.outcome || 'skipped' }}
         run: |
           set -euo pipefail
           # 兜底：正常路径下这些都由 Normalize 步骤写好；万一它挂了，summary 仍要能打出来。
@@ -343,16 +357,19 @@ jobs:
             echo "| commit + push | ${COMMIT} |"
             echo "| tag \`${TAG}\` + push | ${TAG_STEP} |"
             echo "| dispatch \`release.yml\` | ${DISPATCH} |"
+            echo "| dispatch \`docs.yml\` | ${DOCS} |"
             echo ""
             if [ "${DRY_RUN:-1}" != "0" ]; then
               echo "预演模式：远端未发生任何变化（无 commit / 无 tag / 无 dispatch）。"
               echo "确认上面的 diff 后，用同一 \`version\` 把 \`dry_run\` 设为 **false** 重跑。"
             else
               echo "- Release run: <${GITHUB_SERVER_URL}/${REPO}/actions/workflows/release.yml>"
+              echo "- Docs run（Pages 重建）: <${GITHUB_SERVER_URL}/${REPO}/actions/workflows/docs.yml>"
               echo "- Release: <${GITHUB_SERVER_URL}/${REPO}/releases/tag/${TAG}>"
               echo ""
               echo "下一步：release 跑完后 dispatch **Post-release verify**（version=\`${VERSION}\`），"
-              echo "逐项核对资产（13 核心；签名版 17）/ deb / tap sha256 / 镜像双架构 / cosign 签名；crates.io 由 \`publish-crates\` 自动发布（幂等）。"
+              echo "逐项核对资产（13 核心；签名版 17）/ deb / tap sha256 / 镜像双架构 / cosign 签名；crates.io 由 \`publish-crates\` 自动发布（幂等）；"
+              echo "并确认 docs.yml 重建后 Pages 的 changelog / docker 页已显示新版本 \`${VERSION}\`。"
               echo "若 dispatch 失败而 tag 已存在：**不要**重跑 prep，直接手工"
               echo "\`gh workflow run release.yml --ref ${TAG} -f version=${VERSION}\` 补发。"
               echo ""

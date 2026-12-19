@@ -27,7 +27,7 @@
 | 主题 | 规则 |
 | --- | --- |
 | 行为表唯一真源 | `docs/book/src/protocol.md`；README 只留 3–6 行摘要 + 链接。**禁止两处维护**（相同表格行 = 0）|
-| 文档站触发 | `docs.yml` 的 `paths` 必须含 `docs/book/**`、`README.md`、**`CHANGELOG.md`**（changelog 页 `{{#include}}`）、自身 |
+| 文档站触发 | `docs.yml` 的 `paths` 必须含 `docs/book/**`、`README.md`、**`CHANGELOG.md`**（changelog 页 `{{#include}}`）、自身。**发版例外**：`release-prep` 的 release commit 由 `GITHUB_TOKEN` 推送，GitHub 不触发 push 类 workflow → `release-prep` 必须显式 `gh workflow run docs.yml --ref <branch>`；发布后验收核对 Pages 的 changelog/docker 页已显示新版本（2026-12-18 `26.410.109` 曾因漏刷停留在 `.108`）|
 | Pages 权限 | 工作流级 `contents: read`；deploy 作业 `pages: write` + `id-token: write`；action 固定 SHA |
 | 包范围 | 只发 **lean** 的 brew/deb；full 走 Release `rstun-full-*` 与镜像（避免同版本两个包）|
 | deb 安装路径 | 二进制 `/usr/local/bin/rstun`（**有意选择**：不覆盖发行版包管理器；代价是 lintian E 级，已在 `contrib/README.md` 说明）|
@@ -42,6 +42,7 @@
 | 条件 | 行为 |
 | --- | --- |
 | 文档里 `--flag` 不存在 / help 片段与真实输出不一致 / 链接或锚点失效 | `check-docs.sh` exit 1 |
+| 发版 commit 由 `GITHUB_TOKEN` 推送，push 事件不触发 `docs.yml` | `release-prep` 显式 dispatch `docs.yml`；发布后核对 Pages changelog/docker 版本 |
 | 行为表**删一整行** | `check-docs.sh` **不报**（已知限制；真值由冻结测试 + 三套 lab 锁实现）。不得用行数断言替代 |
 | 散文里的默认值写错（不在 help 块内） | 无自动守卫（人工核对；当前已逐项核对正确）|
 | 版本与 `Cargo.toml` 不一致 | `build-deb.sh` / `gen-brew.sh` exit 1 |
