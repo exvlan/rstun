@@ -3,6 +3,19 @@
 版本线**独立于任何宿主项目**：`YY.QMM.Mmpp`（年.季度月.月日+序号），首发 `26.410.100`。
 `rstun-v*` 的 Release tag / 镜像 tag / 资产名都用这里给出的版本号。
 
+## Unreleased
+
+### 依赖与发布维护
+
+- **依赖补丁升级**：`serde`/`serde_core`/`serde_derive` 1.0.229（已 yanked）→ 1.0.230；
+  `socket2` 0.6.5 → 0.6.7、`tokio` 1.54.1 → 1.54.2、`tracing` 0.1.44 → 0.1.45
+  （含 `tracing-attributes` 0.1.31 → 0.1.32）、`tracing-subscriber` 0.3.23 → 0.3.24。
+  无协议/行为变更；`HELLO_VERSION=3` 与 `26.410.109` 集群兼容。
+- **发布自动化**：`release-prep` 在 commit/tag 后显式 dispatch `docs.yml`（`GITHUB_TOKEN`
+  push 不触发 push 类 workflow），GitHub Pages 随发版自动刷新，不再停留在上一版。
+- **测试稳定性**：加固关闭排空、限流/UDP 洪泛观察窗口与状态轮询上限、TLS reload 半写窗口
+  用例，避免 macOS CI 调度抖动假红；写入 `quality-gates.md` §5.4 时序规范。
+
 ## 26.410.109
 
 ### TURN：多实例明文 UDP TURN 入口回推（`PUSH_CLIENT_UDP`）
