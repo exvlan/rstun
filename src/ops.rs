@@ -1084,6 +1084,7 @@ const ENV_FLAGS: &[(&str, EnvKind)] = &[
     ("listen_v6", EnvKind::List),
     ("alt_listen", EnvKind::Value),
     ("alt_port", EnvKind::Value),
+    ("alt_peer", EnvKind::Value),
     ("tcp", EnvKind::Switch),
     ("mapped_address", EnvKind::Switch),
     ("check_fingerprint", EnvKind::Switch),

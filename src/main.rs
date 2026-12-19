@@ -46,11 +46,11 @@
 //! leaves from the socket the request arrived on.
 
 use std::{
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     process::ExitCode,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
@@ -185,11 +185,19 @@ struct Args {
     #[arg(long, value_name = "ADDR")]
     alt_listen: Option<SocketAddr>,
 
-    /// RFC 5780 "other port"; defaults to the --listen port + 1. Used as the
-    /// source port of a `CHANGE-REQUEST` answer and as half of `OTHER-ADDRESS`.
-    /// (`RESPONSE-PORT` names a *destination* port and never refers to this.)
+    /// RFC 5780 "other port"; defaults to the --listen port + 1 with --alt-listen.
+    /// With --alt-peer it is mandatory and must be the same on every participating
+    /// member. Used as the source port of a `CHANGE-REQUEST` answer and as half of
+    /// `OTHER-ADDRESS`. (`RESPONSE-PORT` names a *destination* port and never
+    /// refers to this.)
     #[arg(long, value_name = "PORT")]
     alt_port: Option<u16>,
+
+    /// RFC 5780 federation in a cluster: the member id whose listen IP is this
+    /// instance's "other address". Needs --cluster-listen, an explicit --alt-port
+    /// and a non-empty --cluster-secret; cannot be combined with --alt-listen
+    #[arg(long, value_name = "ID")]
+    alt_peer: Option<String>,
 
     /// also answer STUN Binding over TCP on every listen address
     #[arg(long)]
@@ -758,6 +766,10 @@ struct ServerContext {
     /// `Some` iff `--alt-listen`: enables `RESPONSE-ORIGIN`, `OTHER-ADDRESS` and
     /// `CHANGE-REQUEST` (the "other address" pair that needs a second IP).
     plan: Option<rfc5780::Plan>,
+    /// `Some` after cluster startup validation iff this instance participates in
+    /// an RFC 5780 federation ring (`--alt-peer`). A federated instance never
+    /// also has a local `plan`.
+    federation: OnceLock<rfc5780::FederationPlan>,
     /// Every bound UDP socket, keyed by its bound local address.
     udp: Vec<(SocketAddr, Arc<UdpSocket>)>,
     /// `--mapped-address`: also emit the pre-XOR `MAPPED-ADDRESS`.
@@ -816,20 +828,76 @@ impl ServerContext {
             .map(|(_, socket)| socket)
     }
 
-    /// RFC 5780 attributes for a request answered from `local`.
+    /// Store the validated federated RFC 5780 plan (startup only).
+    fn set_federation(&self, plan: rfc5780::FederationPlan) {
+        let _ = self.federation.set(plan);
+    }
+
+    fn federation(&self) -> Option<&rfc5780::FederationPlan> {
+        self.federation.get()
+    }
+
+    fn is_federated(&self) -> bool {
+        self.federation.get().is_some()
+    }
+
+    fn is_rfc5780_enabled(&self) -> bool {
+        self.plan.is_some() || self.federation.get().is_some()
+    }
+
+    /// Is `local` the federated alt-port socket (STUN Binding only, no TURN)?
+    fn is_federation_alt_socket(&self, local: SocketAddr) -> bool {
+        self.federation
+            .get()
+            .is_some_and(|plan| plan.alt() == local)
+    }
+
+    /// The socket a `CHANGE-REQUEST` arriving on `local` should answer from.
+    /// `None` when `local` is not an RFC 5780 plan socket or no change applies.
+    fn changed_socket(
+        &self,
+        local: SocketAddr,
+        request: protocol::ChangeRequest,
+    ) -> Option<SocketAddr> {
+        if let Some(plan) = self.plan {
+            if plan.is_plan_socket(local) {
+                return Some(plan.changed(local, request));
+            }
+            return None;
+        }
+        self.federation.get()?.changed(local, request)
+    }
+
+    /// RFC 5780 attributes for a request arriving on `incoming_local` and
+    /// answered from `from`.
     ///
-    /// Only the four sockets [`rfc5780::Plan`] owns get them. Extra `--listen`
-    /// addresses and every `--listen-v6` socket answer as plain RFC 5389: they
-    /// have no defined "other address", and pairing a v6 `local` with the plan's
-    /// v4 `OTHER-ADDRESS` would be a protocol error a client cannot interpret.
-    fn addresses(&self, local: SocketAddr) -> Option<protocol::ResponseAddresses> {
-        let plan = self.plan?;
-        if !plan.is_plan_socket(local) {
+    /// Only the sockets belonging to the active plan (local four-socket plan or
+    /// the two federated local sockets and their pairs) get them. Extra
+    /// `--listen` addresses and every `--listen-v6` socket answer as plain
+    /// RFC 5389: they have no defined "other address", and pairing a v6 `local`
+    /// with a v4 `OTHER-ADDRESS` would be a protocol error.
+    fn addresses(
+        &self,
+        incoming_local: SocketAddr,
+        from: SocketAddr,
+    ) -> Option<protocol::ResponseAddresses> {
+        if let Some(plan) = self.plan {
+            if !plan.is_plan_socket(incoming_local) || !plan.is_plan_socket(from) {
+                return None;
+            }
+            return Some(protocol::ResponseAddresses {
+                origin: from,
+                other: plan.other_of(from),
+            });
+        }
+        let plan = self.federation.get()?;
+        let pair = plan.pair_for_local(incoming_local)?;
+        if !pair.is_plan_socket(from) {
             return None;
         }
         Some(protocol::ResponseAddresses {
-            origin: local,
-            other: plan.other_of(local),
+            origin: from,
+            other: pair.other_of(from),
         })
     }
 }
@@ -911,10 +979,35 @@ fn resolve_listen(args: &Args) -> Result<(Vec<SocketAddr>, Option<rfc5780::Plan>
     addresses.sort_unstable();
     addresses.dedup();
 
+    if args.alt_peer.is_some() && args.alt_listen.is_some() {
+        return Err(
+            "--alt-peer cannot be combined with --alt-listen: --alt-peer uses another cluster \
+             member's IP (cluster federation), --alt-listen binds a second local IP"
+                .to_string(),
+        );
+    }
+    if args.cluster_listen.is_some() && args.alt_listen.is_some() {
+        return Err(
+            "--alt-listen cannot be used with --cluster-listen: a member only owns one IP in a \
+             cluster; use --alt-peer <ID> --alt-port <PORT> for federated RFC 5780, or run a \
+             standalone single-instance RFC 5780 endpoint without --cluster-listen"
+                .to_string(),
+        );
+    }
+    if args.cluster_listen.is_some() && args.alt_peer.is_none() && args.alt_port.is_some() {
+        return Err(
+            "--alt-port in a cluster needs --alt-peer <ID>: a standalone --alt-port has no \
+             second IP; use --alt-peer <ID> --alt-port <PORT> for federated RFC 5780, or run a \
+             standalone single-instance RFC 5780 endpoint with --alt-listen"
+                .to_string(),
+        );
+    }
+
     let Some(other) = args.alt_listen else {
-        if args.alt_port.is_some() {
+        if args.alt_peer.is_none() && args.alt_port.is_some() {
             return Err(
-                "--alt-port only makes sense together with --alt-listen (RFC 5780)".to_string(),
+                "--alt-port only makes sense together with --alt-listen or --alt-peer (RFC 5780)"
+                    .to_string(),
             );
         }
         return Ok((addresses, None));
@@ -966,15 +1059,23 @@ struct Bound {
 fn bind(
     addresses: &[SocketAddr],
     plan: Option<rfc5780::Plan>,
+    federation_socket: Option<SocketAddr>,
     tcp: bool,
 ) -> std::io::Result<Bound> {
-    let mut udp_addresses: Vec<SocketAddr> = Vec::with_capacity(addresses.len() + 4);
+    let mut udp_addresses: Vec<SocketAddr> = Vec::with_capacity(addresses.len() + 5);
     let mut tcp_addresses: Vec<SocketAddr> = Vec::with_capacity(addresses.len() + 2);
     if let Some(plan) = plan {
         udp_addresses.extend(plan.sockets());
         if tcp {
             tcp_addresses.extend(plan.tcp_listeners());
         }
+    }
+    if let Some(address) = federation_socket
+        && !udp_addresses.contains(&address)
+    {
+        // Federated RFC 5780: the participant's own alt-port socket (STUN
+        // Binding only; no TURN, no TCP listener).
+        udp_addresses.push(address);
     }
     // 普通 Binding 的地址（多 v4 / 全部 v6）：已在计划的 socket 集合里就跳过。
     for address in addresses {
@@ -1311,18 +1412,43 @@ fn build_cluster(args: &Args) -> Result<Option<cluster::Config>, String> {
     let any = args.cluster_listen.is_some()
         || !args.cluster_peer.is_empty()
         || args.cluster_secret.is_some()
-        || args.cluster_instance_id.is_some();
+        || args.cluster_instance_id.is_some()
+        || args.alt_peer.is_some();
     if !any {
         return Ok(None);
     }
     let Some(listen) = args.cluster_listen else {
         return Err(
-            "--cluster-peer / --cluster-secret / --cluster-instance-id need --cluster-listen"
+            "--cluster-peer / --cluster-secret / --cluster-instance-id / --alt-peer need \
+             --cluster-listen"
                 .to_string(),
         );
     };
     if !args.turn {
         return Err("--cluster-listen needs --turn (it routes TURN allocations)".to_string());
+    }
+    if args.alt_peer.is_some() && args.alt_listen.is_some() {
+        return Err(
+            "--alt-peer cannot be combined with --alt-listen: --alt-peer uses another cluster \
+             member's IP (cluster federation), --alt-listen binds a second local IP"
+                .to_string(),
+        );
+    }
+    if args.alt_listen.is_some() {
+        return Err(
+            "--alt-listen cannot be used with --cluster-listen: a member only owns one IP in a \
+             cluster; use --alt-peer <ID> --alt-port <PORT> for federated RFC 5780, or run a \
+             standalone single-instance RFC 5780 endpoint without --cluster-listen"
+                .to_string(),
+        );
+    }
+    if args.alt_peer.is_none() && args.alt_port.is_some() {
+        return Err(
+            "--alt-port in a cluster needs --alt-peer <ID>: a standalone --alt-port has no \
+             second IP; use --alt-peer <ID> --alt-port <PORT> for federated RFC 5780, or run a \
+             standalone single-instance RFC 5780 endpoint with --alt-listen"
+                .to_string(),
+        );
     }
     if args.cluster_peer.is_empty() {
         return Err(
@@ -1411,6 +1537,111 @@ fn build_cluster(args: &Args) -> Result<Option<cluster::Config>, String> {
             ));
         }
     }
+    let (alt_peer, alt_port, listen_ipv4, alt_other_ipv4) = match &args.alt_peer {
+        None => (None, None, Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED),
+        Some(peer_id) => {
+            if peer_id.is_empty() {
+                return Err("--alt-peer must not be empty".to_string());
+            }
+            if peer_id == &instance_id {
+                return Err(format!(
+                    "--alt-peer {peer_id:?} points at this instance; the RFC 5780 ring needs a \
+                     different member as the other IP"
+                ));
+            }
+            let Some(alt_port) = args.alt_port else {
+                return Err(
+                    "--alt-peer needs an explicit --alt-port <PORT> (all participating members \
+                     must use the same port)"
+                        .to_string(),
+                );
+            };
+            if alt_port == 0 {
+                return Err("--alt-port 0 is not a usable port".to_string());
+            }
+            if alt_port == listen_port {
+                return Err(format!(
+                    "--alt-port {alt_port} must differ from the --listen port {listen_port}: \
+                     CHANGE-REQUEST needs a second port"
+                ));
+            }
+            if alt_port == listen.port() {
+                return Err(format!(
+                    "--alt-port {alt_port} conflicts with --cluster-listen port {}; pick a \
+                     separate port",
+                    listen.port()
+                ));
+            }
+            if tls_port == Some(alt_port) || dtls_port == Some(alt_port) {
+                return Err(format!(
+                    "--alt-port {alt_port} conflicts with a TURN TLS/DTLS listen port; pick a \
+                     separate port"
+                ));
+            }
+            // Federation needs exactly one concrete IPv4 --listen address: a
+            // wildcard (0.0.0.0) does not name the source IP, and multiple
+            // concrete IPv4 addresses make the "primary" ambiguous. Ignore
+            // wildcards instead of picking them first; `--listen-v6` never
+            // participates.
+            let mut concrete_ipv4: Vec<Ipv4Addr> = Vec::new();
+            for address in &args.listen {
+                let std::net::IpAddr::V4(ip) = address.ip() else {
+                    continue;
+                };
+                if ip.is_unspecified() {
+                    continue;
+                }
+                if !concrete_ipv4.contains(&ip) {
+                    concrete_ipv4.push(ip);
+                }
+            }
+            let listen_ipv4 = match concrete_ipv4.as_slice() {
+                [ip] => *ip,
+                [] => {
+                    return Err(
+                        "--alt-peer needs exactly one concrete IPv4 --listen address (wildcard \
+                         0.0.0.0 and --listen-v6 do not name a source IP; RFC 5780 \
+                         CHANGE-REQUEST switches between two IPv4 addresses)"
+                            .to_string(),
+                    );
+                }
+                _ => {
+                    return Err(format!(
+                        "--alt-peer needs exactly one concrete IPv4 --listen address, found {} \
+                         ({:?}); list exactly one concrete IPv4 for the RFC 5780 primary",
+                        concrete_ipv4.len(),
+                        concrete_ipv4
+                    ));
+                }
+            };
+            let Some(target) = peers.iter().find(|member| &member.id == peer_id) else {
+                return Err(format!(
+                    "--alt-peer target {peer_id:?} is not in --cluster-peer; list the whole \
+                     cluster (self included)"
+                ));
+            };
+            let std::net::IpAddr::V4(alt_other_ipv4) = target.addr.ip() else {
+                return Err(format!(
+                    "--alt-peer target {peer_id:?} ({}) must be an IPv4 --cluster-listen address: \
+                     RFC 5780 federation supports IPv4 only",
+                    target.addr
+                ));
+            };
+            if args.cluster_secret.as_deref().is_none_or(str::is_empty) {
+                return Err(
+                    "--alt-peer (RFC 5780 federation) needs a non-empty --cluster-secret: \
+                     cluster frames can trigger UDP emission"
+                        .to_string(),
+                );
+            }
+            (
+                Some(peer_id.clone()),
+                Some(alt_port),
+                listen_ipv4,
+                alt_other_ipv4,
+            )
+        }
+    };
     let config = cluster::Config {
         instance_id,
         listen,
@@ -1422,6 +1653,10 @@ fn build_cluster(args: &Args) -> Result<Option<cluster::Config>, String> {
         tcp_relay_ports,
         tls_listen: args.turn_tls_listen.clone(),
         dtls_listen: args.turn_dtls_listen.clone(),
+        alt_peer,
+        alt_port,
+        listen_ipv4,
+        alt_other_ipv4,
     };
     config.validate()?;
     Ok(Some(config))
@@ -1492,6 +1727,18 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // 多实例：同为启动期校验，必须在绑定之前完成（联邦 alt socket 与端口冲突
+    // 需要先把错误说清楚，而不是落到裸 `Address already in use`）。
+    let cluster_config = match build_cluster(&args) {
+        Ok(config) => config,
+        Err(message) => {
+            tracing::error!(%message, "rstun: invalid multi-instance configuration");
+            return ExitCode::FAILURE;
+        }
+    };
+    let federation_socket = cluster_config
+        .as_ref()
+        .and_then(cluster::Config::federation_socket);
 
     // 抗滥用：仅当给了开关才建表/建信号量；`None` 时下面所有路径与 26.410.100 一致。
     let admission = match build_policy(&args).and_then(|policy| match policy {
@@ -1505,7 +1752,7 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         }
     };
 
-    let Bound { udp, tcp } = match bind(&addresses, plan, args.tcp) {
+    let Bound { udp, tcp } = match bind(&addresses, plan, federation_socket, args.tcp) {
         Ok(bound) => bound,
         Err(error) => {
             tracing::error!(%error, "rstun: failed to bind");
@@ -1556,14 +1803,6 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         // `OnceLock` only accepts the first value; startup is the only writer.
         stats.set_turn(turn.clone());
     }
-    // 多实例：同为启动期校验。未写 `--cluster-*` 时 `None`，下面不建任务、不改任何键。
-    let cluster_config = match build_cluster(&args) {
-        Ok(config) => config,
-        Err(message) => {
-            tracing::error!(%message, "rstun: invalid multi-instance configuration");
-            return ExitCode::FAILURE;
-        }
-    };
     // TLS/DTLS material is read **before** anything is served: a bad path or an
     // unusable pair must never degrade into "plaintext on the turns port".
     // Absent in a lean build (`default = []`): `build_turn` already refused the
@@ -1613,6 +1852,7 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
     // `CHANGE-REQUEST` able to answer from a different one.
     let context = Arc::new(ServerContext {
         plan,
+        federation: OnceLock::new(),
         udp: udp.clone(),
         mapped_address: args.mapped_address,
         admission: admission.clone(),
@@ -1647,6 +1887,26 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
             if let Err(message) = node.handshake().await {
                 tracing::error!(%message, "rstun: invalid multi-instance configuration");
                 return ExitCode::FAILURE;
+            }
+            let federation = match node.federation_plan() {
+                Ok(plan) => plan,
+                Err(message) => {
+                    tracing::error!(%message, "rstun: invalid multi-instance configuration");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(plan) = federation {
+                context.set_federation(plan.clone());
+                tracing::info!(
+                    instance = %plan.instance_id,
+                    primary = %plan.primary(),
+                    alt = %plan.alt(),
+                    successor = %plan.successor.id,
+                    successor_ip = %plan.successor.ip,
+                    predecessor = %plan.predecessor.id,
+                    predecessor_ip = %plan.predecessor.ip,
+                    "rstun: RFC 5780 federation enabled (four-address ring via --alt-peer)"
+                );
             }
             tracing::info!(
                 instance = node.instance_id(),
@@ -2056,7 +2316,7 @@ fn redirect_is_guarded(
         return false;
     }
     protocol::response_port(message.body).is_some()
-        || (context.plan.is_some()
+        || (context.is_rfc5780_enabled()
             && protocol::change_request(message.body)
                 .filter(protocol::ChangeRequest::any)
                 .is_some())
@@ -2328,18 +2588,13 @@ fn response_route(
         Transport::Tcp => (local, peer),
         Transport::Udp => {
             // RFC 5780 §5: a server that cannot honour CHANGE-REQUEST simply
-            // answers from the socket the request arrived on. Only the plan's
-            // four sockets can honour it — `Plan::flipped` treats any other
+            // answers from the socket the request arrived on. Only the active
+            // plan's sockets can honour it — `Plan::flipped` treats any other
             // address as "primary", which would silently move the answer of a
             // plain `--listen`/`--listen-v6` socket to a foreign address.
-            let from = context
-                .plan
-                .filter(|plan| plan.is_plan_socket(local))
-                .and_then(|plan| {
-                    protocol::change_request(message.body)
-                        .filter(protocol::ChangeRequest::any)
-                        .map(|request| plan.changed(local, request))
-                })
+            let from = protocol::change_request(message.body)
+                .filter(protocol::ChangeRequest::any)
+                .and_then(|request| context.changed_socket(local, request))
                 .unwrap_or(local);
             let to = match protocol::response_port(message.body) {
                 // Any 16-bit port is a legal destination; whether anything
@@ -2351,7 +2606,15 @@ fn response_route(
             (from, to)
         }
     };
-    (from, to, context.addresses(from))
+    // RFC 5780 is UDP-only in federation mode: a federated member's TCP
+    // Binding must not emit RESPONSE-ORIGIN / OTHER-ADDRESS (single-instance
+    // TCP behaviour is unchanged).
+    let addresses = if transport == Transport::Tcp && context.is_federated() {
+        None
+    } else {
+        context.addresses(local, from)
+    };
+    (from, to, addresses)
 }
 
 /// [`decide`], with the abuse guard's reflection check and the optional
@@ -2825,8 +3088,9 @@ async fn respond_to_datagram(
 ) {
     // TURN 先于 STUN：`--turn` 关闭时 `handle` 不会被调用（`None`），字节与
     // 26.410.100 一致。开启后 ChannelData / TURN method 在此分流，Binding 仍走原路。
+    // 联邦 alt 端口只服务 STUN Binding（不进入集群 TURN 归属/中继）。
     let turn_decision = match stats.turn() {
-        Some(turn) => {
+        Some(turn) if !context.is_federation_alt_socket(local) => {
             turn.handle(
                 datagram,
                 peer,
@@ -2837,7 +3101,7 @@ async fn respond_to_datagram(
             )
             .await
         }
-        None => None,
+        _ => None,
     };
     let decision = match turn_decision {
         Some(decision) => decision,
@@ -2895,44 +3159,88 @@ async fn respond_to_datagram(
             // `from` is the *source* address (CHANGE-REQUEST picks another
             // socket we hold); `to` is the *destination* (RESPONSE-PORT moves
             // only the port — the IP stays the one the request came from).
-            let target = context.socket_for(from);
-            let Some(target) = target else {
-                // Internal invariant violation: the plan only ever names sockets
-                // this process bound, so this is a bug, not a client error.
-                // Answer 500 (best effort) rather than leave the client waiting.
-                stats.count_dropped(Transport::Udp);
-                tracing::error!(
-                    %local,
-                    %peer,
-                    %from,
-                    "rstun: no socket bound for the requested response address"
-                );
-                send_server_error(
-                    socket,
-                    local,
-                    peer,
-                    datagram,
-                    stats,
-                    protocol::ERROR_SERVER_ERROR,
-                )
-                .await;
-                return;
-            };
-            match target.send_to(&bytes, to).await {
-                Ok(_) => stats.count_answered(Transport::Udp),
-                Err(error) => {
-                    tracing::warn!(
-                        %local,
-                        %from,
-                        %to,
-                        %error,
-                        "rstun: UDP send_to failed (RFC 5780)"
-                    );
-                    if let Some(code) = server_error_for(&error) {
-                        send_server_error(socket, local, peer, datagram, stats, code).await;
+            if let Some(target) = context.socket_for(from) {
+                match target.send_to(&bytes, to).await {
+                    Ok(_) => stats.count_answered(Transport::Udp),
+                    Err(error) => {
+                        tracing::warn!(
+                            %local,
+                            %from,
+                            %to,
+                            %error,
+                            "rstun: UDP send_to failed (RFC 5780)"
+                        );
+                        if let Some(code) = server_error_for(&error) {
+                            send_server_error(socket, local, peer, datagram, stats, code).await;
+                        }
                     }
                 }
+                return;
             }
+            // Federated RFC 5780: `from` lives on another cluster member
+            // (the successor/predecessor). Ask that member to emit the exact
+            // already-built response from its socket; success counts as
+            // answered here (once), failure is an explicit 500 from the entry.
+            if let Some(remote_peer) = context
+                .federation()
+                .and_then(|plan| plan.remote_owner(from))
+                .map(str::to_string)
+            {
+                let cluster = stats.turn().and_then(|turn| turn.cluster()).cloned();
+                let member = cluster
+                    .as_ref()
+                    .and_then(|cluster| cluster.member_by_id(&remote_peer));
+                let emitted = match (cluster.as_ref(), member) {
+                    (Some(cluster), Some(member)) => {
+                        cluster.emit_binding(&member, from, to, &bytes).await
+                    }
+                    _ => Err("cluster peer is not configured".to_string()),
+                };
+                match emitted {
+                    Ok(()) => stats.count_answered(Transport::Udp),
+                    Err(reason) => {
+                        tracing::warn!(
+                            cluster = "emit",
+                            peer_instance = %remote_peer,
+                            client = %to,
+                            target = %from,
+                            %local,
+                            %peer,
+                            error = %reason,
+                            "rstun: RFC 5780 federation emission failed, answering 500 Server Error"
+                        );
+                        send_server_error(
+                            socket,
+                            local,
+                            peer,
+                            datagram,
+                            stats,
+                            protocol::ERROR_SERVER_ERROR,
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+            // Internal invariant violation: the plan only ever names sockets
+            // this process bound, so this is a bug, not a client error.
+            // Answer 500 (best effort) rather than leave the client waiting.
+            stats.count_dropped(Transport::Udp);
+            tracing::error!(
+                %local,
+                %peer,
+                %from,
+                "rstun: no socket bound for the requested response address"
+            );
+            send_server_error(
+                socket,
+                local,
+                peer,
+                datagram,
+                stats,
+                protocol::ERROR_SERVER_ERROR,
+            )
+            .await;
         }
         Ok(Decision::Ignore(reason)) => {
             stats.count_ignored(Transport::Udp);
@@ -4682,6 +4990,7 @@ mod tests {
         // `CHANGE-REQUEST` can only pick from this table (nothing else to pick),
         // while `RESPONSE-PORT` needs no table at all — it names a destination.
         let context = Arc::new(ServerContext {
+            federation: Default::default(),
             plan: None,
             udp: vec![(address, socket.clone())],
             mapped_address: false,
@@ -4705,6 +5014,7 @@ mod tests {
     /// same IP so the changed socket is one we actually hold.
     fn rfc5780_context() -> ServerContext {
         ServerContext {
+            federation: Default::default(),
             admission: None,
             fingerprint: None,
             alternate_server: None,
@@ -4773,6 +5083,7 @@ mod tests {
 
             // Keep the context alive: the listener tasks hold their own `Arc`s.
             let context = Arc::new(ServerContext {
+                federation: Default::default(),
                 plan: Some(plan),
                 udp: sockets.clone(),
                 mapped_address: false,
@@ -4893,6 +5204,7 @@ mod tests {
         let server_address = listener.local_addr().unwrap();
         let stats = Arc::new(ServerStats::default());
         let context = Arc::new(ServerContext {
+            federation: Default::default(),
             plan: None,
             udp: Vec::new(),
             mapped_address: false,
@@ -5192,7 +5504,7 @@ mod tests {
         addresses: &[SocketAddr],
         plan: rfc5780::Plan,
     ) -> Option<()> {
-        let bound = match bind(addresses, Some(plan), true) {
+        let bound = match bind(addresses, Some(plan), None, true) {
             Ok(bound) => bound,
             Err(error) => {
                 eprintln!("skipping multi-address test: cannot bind: {error}");
@@ -5200,6 +5512,7 @@ mod tests {
             }
         };
         let context = Arc::new(ServerContext {
+            federation: Default::default(),
             plan: Some(plan),
             udp: bound.udp.clone(),
             mapped_address: false,
@@ -5583,7 +5896,7 @@ mod tests {
         // 把 alt socket（`.2:P`，同时是 TCP listener）再写进 --listen：它已在
         // plan 里，bind() 必须跳过，否则第二次 bind 会 `Address in use`。
         let addresses = [primary, SocketAddr::new(alt_ip, port)];
-        let bound = match bind(&addresses, Some(plan), true) {
+        let bound = match bind(&addresses, Some(plan), None, true) {
             Ok(bound) => bound,
             Err(error) => {
                 eprintln!("skipping bind-dedupe test: cannot bind: {error}");
@@ -5617,7 +5930,7 @@ mod tests {
             return;
         };
         let plan = rfc5780::Plan::new(primary, alt_ip, other_port);
-        let bound = match bind(&[primary], Some(plan), false) {
+        let bound = match bind(&[primary], Some(plan), None, false) {
             Ok(bound) => bound,
             Err(error) => {
                 eprintln!("skipping alt-listen-udp-only test: cannot bind: {error}");
@@ -5659,6 +5972,72 @@ mod tests {
                 );
             }
             other => panic!("TCP must answer in-band, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn federated_tcp_binding_omits_rfc5780_attributes_while_udp_keeps_them() {
+        let context = ServerContext {
+            federation: OnceLock::new(),
+            plan: None,
+            ..ServerContext::default()
+        };
+        context.set_federation(rfc5780::FederationPlan {
+            instance_id: "a".to_string(),
+            self_ip: Ipv4Addr::new(127, 0, 0, 1),
+            listen_port: 3478,
+            alt_port: 3479,
+            successor: rfc5780::FederationMember {
+                id: "b".to_string(),
+                ip: Ipv4Addr::new(127, 0, 0, 2),
+            },
+            predecessor: rfc5780::FederationMember {
+                id: "b".to_string(),
+                ip: Ipv4Addr::new(127, 0, 0, 2),
+            },
+        });
+        let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+
+        let tcp = decide(
+            &binding_request([0x46; 12]),
+            peer,
+            local,
+            Transport::Tcp,
+            &context,
+            TEST_SOFTWARE,
+        )
+        .unwrap();
+        match tcp {
+            Decision::Respond(response) => {
+                let message = protocol::parse(&response).unwrap();
+                assert_eq!(
+                    response_addresses(&message),
+                    (None, None),
+                    "federated TCP Binding is UDP-only and must omit RFC 5780 attributes"
+                );
+            }
+            other => panic!("TCP must answer in-band, got {other:?}"),
+        }
+
+        let udp = decide(
+            &binding_request([0x47; 12]),
+            peer,
+            local,
+            Transport::Udp,
+            &context,
+            TEST_SOFTWARE,
+        )
+        .unwrap();
+        match udp {
+            Decision::Respond(response) => {
+                let message = protocol::parse(&response).unwrap();
+                assert_eq!(
+                    response_addresses(&message),
+                    (Some(local), Some("127.0.0.2:3479".parse().unwrap()))
+                );
+            }
+            other => panic!("UDP must answer in-band, got {other:?}"),
         }
     }
 
@@ -5844,6 +6223,7 @@ mod tests {
         let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
         let decide_with = |mapped_address: bool| {
             let context = ServerContext {
+                federation: Default::default(),
                 plan: None,
                 udp: Vec::new(),
                 mapped_address,
@@ -6281,6 +6661,7 @@ mod tests {
     /// `--alt-listen` shape: a plan exists, so answers carry the RFC 5780 pair.
     fn alt_listen_context(policy: limit::Policy) -> ServerContext {
         ServerContext {
+            federation: Default::default(),
             plan: Some(rfc5780::Plan::new(
                 "127.0.0.1:3478".parse().unwrap(),
                 "127.0.0.2".parse().unwrap(),
@@ -6853,6 +7234,7 @@ mod tests {
         })
         .unwrap();
         let context = Arc::new(ServerContext {
+            federation: Default::default(),
             plan: None,
             udp: vec![(address, socket.clone())],
             mapped_address: false,
@@ -6926,6 +7308,7 @@ mod tests {
         })
         .unwrap();
         let context = Arc::new(ServerContext {
+            federation: Default::default(),
             plan: None,
             udp: vec![(address, socket.clone())],
             mapped_address: false,
@@ -6983,6 +7366,7 @@ mod tests {
         let socket = Arc::new(udp_socket("127.0.0.1:0".parse().unwrap()).unwrap());
         let address = socket.local_addr().unwrap();
         let context = Arc::new(ServerContext {
+            federation: Default::default(),
             plan: None,
             udp: vec![(address, socket.clone())],
             mapped_address: false,
@@ -9354,6 +9738,270 @@ mod tests {
         assert_binding_success(&response, TEST_TRANSACTION, client.local_addr().unwrap());
         assert_eq!(stats.counters(), (2, 2, 0));
     }
+
+    /// End-to-end RFC 5780 federation: two cluster members on `127.0.0.1` and
+    /// `127.0.0.2` share the primary and alt ports, mutually point at each
+    /// other with `--alt-peer`, and answer all four CHANGE-REQUEST paths from
+    /// the real four addresses. Also covers the 500 path when the peer emits.
+    #[tokio::test]
+    async fn federated_rfc5780_ring_answers_all_paths_and_peer_down_is_500() {
+        if std::net::UdpSocket::bind("127.0.0.2:0").is_err() {
+            eprintln!("skipping federated RFC 5780 test: 127.0.0.2 is not configured");
+            return;
+        }
+        // Find two adjacent shared UDP ports free on both loopback addresses.
+        let mut sockets = None;
+        'find: for base in (21000..23000u16).step_by(2) {
+            let port = base;
+            let alt_port = base + 1;
+            let mut bound = Vec::with_capacity(4);
+            for (ip, p) in [
+                ([127, 0, 0, 1], port),
+                ([127, 0, 0, 1], alt_port),
+                ([127, 0, 0, 2], port),
+                ([127, 0, 0, 2], alt_port),
+            ] {
+                let address = SocketAddr::from((ip, p));
+                match udp_socket(address) {
+                    Ok(socket) => bound.push((address, Arc::new(socket))),
+                    Err(_) => continue 'find,
+                }
+            }
+            sockets = Some((port, alt_port, bound));
+            break;
+        }
+        let Some((port, alt_port, bound)) = sockets else {
+            eprintln!("skipping federated RFC 5780 test: no shared loopback ports");
+            return;
+        };
+        let a_primary = SocketAddr::from(([127, 0, 0, 1], port));
+        let a_alt = SocketAddr::from(([127, 0, 0, 1], alt_port));
+        let b_primary = SocketAddr::from(([127, 0, 0, 2], port));
+        let b_alt = SocketAddr::from(([127, 0, 0, 2], alt_port));
+        let mut bound = bound.into_iter();
+        let (_, a_primary_socket) = bound.next().unwrap();
+        let (_, a_alt_socket) = bound.next().unwrap();
+        let (_, b_primary_socket) = bound.next().unwrap();
+        let (_, b_alt_socket) = bound.next().unwrap();
+
+        let secret = b"federation-secret";
+        let make_config =
+            |id: &str, listen: &str, self_ip: [u8; 4], other_ip: [u8; 4], alt_peer: &str| {
+                cluster::Config {
+                    instance_id: id.to_string(),
+                    listen: listen.parse().unwrap(),
+                    peers: vec![
+                        cluster::Member {
+                            id: "a".to_string(),
+                            addr: "127.0.0.1:0".parse().unwrap(),
+                        },
+                        cluster::Member {
+                            id: "b".to_string(),
+                            addr: "127.0.0.2:0".parse().unwrap(),
+                        },
+                    ],
+                    secret: Some(secret.to_vec()),
+                    listen_port: port,
+                    tls_port: None,
+                    dtls_port: None,
+                    tcp_relay_ports: None,
+                    tls_listen: Vec::new(),
+                    dtls_listen: Vec::new(),
+                    alt_peer: Some(alt_peer.to_string()),
+                    alt_port: Some(alt_port),
+                    listen_ipv4: Ipv4Addr::from(self_ip),
+                    alt_other_ipv4: Ipv4Addr::from(other_ip),
+                }
+            };
+        let config_a = make_config("a", "127.0.0.1:0", [127, 0, 0, 1], [127, 0, 0, 2], "b");
+        let config_b = make_config("b", "127.0.0.2:0", [127, 0, 0, 2], [127, 0, 0, 1], "a");
+        let (node_a, listener_a) = cluster::Cluster::bind(config_a).await.expect("bind a");
+        let (node_b, listener_b) = cluster::Cluster::bind(config_b).await.expect("bind b");
+        let members = vec![
+            cluster::Member {
+                id: "a".to_string(),
+                addr: node_a.listen(),
+            },
+            cluster::Member {
+                id: "b".to_string(),
+                addr: node_b.listen(),
+            },
+        ];
+        node_a.set_peers(members.clone()).unwrap();
+        node_b.set_peers(members).unwrap();
+
+        let make_context = |primary_socket: Arc<UdpSocket>,
+                            primary_addr: SocketAddr,
+                            alt_socket: Arc<UdpSocket>,
+                            alt_addr: SocketAddr| {
+            Arc::new(ServerContext {
+                plan: None,
+                federation: OnceLock::new(),
+                udp: vec![(primary_addr, primary_socket), (alt_addr, alt_socket)],
+                mapped_address: false,
+                admission: None,
+                fingerprint: None,
+                alternate_server: None,
+                auth: None,
+            })
+        };
+        let context_a = make_context(
+            a_primary_socket.clone(),
+            a_primary,
+            a_alt_socket.clone(),
+            a_alt,
+        );
+        let context_b = make_context(
+            b_primary_socket.clone(),
+            b_primary,
+            b_alt_socket.clone(),
+            b_alt,
+        );
+        let stats_a = Arc::new(ServerStats::default());
+        let stats_b = Arc::new(ServerStats::default());
+        let turn_a = Arc::new(turn::Turn::new(turn::Config::default(), "rstun/test"));
+        let turn_b = Arc::new(turn::Turn::new(turn::Config::default(), "rstun/test"));
+        stats_a.set_turn(turn_a.clone());
+        stats_b.set_turn(turn_b.clone());
+        turn_a.set_cluster(node_a.clone());
+        turn_b.set_cluster(node_b.clone());
+        node_a.start(Arc::downgrade(&turn_a), context_a.clone(), listener_a);
+        node_b.start(Arc::downgrade(&turn_b), context_b.clone(), listener_b);
+        node_a.handshake().await.expect("cluster a HELLO");
+        node_b.handshake().await.expect("cluster b HELLO");
+        let plan_a = node_a
+            .federation_plan()
+            .unwrap()
+            .expect("a federation plan");
+        let plan_b = node_b
+            .federation_plan()
+            .unwrap()
+            .expect("b federation plan");
+        assert_eq!(plan_a.successor.id, "b");
+        assert_eq!(plan_a.predecessor.id, "b");
+        assert_eq!(plan_b.successor.id, "a");
+        context_a.set_federation(plan_a);
+        context_b.set_federation(plan_b);
+
+        let mut tasks = Vec::new();
+        for (socket, context, stats) in [
+            (a_primary_socket, context_a.clone(), stats_a.clone()),
+            (a_alt_socket, context_a.clone(), stats_a.clone()),
+            (b_primary_socket, context_b.clone(), stats_b.clone()),
+            (b_alt_socket, context_b.clone(), stats_b.clone()),
+        ] {
+            tasks.push(tokio::spawn(serve_udp(
+                socket,
+                context,
+                Arc::from(TEST_SOFTWARE),
+                stats,
+            )));
+        }
+        // Give the spawned UDP listeners a moment to enter recv.
+        tokio::task::yield_now().await;
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let exchange = |request: Vec<u8>, target: SocketAddr| {
+            let client = &client;
+            async move {
+                client.send_to(&request, target).await.unwrap();
+                let mut buffer = [0_u8; 2048];
+                let (length, from) =
+                    tokio::time::timeout(Duration::from_secs(3), client.recv_from(&mut buffer))
+                        .await
+                        .expect("federated RFC 5780 response timed out")
+                        .unwrap();
+                (buffer[..length].to_vec(), from)
+            }
+        };
+        let assert_response = |response: &[u8],
+                               from: SocketAddr,
+                               expected_from: SocketAddr,
+                               origin: SocketAddr,
+                               other: SocketAddr| {
+            assert_eq!(from, expected_from);
+            let message = protocol::parse(response).expect("response parses");
+            assert_eq!(response_addresses(&message), (Some(origin), Some(other)));
+        };
+
+        for (sequence, flags, expected_from, origin, other) in [
+            (0x31, None, a_primary, a_primary, b_alt),
+            (0x32, Some(protocol::CHANGE_PORT), a_alt, a_alt, b_primary),
+            (0x33, Some(protocol::CHANGE_IP), b_primary, b_primary, a_alt),
+            (
+                0x34,
+                Some(protocol::CHANGE_IP | protocol::CHANGE_PORT),
+                b_alt,
+                b_alt,
+                a_primary,
+            ),
+        ] {
+            let request = match flags {
+                Some(flags) => change_request([sequence; 12], flags),
+                None => binding_request([sequence; 12]),
+            };
+            let (response, from) = exchange(request, a_primary).await;
+            assert_response(&response, from, expected_from, origin, other);
+        }
+
+        // Direct probe of OTHER-ADDRESS (b_alt) answers symmetrically.
+        let (response, from) = exchange(binding_request([0x41; 12]), b_alt).await;
+        assert_response(&response, from, b_alt, b_alt, a_primary);
+        // change-ip on b_alt asks the predecessor (a) to emit from a_alt.
+        let (response, from) =
+            exchange(change_request([0x42; 12], protocol::CHANGE_IP), b_alt).await;
+        assert_response(&response, from, a_alt, a_alt, b_primary);
+
+        // The alt socket is STUN-Binding-only: a TURN method falls through to
+        // the STUN path (400), never into TURN/cluster handling.
+        let allocate = {
+            let mut bytes = Vec::with_capacity(HEADER_LEN);
+            bytes.extend_from_slice(&0x0003_u16.to_be_bytes());
+            bytes.extend_from_slice(&0_u16.to_be_bytes());
+            bytes.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+            bytes.extend_from_slice(&[0x43; 12]);
+            bytes
+        };
+        let (response, from) = exchange(allocate, a_alt).await;
+        assert_eq!(from, a_alt);
+        assert_eq!(error_attribute_types(&response).0, 400);
+
+        // Peer down: remote-emission paths answer 500 from the entry socket,
+        // while local/no-change and change-port keep working.
+        node_b.shutdown();
+        let (received_before, answered_before, dropped_before) = stats_a.counters();
+        let (response, from) =
+            exchange(change_request([0x51; 12], protocol::CHANGE_IP), a_primary).await;
+        assert_eq!(from, a_primary);
+        assert_eq!(error_attribute_types(&response).0, 500);
+        let (response, from) = exchange(binding_request([0x52; 12]), a_primary).await;
+        assert_response(&response, from, a_primary, a_primary, b_alt);
+        let (response, from) =
+            exchange(change_request([0x53; 12], protocol::CHANGE_PORT), a_primary).await;
+        assert_response(&response, from, a_alt, a_alt, b_primary);
+        let (received_after, answered_after, dropped_after) = stats_a.counters();
+        assert_eq!(
+            received_after - received_before,
+            3,
+            "all three requests reached the entry listener"
+        );
+        assert_eq!(
+            answered_after - answered_before,
+            3,
+            "500 and local 200 answers are all delivered, never silently dropped"
+        );
+        assert_eq!(
+            dropped_after - dropped_before,
+            0,
+            "peer-down answers must not be counted as dropped datagrams"
+        );
+
+        for task in tasks {
+            task.abort();
+        }
+        node_a.shutdown();
+        node_b.shutdown();
+    }
 }
 
 #[cfg(test)]
@@ -9405,5 +10053,194 @@ mod cluster_config_tests {
         args.tcp_relay_ports = Some("50100-50199".to_string());
         let config = build_cluster(&args).expect("valid").expect("enabled");
         assert_eq!(config.tcp_relay_ports, Some((50100, 50199)));
+    }
+
+    fn federation_base() -> Args {
+        Args {
+            turn: true,
+            listen: vec!["127.0.0.1:3478".parse().unwrap()],
+            cluster_listen: Some("127.0.0.1:34970".parse().unwrap()),
+            cluster_peer: vec![
+                "a@127.0.0.1:34970".to_string(),
+                "b@127.0.0.2:34970".to_string(),
+            ],
+            cluster_instance_id: Some("a".to_string()),
+            cluster_secret: Some("federation-secret".to_string()),
+            alt_peer: Some("b".to_string()),
+            alt_port: Some(3479),
+            ..Args::default()
+        }
+    }
+
+    #[test]
+    fn federation_config_requires_alt_port_peer_and_secret() {
+        let config = build_cluster(&federation_base())
+            .expect("valid federation")
+            .expect("enabled");
+        assert_eq!(config.alt_peer.as_deref(), Some("b"));
+        assert_eq!(config.alt_port, Some(3479));
+        assert_eq!(config.listen_ipv4, Ipv4Addr::new(127, 0, 0, 1));
+        assert_eq!(config.alt_other_ipv4, Ipv4Addr::new(127, 0, 0, 2));
+        assert_eq!(
+            config.federation_socket(),
+            Some("127.0.0.1:3479".parse().unwrap())
+        );
+
+        let mut args = federation_base();
+        args.alt_port = None;
+        let error = build_cluster(&args).expect_err("alt-port required");
+        assert!(error.contains("--alt-port"), "{error}");
+
+        let mut args = federation_base();
+        args.alt_peer = Some("a".to_string());
+        let error = build_cluster(&args).expect_err("self target");
+        assert!(error.contains("points at this instance"), "{error}");
+
+        let mut args = federation_base();
+        args.alt_peer = Some("c".to_string());
+        let error = build_cluster(&args).expect_err("unknown target");
+        assert!(error.contains("not in --cluster-peer"), "{error}");
+
+        let mut args = federation_base();
+        args.cluster_secret = None;
+        let error = build_cluster(&args).expect_err("secret required");
+        assert!(error.contains("--cluster-secret"), "{error}");
+
+        let mut args = federation_base();
+        args.cluster_secret = Some(String::new());
+        let error = build_cluster(&args).expect_err("empty secret refused");
+        assert!(error.contains("--cluster-secret"), "{error}");
+
+        let mut args = federation_base();
+        args.alt_port = Some(3478);
+        let error = build_cluster(&args).expect_err("same as listen port");
+        assert!(error.contains("must differ"), "{error}");
+
+        let mut args = federation_base();
+        args.alt_port = Some(34970);
+        let error = build_cluster(&args).expect_err("same as cluster port");
+        assert!(error.contains("--cluster-listen"), "{error}");
+
+        let mut args = federation_base();
+        args.listen = vec!["0.0.0.0:3478".parse().unwrap()];
+        let error = build_cluster(&args).expect_err("wildcard listen");
+        assert!(error.contains("concrete IPv4 --listen"), "{error}");
+        assert!(error.contains("exactly one"), "{error}");
+    }
+
+    #[test]
+    fn federation_picks_the_only_concrete_ipv4_and_rejects_ambiguous_primaries() {
+        // A wildcard listed first must not mask a later concrete IPv4.
+        let mut args = federation_base();
+        args.listen = vec![
+            "0.0.0.0:3478".parse().unwrap(),
+            "127.0.0.1:3478".parse().unwrap(),
+        ];
+        let config = build_cluster(&args)
+            .expect("wildcard + one concrete IPv4 is valid")
+            .expect("enabled");
+        assert_eq!(config.listen_ipv4, Ipv4Addr::new(127, 0, 0, 1));
+
+        // Two concrete IPv4 addresses make the federated primary ambiguous.
+        let mut args = federation_base();
+        args.listen = vec![
+            "127.0.0.1:3478".parse().unwrap(),
+            "127.0.0.2:3478".parse().unwrap(),
+        ];
+        let error = build_cluster(&args).expect_err("multiple concrete IPv4");
+        assert!(error.contains("exactly one concrete IPv4"), "{error}");
+        assert!(error.contains("found 2"), "{error}");
+
+        // Non-federation cluster multi-listen behavior is unchanged.
+        let mut args = base();
+        args.listen = vec![
+            "0.0.0.0:3478".parse().unwrap(),
+            "127.0.0.1:3478".parse().unwrap(),
+        ];
+        let config = build_cluster(&args)
+            .expect("non-federation multi-listen")
+            .expect("enabled");
+        assert_eq!(config.listen_ipv4, Ipv4Addr::UNSPECIFIED);
+    }
+
+    #[test]
+    fn cluster_rfc5780_forms_are_mutually_exclusive() {
+        let mut args = federation_base();
+        args.alt_peer = None;
+        args.alt_port = None;
+        args.alt_listen = Some("127.0.0.2:3478".parse().unwrap());
+        let error = build_cluster(&args).expect_err("alt-listen in cluster");
+        assert!(
+            error.contains("cannot be used with --cluster-listen"),
+            "{error}"
+        );
+
+        let mut args = federation_base();
+        args.alt_peer = None;
+        let error = build_cluster(&args).expect_err("standalone alt-port in cluster");
+        assert!(error.contains("needs --alt-peer"), "{error}");
+
+        let mut args = federation_base();
+        args.alt_listen = Some("127.0.0.2:3478".parse().unwrap());
+        let error = build_cluster(&args).expect_err("alt-peer + alt-listen");
+        assert!(
+            error.contains("cannot be combined with --alt-listen"),
+            "{error}"
+        );
+
+        let mut args = federation_base();
+        args.cluster_listen = None;
+        let error = build_cluster(&args).expect_err("alt-peer without cluster");
+        assert!(error.contains("need --cluster-listen"), "{error}");
+    }
+
+    #[test]
+    fn resolve_listen_keeps_single_instance_alt_forms_and_rejects_cluster_combinations() {
+        // Single instance --alt-listen still works exactly as before.
+        let args = Args {
+            listen: vec!["203.0.113.5:3478".parse().unwrap()],
+            alt_listen: Some("203.0.113.50:3478".parse().unwrap()),
+            alt_port: Some(3479),
+            ..Args::default()
+        };
+        let (_, plan) = resolve_listen(&args).unwrap();
+        assert_eq!(plan.expect("single-instance plan").other_port, 3479);
+
+        // --alt-peer is not a local four-socket plan: resolve_listen returns no plan.
+        let args = Args {
+            listen: vec!["127.0.0.1:3478".parse().unwrap()],
+            cluster_listen: Some("127.0.0.1:34970".parse().unwrap()),
+            alt_peer: Some("b".to_string()),
+            alt_port: Some(3479),
+            ..Args::default()
+        };
+        let (_, plan) = resolve_listen(&args).unwrap();
+        assert!(plan.is_none());
+
+        // Cluster + local second IP is refused with an actionable pointer.
+        let args = Args {
+            listen: vec!["127.0.0.1:3478".parse().unwrap()],
+            cluster_listen: Some("127.0.0.1:34970".parse().unwrap()),
+            alt_listen: Some("127.0.0.2:3478".parse().unwrap()),
+            ..Args::default()
+        };
+        let error = resolve_listen(&args).unwrap_err();
+        assert!(error.contains("--alt-peer"), "{error}");
+
+        let args = Args {
+            listen: vec!["127.0.0.1:3478".parse().unwrap()],
+            cluster_listen: Some("127.0.0.1:34970".parse().unwrap()),
+            alt_port: Some(3479),
+            ..Args::default()
+        };
+        let error = resolve_listen(&args).unwrap_err();
+        assert!(error.contains("--alt-peer"), "{error}");
+
+        let args = Args {
+            alt_port: Some(3479),
+            ..Args::default()
+        };
+        let error = resolve_listen(&args).unwrap_err();
+        assert!(error.contains("--alt-listen or --alt-peer"), "{error}");
     }
 }

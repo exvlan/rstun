@@ -78,6 +78,9 @@ ATTR_DONT_FRAGMENT = 0x001A
 ATTR_USERNAME = 0x0006
 ATTR_MESSAGE_INTEGRITY = 0x0008
 ATTR_ERROR_CODE = 0x0009
+ATTR_CHANGE_REQUEST = 0x0003
+ATTR_RESPONSE_ORIGIN = 0x802B
+ATTR_OTHER_ADDRESS = 0x802C
 ATTR_REALM = 0x0014
 ATTR_NONCE = 0x0015
 ATTR_XOR_MAPPED_ADDRESS = 0x0020
@@ -1715,6 +1718,240 @@ def canonical_rest(probe: Probe, secret: str, label: str) -> None:
         release()
 
 
+
+# ---------------------------------------------------------------------------
+# RFC 5780 cluster federation (--alt-peer)
+# ---------------------------------------------------------------------------
+
+
+def _stun_addr(value: bytes) -> tuple[str, int] | None:
+    if len(value) < 4:
+        return None
+    family = value[1]
+    port = struct.unpack("!H", value[2:4])[0]
+    if family == 1 and len(value) >= 8:
+        return (socket.inet_ntop(socket.AF_INET, value[4:8]), port)
+    if family == 2 and len(value) >= 20:
+        return (socket.inet_ntop(socket.AF_INET6, value[4:20]), port)
+    return None
+
+
+def _stun_encode_addr(address: tuple[str, int]) -> bytes:
+    ip, port = address
+    if ":" in ip:
+        return b"\x00\x02" + struct.pack("!H", port) + socket.inet_pton(socket.AF_INET6, ip)
+    return b"\x00\x01" + struct.pack("!H", port) + socket.inet_pton(socket.AF_INET, ip)
+
+
+def _stun_attrs(body: bytes) -> list[tuple[int, bytes]]:
+    out = []
+    offset = 0
+    while offset + 4 <= len(body):
+        attr_type, length = struct.unpack("!HH", body[offset:offset + 4])
+        value = body[offset + 4:offset + 4 + length]
+        out.append((attr_type, value))
+        offset += 4 + ((length + 3) // 4) * 4
+    return out
+
+
+def canonical_rfc5780_federation(args, servers, alt_port: int) -> None:
+    if alt_port <= 0:
+        raise ValueError("rfc5780-federation needs --alt-port")
+    timeout = max(args.timeout, 4.0)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(timeout)
+    failures = 0
+    counter = [0]
+    key = hashlib.md5(
+        f"{args.user}:{args.realm}:{args.password}".encode()
+    ).digest()
+    nonce = [""]
+
+    def check(name: str, condition: bool, detail: str = "") -> None:
+        nonlocal failures
+        if condition:
+            print(f"ok: {name}" + (f" {detail}" if detail else ""))
+        else:
+            print(f"FAIL: {name}" + (f" {detail}" if detail else ""))
+            failures += 1
+
+    def fmt_addr(address: tuple[str, int] | None) -> str:
+        return "none" if address is None else f"{address[0]}:{address[1]}"
+
+    def send_recv(ip: str, port: int, transaction: bytes, frame: bytes):
+        sock.sendto(frame, (ip, port))
+        try:
+            data, source = sock.recvfrom(4096)
+        except (TimeoutError, socket.timeout):
+            return None, "timed out"
+        if len(data) < HEADER_LEN:
+            return None, f"short response ({len(data)} bytes)"
+        msg_type, length = struct.unpack("!HH", data[:4])
+        if data[8:20] != transaction:
+            return None, f"wrong transaction id from {source[0]}:{source[1]}"
+        attrs = _stun_attrs(data[HEADER_LEN:HEADER_LEN + length])
+        return (source, msg_type, attrs), None
+
+    def challenge(ip: str, port: int):
+        transaction = b"\xaa" * 12
+        header = struct.pack("!HHI", 0x0001, 0, MAGIC_COOKIE) + transaction
+        reply, err = send_recv(ip, port, transaction, header)
+        if err is not None or reply is None:
+            return err or "challenge timed out"
+        for attr_type, value in reply[2]:
+            if attr_type == ATTR_NONCE:
+                nonce[0] = value.decode()
+        if not nonce[0]:
+            return "challenge response did not include NONCE"
+        return None
+
+    def padded_attr(attr_type: int, value: bytes) -> bytes:
+        return (
+            struct.pack("!HH", attr_type, len(value))
+            + value
+            + b"\0" * ((4 - len(value) % 4) % 4)
+        )
+
+    def signed_request(transaction: bytes, flags: int | None) -> bytes:
+        attrs = []
+        if flags is not None:
+            attrs.append(struct.pack("!HHI", ATTR_CHANGE_REQUEST, 4, flags))
+        attrs.append(padded_attr(ATTR_USERNAME, args.user.encode()))
+        attrs.append(padded_attr(ATTR_REALM, args.realm.encode()))
+        attrs.append(padded_attr(ATTR_NONCE, nonce[0].encode()))
+        body = b"".join(attrs)
+        frame = struct.pack("!HHI", 0x0001, len(body), MAGIC_COOKIE) + transaction + body
+        adjusted = len(frame) - HEADER_LEN + 24
+        prefix = frame[:2] + struct.pack("!H", adjusted) + frame[4:]
+        mac = hmac.new(key, prefix, hashlib.sha1).digest()
+        return prefix + struct.pack("!HH", ATTR_MESSAGE_INTEGRITY, 20) + mac
+
+    def exchange(ip: str, port: int, flags: int | None):
+        counter[0] += 1
+        transaction = bytes([counter[0] & 0xFF]) * 12
+        frame = signed_request(transaction, flags)
+        return send_recv(ip, port, transaction, frame)
+
+    err = challenge(servers[0][0], servers[0][1])
+    if err is not None:
+        check("challenge", False, err)
+        sock.close()
+        return failures
+
+    def parse_ok(reply):
+        if reply is None:
+            return None, None, None, None
+        source, msg_type, attrs = reply
+        origin = None
+        other = None
+        error = None
+        for attr_type, value in attrs:
+            if attr_type == ATTR_RESPONSE_ORIGIN and origin is None:
+                origin = _stun_addr(value)
+            elif attr_type == ATTR_OTHER_ADDRESS and other is None:
+                other = _stun_addr(value)
+            elif attr_type == ATTR_ERROR_CODE and error is None and len(value) >= 4:
+                error = value[2] * 100 + value[3]
+        return source, msg_type, (origin, other), error
+
+    def expect_binding(label: str, target: tuple[str, int], flags: int | None,
+                       expected_source: tuple[str, int],
+                       expected_origin: tuple[str, int],
+                       expected_other: tuple[str, int]) -> None:
+        reply, err = exchange(target[0], target[1], flags)
+        if err is not None:
+            check(label, False, err)
+            return
+        source, msg_type, pair, error = parse_ok(reply)
+        origin, other = pair
+        check(
+            f"{label}-source",
+            source == expected_source,
+            f"got={fmt_addr(source)} expected={fmt_addr(expected_source)}",
+        )
+        check(
+            f"{label}-attrs",
+            msg_type == 0x0101 and origin == expected_origin and other == expected_other,
+            f"type=0x{msg_type:04x} origin={fmt_addr(origin)} other={fmt_addr(other)} "
+            f"expected={fmt_addr(expected_origin)}/{fmt_addr(expected_other)}",
+        )
+
+    def expect_error(label: str, target: tuple[str, int], flags: int | None,
+                     expected_source: tuple[str, int], expected_code: int) -> None:
+        reply, err = exchange(target[0], target[1], flags)
+        if err is not None:
+            check(label, False, err)
+            return
+        source, msg_type, _pair, error = parse_ok(reply)
+        check(
+            f"{label}-source",
+            source == expected_source,
+            f"got={fmt_addr(source)} expected={fmt_addr(expected_source)}",
+        )
+        check(
+            f"{label}-error",
+            error == expected_code,
+            f"code={error} expected={expected_code} type=0x{msg_type:04x}",
+        )
+
+    primary_port = servers[0][1]
+    if args.peer_down:
+        a_ip, b_ip = servers[0][0], servers[1][0]
+        a_primary = (a_ip, primary_port)
+        a_alt = (a_ip, alt_port)
+        b_primary = (b_ip, primary_port)
+        b_alt = (b_ip, alt_port)
+        expect_binding(
+            "peer-down-no-change", a_primary, None,
+            a_primary, a_primary, b_alt,
+        )
+        expect_binding(
+            "peer-down-change-port", a_primary, 0x02,
+            a_alt, a_alt, b_primary,
+        )
+        expect_error("peer-down-change-ip", a_primary, 0x04, a_primary, 500)
+        expect_error("peer-down-change-both", a_primary, 0x06, a_primary, 500)
+        sock.close()
+        return failures
+
+    members = []
+    count = len(servers)
+    for index, (ip, port) in enumerate(servers):
+        successor = servers[(index + 1) % count]
+        predecessor = servers[(index - 1) % count]
+        members.append((f"m{index}", (ip, port), (successor[0], port), (predecessor[0], port)))
+
+    for name, primary, successor, predecessor in members:
+        self_primary = primary
+        self_alt = (primary[0], alt_port)
+        succ_primary = successor
+        succ_alt = (successor[0], alt_port)
+        pred_primary = predecessor
+        pred_alt = (predecessor[0], alt_port)
+        expect_binding(f"{name}-no-change", self_primary, None,
+                       self_primary, self_primary, succ_alt)
+        expect_binding(f"{name}-change-port", self_primary, 0x02,
+                       self_alt, self_alt, succ_primary)
+        expect_binding(f"{name}-change-ip", self_primary, 0x04,
+                       succ_primary, succ_primary, self_alt)
+        expect_binding(f"{name}-change-both", self_primary, 0x06,
+                       succ_alt, succ_alt, self_primary)
+        # Direct probe of the alt socket: it is the diagonal of the predecessor pair.
+        expect_binding(f"{name}-alt-direct", self_alt, None,
+                       self_alt, self_alt, pred_primary)
+        expect_binding(f"{name}-alt-change-ip", self_alt, 0x04,
+                       pred_alt, pred_alt, self_primary)
+        # Direct probe of OTHER-ADDRESS (successor's alt socket).
+        expect_binding(f"{name}-other-direct", succ_alt, None,
+                       succ_alt, succ_alt, self_primary)
+        expect_binding(f"{name}-other-change-ip", succ_alt, 0x04,
+                       self_alt, self_alt, succ_primary)
+
+    sock.close()
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="minimal TURN client probe")
     parser.add_argument(
@@ -1732,12 +1969,25 @@ def main() -> int:
             "tcp-relay-passive",
             "multi-instance",
             "tcp-control",
+            "rfc5780-federation",
         ),
     )
     parser.add_argument("--server", required=True, help="host:port of the TURN server")
     parser.add_argument(
         "--server-b", default="",
         help="host:port of the second instance (multi-instance mode)",
+    )
+    parser.add_argument(
+        "--server-c", default="",
+        help="host:port of the third instance (rfc5780-federation 3-ring)",
+    )
+    parser.add_argument(
+        "--alt-port", type=int, default=0,
+        help="RFC 5780 federation alt port (rfc5780-federation mode)",
+    )
+    parser.add_argument(
+        "--peer-down", action="store_true",
+        help="assert 500 for peer-emitted paths after the peer was stopped",
     )
     parser.add_argument("--user", default="turnuser")
     parser.add_argument("--password", default="turnpass")
@@ -1807,6 +2057,25 @@ def main() -> int:
             print(f"invalid --server-b {args.server_b!r}", file=sys.stderr)
             return 2
         server_b = (host_b, port_b)
+
+    server_c = None
+    if args.server_c:
+        host_c, port_c = _split_server(args.server_c)
+        if not host_c or not port_c:
+            print(f"invalid --server-c {args.server_c!r}", file=sys.stderr)
+            return 2
+        server_c = (host_c, port_c)
+
+    if args.mode == "rfc5780-federation":
+        servers = [(host, int(port))]
+        if server_b is None:
+            print("FAIL: rfc5780-federation mode needs --server-b")
+            return 1
+        servers.append(server_b)
+        if server_c is not None:
+            servers.append(server_c)
+        failures = canonical_rfc5780_federation(args, servers, args.alt_port)
+        return 1 if failures else 0
 
     probe = (
         TcpRelayProbe(args)

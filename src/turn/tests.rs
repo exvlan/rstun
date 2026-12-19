@@ -86,6 +86,7 @@ async fn start_on(bind: &str, config: Config, auth: auth::Auth) -> Harness {
     let stats = Arc::new(ServerStats::default());
     stats.set_turn(turn.clone());
     let context = Arc::new(ServerContext {
+        federation: Default::default(),
         plan: None,
         udp: vec![(bound, socket.clone())],
         mapped_address: false,
@@ -1078,6 +1079,7 @@ async fn tcp_transport_relays_and_frames_channel_data() {
     let stats = Arc::new(ServerStats::default());
     stats.set_turn(turn.clone());
     let context = Arc::new(ServerContext {
+        federation: Default::default(),
         plan: None,
         udp: Vec::new(),
         mapped_address: false,
@@ -2163,6 +2165,7 @@ async fn turn_metrics_appear_only_when_enabled() {
 
     let plain = Arc::new(ServerStats::default());
     let context = Arc::new(ServerContext {
+        federation: Default::default(),
         plan: None,
         udp: Vec::new(),
         mapped_address: false,
@@ -2269,6 +2272,7 @@ async fn start_tcp_on(bind: &str, config: Config, auth: auth::Auth) -> TcpHarnes
     let stats = Arc::new(ServerStats::default());
     stats.set_turn(turn.clone());
     let context = Arc::new(ServerContext {
+        federation: Default::default(),
         plan: None,
         udp: vec![(server, udp)],
         mapped_address: false,
@@ -3385,6 +3389,10 @@ fn test_cluster_config(
         tcp_relay_ports: None,
         tls_listen: Vec::new(),
         dtls_listen: Vec::new(),
+        alt_peer: None,
+        alt_port: None,
+        listen_ipv4: std::net::Ipv4Addr::UNSPECIFIED,
+        alt_other_ipv4: std::net::Ipv4Addr::UNSPECIFIED,
     }
 }
 
@@ -4335,6 +4343,10 @@ async fn cluster_hello_rejects_a_member_list_mismatch() {
             .await
             .expect("bind a");
     let (cluster_b, listener_b) = bind_test_cluster(cluster::Config {
+        alt_peer: None,
+        alt_port: None,
+        listen_ipv4: std::net::Ipv4Addr::UNSPECIFIED,
+        alt_other_ipv4: std::net::Ipv4Addr::UNSPECIFIED,
         instance_id: "b".to_string(),
         listen: "127.0.0.2:0".parse().unwrap(),
         peers: vec![cluster::Member {

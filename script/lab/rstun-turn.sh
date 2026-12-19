@@ -11,7 +11,8 @@
 #   bash script/lab/rstun-turn.sh --tls --dtls     # 只跑 TLS/DTLS 项（自动 --features full 构建）
 #   bash script/lab/rstun-turn.sh --only relay     # 只跑一项
 #     （startup|relay|tcprelay|tcp-relay-passive|multi-instance-udp|multi-instance-tcp|
-#       multi-instance-tcp-relay|multi-instance-tls|multi-instance-dtls|auth|lifecycle|
+#       multi-instance-tcp-relay|multi-instance-tls|multi-instance-dtls|
+#       rfc5780-federation|rfc5780-federation-ring|auth|lifecycle|
 #       wrong-user|raf|df|ipv6relay|wildcard|permission-limit|quota|ports|tls|dtls|
 #       cert-reload|cert-poll|rest|bandwidth|cleanup|frozen|coturn）
 #   bash script/lab/rstun-turn.sh --keep           # 保留日志（默认只清进程）
@@ -71,7 +72,7 @@ FAILED=()
 SKIPPED=()
 PASSED=()
 
-ALL_ITEMS=(startup relay tcprelay tcp-relay-passive multi-instance-udp multi-instance-tcp multi-instance-tcp-relay multi-instance-tls multi-instance-dtls auth lifecycle wrong-user raf df ipv6relay wildcard permission-limit quota ports tls dtls cert-reload cert-poll rest bandwidth cleanup frozen coturn)
+ALL_ITEMS=(startup relay tcprelay tcp-relay-passive multi-instance-udp multi-instance-tcp multi-instance-tcp-relay multi-instance-tls multi-instance-dtls rfc5780-federation rfc5780-federation-ring auth lifecycle wrong-user raf df ipv6relay wildcard permission-limit quota ports tls dtls cert-reload cert-poll rest bandwidth cleanup frozen coturn)
 
 usage() {
   # The doc block is the comment header above `set -uo pipefail`.
@@ -108,7 +109,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 if [[ -n "$ONLY" ]]; then
   case "$ONLY" in
-    startup | relay | tcprelay | tcp-relay-passive | multi-instance-udp | multi-instance-tcp | multi-instance-tcp-relay | multi-instance-tls | multi-instance-dtls | auth | lifecycle | wrong-user | raf | df | ipv6relay | wildcard | permission-limit | quota | ports | tls | dtls | cert-reload | cert-poll | rest | bandwidth | cleanup | frozen | coturn) : ;;
+    startup | relay | tcprelay | tcp-relay-passive | multi-instance-udp | multi-instance-tcp | multi-instance-tcp-relay | multi-instance-tls | multi-instance-dtls | rfc5780-federation | rfc5780-federation-ring | auth | lifecycle | wrong-user | raf | df | ipv6relay | wildcard | permission-limit | quota | ports | tls | dtls | cert-reload | cert-poll | rest | bandwidth | cleanup | frozen | coturn) : ;;
     *) echo "--only 未知项: $ONLY（可用：${ALL_ITEMS[*]}）" >&2; exit 2 ;;
   esac
 fi
@@ -1793,6 +1794,206 @@ finally:
   fi
 }
 
+# ---------- 7b2. rfc5780-federation: --alt-peer ring ----------
+#
+# Two instances on 127.0.0.1/127.0.0.2 share --listen BASE and --alt-port
+# BASE+51 (control BASE+50) and point --alt-peer at each other. The probe asserts the real
+# recvfrom source plus RESPONSE-ORIGIN/OTHER-ADDRESS on all four CHANGE-REQUEST
+# paths, direct probes of the alt/other sockets, and the 500 path after stopping
+# the peer.
+
+rfc5780_udp_ip_usable() { # ip
+  python3 - "$1" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.bind((sys.argv[1], 0))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+run_rfc5780_federation() {
+  local name=rfc5780-federation
+  local cluster_port=$((BASE + 50))
+  local alt_port=$((BASE + 51))
+  if ! rfc5780_udp_ip_usable 127.0.0.2; then
+    skip "$name" "127.0.0.2 is not a usable loopback alias on this host"
+    return
+  fi
+
+  # Startup gates: invalid shapes must fail with an actionable message.
+  local rejected rejected_code
+  rejected="$("$BIN" server --listen "127.0.0.1:$BASE" --turn --realm "$REALM" \
+    --auth-secret "$SECRET" --auth-user u --auth-pass p \
+    --cluster-listen "127.0.0.1:$((cluster_port + 20))" \
+    --cluster-peer "a@127.0.0.1:$((cluster_port + 20))" \
+    --cluster-peer "b@127.0.0.2:$((cluster_port + 20))" \
+    --cluster-instance-id a --cluster-secret "$SECRET" \
+    --alt-peer b 2>&1)"
+  rejected_code=$?
+  if [[ $rejected_code -ne 0 ]] && grep -qa "explicit --alt-port" <<<"$rejected"; then
+    ok "$name-requires-alt-port" "missing --alt-port refused (exit=$rejected_code)"
+  else
+    fail "$name-requires-alt-port" "expected a refusal mentioning explicit --alt-port"
+  fi
+
+  rejected="$("$BIN" server --listen "127.0.0.1:$BASE" --turn --realm "$REALM" \
+    --auth-secret "$SECRET" --auth-user u --auth-pass p \
+    --cluster-listen "127.0.0.1:$((cluster_port + 22))" \
+    --cluster-peer "a@127.0.0.1:$((cluster_port + 22))" \
+    --cluster-peer "b@127.0.0.2:$((cluster_port + 22))" \
+    --cluster-instance-id a \
+    --alt-peer b --alt-port "$alt_port" 2>&1)"
+  rejected_code=$?
+  if [[ $rejected_code -ne 0 ]] && grep -qa -- "--cluster-secret" <<<"$rejected"; then
+    ok "$name-requires-secret" "--alt-peer without --cluster-secret refused (exit=$rejected_code)"
+  else
+    fail "$name-requires-secret" "expected a refusal mentioning --cluster-secret"
+  fi
+
+  rejected="$("$BIN" server --listen "127.0.0.1:$BASE" --turn --realm "$REALM" \
+    --auth-secret "$SECRET" --auth-user u --auth-pass p \
+    --alt-listen "127.0.0.2:$BASE" --alt-port "$alt_port" \
+    --cluster-listen "127.0.0.1:$((cluster_port + 23))" \
+    --cluster-peer "a@127.0.0.1:$((cluster_port + 23))" \
+    --cluster-instance-id a --cluster-secret "$SECRET" 2>&1)"
+  rejected_code=$?
+  if [[ $rejected_code -ne 0 ]] && grep -qa "cannot be used with --cluster-listen" <<<"$rejected"; then
+    ok "$name-rejects-alt-listen" "cluster + --alt-listen refused (exit=$rejected_code)"
+  else
+    fail "$name-rejects-alt-listen" "expected a refusal mentioning --cluster-listen"
+  fi
+
+  start_server "$name-a" --listen "127.0.0.1:$BASE" \
+    --turn --realm "$REALM" --auth-secret "$SECRET" \
+    --auth-user "$USER_NAME" --auth-pass "$USER_PASS" \
+    --relay-ports "$RELAY_LO-$RELAY_HI" \
+    --alt-peer b --alt-port "$alt_port" \
+    --cluster-peer "a@127.0.0.1:$cluster_port" \
+    --cluster-peer "b@127.0.0.2:$cluster_port" \
+    --cluster-secret "$SECRET" \
+    --cluster-listen "127.0.0.1:$cluster_port" --cluster-instance-id a \
+    --health-listen "127.0.0.1:$HEALTH_PORT"
+  start_server "$name-b" --listen "127.0.0.2:$BASE" \
+    --turn --realm "$REALM" --auth-secret "$SECRET" \
+    --auth-user "$USER_NAME" --auth-pass "$USER_PASS" \
+    --relay-ports "$RELAY_LO-$RELAY_HI" \
+    --alt-peer a --alt-port "$alt_port" \
+    --cluster-peer "a@127.0.0.1:$cluster_port" \
+    --cluster-peer "b@127.0.0.2:$cluster_port" \
+    --cluster-secret "$SECRET" \
+    --cluster-listen "127.0.0.2:$cluster_port" --cluster-instance-id b \
+    --health-listen "127.0.0.2:$HEALTH_PORT"
+  if ! wait_health_at 127.0.0.1 || ! wait_health_at 127.0.0.2; then
+    fail "$name" "federation instances did not become healthy"
+    dump_log_tail "$name-a" "$name-b"
+    stop_server "$name-b"
+    stop_server "$name-a"
+    return
+  fi
+  if grep -q "RFC 5780 federation enabled" "$LOG_DIR/$name-a.log" &&
+    grep -q "RFC 5780 federation enabled" "$LOG_DIR/$name-b.log"; then
+    ok "$name-startup" "both instances logged RFC 5780 federation topology"
+  else
+    fail "$name-startup" "missing federation startup log"
+    dump_log_tail "$name-a" "$name-b"
+  fi
+
+  if python3 "$PROBE" rfc5780-federation \
+    --server "127.0.0.1:$BASE" --server-b "127.0.0.2:$BASE" \
+    --alt-port "$alt_port" >"$LOG_DIR/$name-probe.log" 2>&1; then
+    ok "$name" "$(grep -c '^ok:' "$LOG_DIR/$name-probe.log") federation assertions"
+  else
+    fail "$name" "see $LOG_DIR/$name-probe.log"
+  fi
+
+  stop_server "$name-b"
+  sleep 0.2
+  if python3 "$PROBE" rfc5780-federation \
+    --server "127.0.0.1:$BASE" --server-b "127.0.0.2:$BASE" \
+    --alt-port "$alt_port" --peer-down >"$LOG_DIR/$name-peer-down.log" 2>&1; then
+    ok "$name-peer-down" "$(grep -c '^ok:' "$LOG_DIR/$name-peer-down.log") peer-down assertions"
+  else
+    fail "$name-peer-down" "see $LOG_DIR/$name-peer-down.log"
+  fi
+  stop_server "$name-a"
+}
+
+# Three-member directed cycle (A->B->C->A, the EXVlan shape): each member owns
+# only one IP; all four paths of every entry must still come from the real four
+# addresses. Skipped when 127.0.0.3 is not configured (macOS CI only aliases .2).
+
+run_rfc5780_federation_ring() {
+  local name=rfc5780-federation-ring
+  local cluster_port=$((BASE + 52))
+  local alt_port=$((BASE + 53))
+  local ip
+  for ip in 127.0.0.1 127.0.0.2 127.0.0.3; do
+    if ! rfc5780_udp_ip_usable "$ip"; then
+      skip "$name" "$ip is not a usable loopback alias on this host"
+      return
+    fi
+  done
+  local member peer listen_ip peer_id
+  for member in a b c; do
+    case "$member" in
+      a) listen_ip=127.0.0.1; peer_id=b ;;
+      b) listen_ip=127.0.0.2; peer_id=c ;;
+      c) listen_ip=127.0.0.3; peer_id=a ;;
+    esac
+    start_server "$name-$member" --listen "$listen_ip:$BASE" \
+      --turn --realm "$REALM" --auth-secret "$SECRET" \
+      --auth-user "$USER_NAME" --auth-pass "$USER_PASS" \
+      --relay-ports "$RELAY_LO-$RELAY_HI" \
+      --alt-peer "$peer_id" --alt-port "$alt_port" \
+      --cluster-peer "a@127.0.0.1:$cluster_port" \
+      --cluster-peer "b@127.0.0.2:$cluster_port" \
+      --cluster-peer "c@127.0.0.3:$cluster_port" \
+      --cluster-secret "$SECRET" \
+      --cluster-listen "$listen_ip:$cluster_port" --cluster-instance-id "$member" \
+      --health-listen "$listen_ip:$HEALTH_PORT"
+  done
+  if ! wait_health_at 127.0.0.1 || ! wait_health_at 127.0.0.2 || ! wait_health_at 127.0.0.3; then
+    fail "$name" "3-ring instances did not become healthy"
+    dump_log_tail "$name-a" "$name-b" "$name-c"
+    stop_server "$name-c"
+    stop_server "$name-b"
+    stop_server "$name-a"
+    return
+  fi
+  if grep -q "RFC 5780 federation enabled" "$LOG_DIR/$name-a.log" &&
+    grep -q "RFC 5780 federation enabled" "$LOG_DIR/$name-b.log" &&
+    grep -q "RFC 5780 federation enabled" "$LOG_DIR/$name-c.log"; then
+    ok "$name-startup" "all three members logged federation topology"
+  else
+    fail "$name-startup" "missing federation startup log"
+    dump_log_tail "$name-a" "$name-b" "$name-c"
+  fi
+  if python3 "$PROBE" rfc5780-federation \
+    --server "127.0.0.1:$BASE" --server-b "127.0.0.2:$BASE" \
+    --server-c "127.0.0.3:$BASE" --alt-port "$alt_port" \
+    >"$LOG_DIR/$name-probe.log" 2>&1; then
+    ok "$name" "$(grep -c '^ok:' "$LOG_DIR/$name-probe.log") 3-ring federation assertions"
+  else
+    fail "$name" "see $LOG_DIR/$name-probe.log"
+  fi
+  # LIFO teardown: stop C (tail), then B (now tail) to exercise A's 500 path.
+  stop_server "$name-c"
+  stop_server "$name-b"
+  sleep 0.2
+  if python3 "$PROBE" rfc5780-federation \
+    --server "127.0.0.1:$BASE" --server-b "127.0.0.2:$BASE" \
+    --alt-port "$alt_port" --peer-down >"$LOG_DIR/$name-peer-down.log" 2>&1; then
+    ok "$name-peer-down" "$(grep -c '^ok:' "$LOG_DIR/$name-peer-down.log") peer-down assertions"
+  else
+    fail "$name-peer-down" "see $LOG_DIR/$name-peer-down.log"
+  fi
+  stop_server "$name-a"
+}
+
 # ---------- 7c. multi-instance-tcp: TCP control connection + PUSH_CLIENT ----------
 #
 # A TCP load balancer routes each connection to one instance. The TURN control
@@ -2684,6 +2885,8 @@ run_item() {
     multi-instance-tcp-relay) run_multi_instance_tcp_relay ;;
     multi-instance-tls) run_multi_instance_tls ;;
     multi-instance-dtls) run_multi_instance_dtls ;;
+    rfc5780-federation) run_rfc5780_federation ;;
+    rfc5780-federation-ring) run_rfc5780_federation_ring ;;
     auth) run_auth ;;
     lifecycle) run_lifecycle ;;
     wrong-user) run_wrong_user ;;

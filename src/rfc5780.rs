@@ -18,7 +18,7 @@
 //! plain RFC 5389 server, because a client that gets no `OTHER-ADDRESS` will
 //! conclude "no NAT behaviour discovery here" and cannot tell why.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::protocol::ChangeRequest;
 
@@ -195,6 +195,109 @@ impl Plan {
             self.primary.port()
         };
         SocketAddr::new(ip, port)
+    }
+}
+
+/// One ring member's identity and its RFC 5780 listen IPv4 address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederationMember {
+    pub id: String,
+    pub ip: Ipv4Addr,
+}
+
+/// The RFC 5780 plan of one participant in a **federated** cluster ring.
+///
+/// Participating members form a directed permutation ring (`successor` is the
+/// `--alt-peer` target, `predecessor` is the one member that points at us).
+/// Each instance binds only its own two sockets (`self_ip:listen_port` and
+/// `self_ip:alt_port`); the "other IP" half of the four-address plan is served
+/// by the successor (and, for the alt socket, by the predecessor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederationPlan {
+    pub instance_id: String,
+    pub self_ip: Ipv4Addr,
+    pub listen_port: u16,
+    pub alt_port: u16,
+    pub successor: FederationMember,
+    pub predecessor: FederationMember,
+}
+
+impl FederationPlan {
+    /// `self_ip:listen_port`: the address clients are expected to start from.
+    pub fn primary(&self) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(self.self_ip), self.listen_port)
+    }
+
+    /// `self_ip:alt_port`: the second local socket (STUN Binding only).
+    pub fn alt(&self) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(self.self_ip), self.alt_port)
+    }
+
+    /// The two UDP sockets this instance actually binds for RFC 5780.
+    pub fn local_sockets(&self) -> [SocketAddr; 2] {
+        [self.primary(), self.alt()]
+    }
+
+    /// Is `address` one of this instance's federated RFC 5780 sockets?
+    pub fn is_local_socket(&self, address: SocketAddr) -> bool {
+        address == self.primary() || address == self.alt()
+    }
+
+    /// The four-address pair that owns `local`.
+    ///
+    /// A request on the primary socket uses this instance's own pair
+    /// (`self_ip` -> `successor_ip`); a request on the alt socket is the
+    /// diagonal of the **predecessor's** pair (`predecessor_ip` -> `self_ip`).
+    pub fn pair_for_local(&self, local: SocketAddr) -> Option<Plan> {
+        if local == self.primary() {
+            Some(Plan::new(
+                local,
+                IpAddr::V4(self.successor.ip),
+                self.alt_port,
+            ))
+        } else if local == self.alt() {
+            Some(Plan::new(
+                SocketAddr::new(IpAddr::V4(self.predecessor.ip), self.listen_port),
+                IpAddr::V4(self.self_ip),
+                self.alt_port,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// The address a `CHANGE-REQUEST` arriving on `local` answers from.
+    pub fn changed(&self, local: SocketAddr, request: ChangeRequest) -> Option<SocketAddr> {
+        self.pair_for_local(local)
+            .map(|pair| pair.changed(local, request))
+    }
+
+    /// The symmetric `OTHER-ADDRESS` for an answer sent from `local`.
+    pub fn other_of(&self, local: SocketAddr) -> Option<SocketAddr> {
+        self.pair_for_local(local).map(|pair| pair.other_of(local))
+    }
+
+    /// Which remote ring member serves `target` (a remote plan socket), if any.
+    ///
+    /// Only the two ports of the plan (`listen_port` / `alt_port`) on the
+    /// successor's or predecessor's IPv4 address are valid remote sockets.
+    pub fn remote_owner(&self, target: SocketAddr) -> Option<&str> {
+        if self.is_local_socket(target) {
+            return None;
+        }
+        let IpAddr::V4(ip) = target.ip() else {
+            return None;
+        };
+        if target.port() != self.listen_port && target.port() != self.alt_port {
+            return None;
+        }
+        if ip == self.successor.ip {
+            Some(&self.successor.id)
+        } else if ip == self.predecessor.ip {
+            Some(&self.predecessor.id)
+        } else {
+            None
+        }
     }
 }
 
@@ -429,5 +532,152 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.other_port, 40100);
+    }
+}
+
+#[cfg(test)]
+mod federation_tests {
+    use super::*;
+
+    /// A 3-member permutation ring A -> B -> C -> A (EXVlan shape).
+    fn ring_plan() -> FederationPlan {
+        FederationPlan {
+            instance_id: "a".to_string(),
+            self_ip: Ipv4Addr::new(10, 0, 0, 1),
+            listen_port: 3478,
+            alt_port: 3479,
+            successor: FederationMember {
+                id: "b".to_string(),
+                ip: Ipv4Addr::new(10, 0, 0, 2),
+            },
+            predecessor: FederationMember {
+                id: "c".to_string(),
+                ip: Ipv4Addr::new(10, 0, 0, 3),
+            },
+        }
+    }
+
+    fn addr(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    fn change(change_ip: bool, change_port: bool) -> ChangeRequest {
+        ChangeRequest {
+            change_ip,
+            change_port,
+        }
+    }
+
+    #[test]
+    fn a_federation_participant_binds_two_local_sockets() {
+        let plan = ring_plan();
+        assert_eq!(plan.primary(), addr("10.0.0.1:3478"));
+        assert_eq!(plan.alt(), addr("10.0.0.1:3479"));
+        assert_eq!(
+            plan.local_sockets(),
+            [addr("10.0.0.1:3478"), addr("10.0.0.1:3479")]
+        );
+        assert!(plan.is_local_socket(addr("10.0.0.1:3478")));
+        assert!(plan.is_local_socket(addr("10.0.0.1:3479")));
+        assert!(!plan.is_local_socket(addr("10.0.0.2:3478")));
+        assert!(!plan.is_local_socket(addr("10.0.0.1:3480")));
+    }
+
+    #[test]
+    fn primary_socket_uses_the_successor_pair() {
+        let plan = ring_plan();
+        let primary = addr("10.0.0.1:3478");
+        let cases = [
+            (change(false, false), "10.0.0.1:3478"),
+            (change(false, true), "10.0.0.1:3479"),
+            (change(true, false), "10.0.0.2:3478"),
+            (change(true, true), "10.0.0.2:3479"),
+        ];
+        for (request, expected) in cases {
+            assert_eq!(
+                plan.changed(primary, request),
+                Some(addr(expected)),
+                "{request:?}"
+            );
+        }
+        assert_eq!(
+            plan.other_of(primary),
+            Some(addr("10.0.0.2:3479")),
+            "other_of(primary) is the diagonal in the successor pair"
+        );
+        // The answer emitted from the successor's primary port advertises the
+        // local alt socket as its symmetric other address.
+        let pair = plan.pair_for_local(primary).unwrap();
+        assert_eq!(pair.other_of(addr("10.0.0.2:3478")), addr("10.0.0.1:3479"));
+    }
+
+    #[test]
+    fn alt_socket_is_the_diagonal_of_the_predecessor_pair() {
+        let plan = ring_plan();
+        let alt = addr("10.0.0.1:3479");
+        let cases = [
+            (change(false, false), "10.0.0.1:3479"),
+            (change(false, true), "10.0.0.1:3478"),
+            (change(true, false), "10.0.0.3:3479"),
+            (change(true, true), "10.0.0.3:3478"),
+        ];
+        for (request, expected) in cases {
+            assert_eq!(
+                plan.changed(alt, request),
+                Some(addr(expected)),
+                "{request:?}"
+            );
+        }
+        assert_eq!(
+            plan.other_of(alt),
+            Some(addr("10.0.0.3:3478")),
+            "a direct probe of the other address advertises the predecessor primary"
+        );
+        // Symmetric: the predecessor primary advertises our alt socket back.
+        let pair = plan.pair_for_local(alt).unwrap();
+        assert_eq!(pair.other_of(addr("10.0.0.3:3478")), alt);
+    }
+
+    #[test]
+    fn non_plan_sockets_do_not_move_and_are_not_remote_targets() {
+        let plan = ring_plan();
+        for local in ["10.0.0.1:3480", "10.0.0.9:3478", "[::1]:3478"] {
+            let local = addr(local);
+            assert!(plan.pair_for_local(local).is_none(), "{local}");
+            assert!(plan.changed(local, change(true, true)).is_none());
+            assert!(plan.remote_owner(local).is_none());
+        }
+        // Only the two plan ports on successor/predecessor IPs belong to the ring.
+        assert_eq!(plan.remote_owner(addr("10.0.0.2:3478")), Some("b"));
+        assert_eq!(plan.remote_owner(addr("10.0.0.2:3479")), Some("b"));
+        assert_eq!(plan.remote_owner(addr("10.0.0.3:3478")), Some("c"));
+        assert_eq!(plan.remote_owner(addr("10.0.0.3:3479")), Some("c"));
+        assert!(plan.remote_owner(addr("10.0.0.2:3480")).is_none());
+        assert!(plan.remote_owner(addr("10.0.0.4:3478")).is_none());
+        assert!(plan.remote_owner(addr("10.0.0.1:3478")).is_none());
+    }
+
+    #[test]
+    fn a_two_member_ring_uses_the_same_member_as_successor_and_predecessor() {
+        let plan = FederationPlan {
+            instance_id: "a".to_string(),
+            self_ip: Ipv4Addr::new(127, 0, 0, 1),
+            listen_port: 3478,
+            alt_port: 3479,
+            successor: FederationMember {
+                id: "b".to_string(),
+                ip: Ipv4Addr::new(127, 0, 0, 2),
+            },
+            predecessor: FederationMember {
+                id: "b".to_string(),
+                ip: Ipv4Addr::new(127, 0, 0, 2),
+            },
+        };
+        assert_eq!(
+            plan.changed(addr("127.0.0.1:3478"), change(true, true)),
+            Some(addr("127.0.0.2:3479"))
+        );
+        assert_eq!(plan.remote_owner(addr("127.0.0.2:3478")), Some("b"));
+        assert_eq!(plan.remote_owner(addr("127.0.0.2:3479")), Some("b"));
     }
 }

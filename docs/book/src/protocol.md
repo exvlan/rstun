@@ -12,7 +12,7 @@ README 只保留摘要与链接。改行为时先改这里，再跑 `bash script
 | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Binding Request`（method `0x001`，任意 transaction id）                                            | `Binding Success Response`（`0x0101`）+ `XOR-MAPPED-ADDRESS` + `SOFTWARE: rstun/<version>`                                                                                                  |
 | 同上，且**启用了 `--mapped-address`**                                                               | 额外带 `MAPPED-ADDRESS`（`0x0001`，RFC 5389 §15.1 的**非 XOR** 形式），位置紧跟 `XOR-MAPPED-ADDRESS` 之后                                                                                   |
-| 同上，且**启用了 RFC 5780** 并落在**四 socket** 之一                                                | 额外带 `RESPONSE-ORIGIN`（本响应发出的 `IP:端口`）+ `OTHER-ADDRESS`（另一个 IP + 另一个端口）。其余地址（多 `--listen`、所有 `--listen-v6`）**不带**这两个属性                              |
+| 同上，且**启用了 RFC 5780** 并落在**四 socket** 之一                                                | 额外带 `RESPONSE-ORIGIN`（本响应发出的 `IP:端口`）+ `OTHER-ADDRESS`（另一个 IP + 另一个端口）。其余地址（多 `--listen`、所有 `--listen-v6`）**不带**这两个属性。集群 `--alt-peer` 联邦下仅 UDP 的联邦 socket 如此（见下方联邦例外） |
 | `Binding Request` + `CHANGE-REQUEST`（仅 UDP，且落在四 socket 之一）                                | 从**被请求的那个 socket** 发出响应（换 IP / 换端口 / 两者），仍带 `XOR-MAPPED-ADDRESS` + `RESPONSE-ORIGIN` + `OTHER-ADDRESS`；落在普通地址上时按 §5 **忽略**该属性，仍从原 socket 回包      |
 | `Binding Request` + `RESPONSE-PORT`（仅 UDP）                                                       | 响应**发往**「请求的源 IP + `RESPONSE-PORT` 端口」：只改**目的端口**，**源 IP/源端口不变**（仍从收到请求的 socket 发出，`RESPONSE-ORIGIN` 也仍是它）；端口无需已绑定，任意 `0–65535` 都照发 |
 | 落在**普通监听地址**上的 `Binding Request`（多 `--listen` 里非 primary 的地址、全部 `--listen-v6`） | 普通 5389 响应（`XOR-MAPPED-ADDRESS` + `SOFTWARE`）：**不带** `RESPONSE-ORIGIN`/`OTHER-ADDRESS`；`CHANGE-REQUEST` 按 §5 忽略（回包源不变）                                                  |
@@ -31,8 +31,11 @@ README 只保留摘要与链接。改行为时先改这里，再跑 `bash script
 
 - UDP 与 TCP 都是同一套编解码；TCP 按 RFC 5389 §7.2.2 用头部长度分帧，单连接可流水多条请求。
 - **TCP 上 `CHANGE-REQUEST` 与 `RESPONSE-PORT` 都被忽略**（回包只能沿原连接返回），但 `RESPONSE-ORIGIN` /
-  `OTHER-ADDRESS` 仍照常带上 —— 因此 `--tcp` 与 `--alt-listen` 可以同时开（TCP 只在两个 IP 的
-  主端口上监听）。`PADDING` 在 TCP 上照常回声。
+  `OTHER-ADDRESS` 仍照常带上（单实例 `--alt-listen` 行为）—— 因此 `--tcp` 与 `--alt-listen` 可以同时开
+  （TCP 只在两个 IP 的主端口上监听）。`PADDING` 在 TCP 上照常回声。
+- **联邦例外（集群 `--alt-peer`）**：跨实例联邦只支持 **UDP** 行为发现；联邦成员的 TCP Binding
+  **不返回** `RESPONSE-ORIGIN` / `OTHER-ADDRESS`（仍然只做普通 RFC 5389 Binding）。单实例
+  `--alt-listen` 的 TCP 行为不变。
 - IPv6 监听地址以 **v6-only** 绑定，可与 `--listen 0.0.0.0:3478` 并存（不会抢占端口）。
 - **向后兼容**：不给 `--alt-listen` / `--mapped-address`，且请求不带 `PADDING` 时，响应字节被
   `protocol::tests::plain_response_bytes_are_frozen`（48 字节逐字节断言）冻结，升级不会悄悄改变
@@ -52,7 +55,7 @@ README 只保留摘要与链接。改行为时先改这里，再跑 `bash script
 | RFC | 覆盖 | 说明 |
 | --- | --- | --- |
 | **RFC 5389** | 服务端全行为 | Binding、`XOR-MAPPED-ADDRESS`、`SOFTWARE`、`MAPPED-ADDRESS`（可选）、`ERROR-CODE`（300/400/401/420/438/500）、`UNKNOWN-ATTRIBUTES`、`FINGERPRINT`（`--check-fingerprint` 校验）、`ALTERNATE-SERVER`（`--alternate-server`）、**鉴权 §10**（短期 / 长期凭据，`--auth-user` / `--realm`，默认关闭） |
-| **RFC 5780** | 全量 | `CHANGE-REQUEST` / `RESPONSE-ORIGIN` / `OTHER-ADDRESS` / `RESPONSE-PORT` / `PADDING`（四条 change 路径，见 [RFC 5780](nat-discovery.md)） |
+| **RFC 5780** | 全量 | `CHANGE-REQUEST` / `RESPONSE-ORIGIN` / `OTHER-ADDRESS` / `RESPONSE-PORT` / `PADDING`（四条 change 路径，见 [RFC 5780](nat-discovery.md)；集群 `--alt-peer` 联邦仅 UDP、成员各自只绑一个 IP） |
 | **RFC 8489** | 鉴权扩展 | `MESSAGE-INTEGRITY-SHA256` / `PASSWORD-ALGORITHM(S)` 协商 / `USERHASH`（§14.4，32 字节，无 `USERNAME` 的长凭证）；`PASSWORD-ALGORITHM` 缺省按 MD5 派生（coturn 兼容）。**未实现** nonce cookie / security-feature 位（见「未实现（有意）」） |
 | **RFC 8445（ICE）** | 属性容忍 | `PRIORITY` / `USE-CANDIDATE` / `ICE-CONTROLLING` / `ICE-CONTROLLED` 不触发 420；**开鉴权后**无凭据的 ICE 探测会收到 401（见「鉴权」） |
 

@@ -118,6 +118,69 @@ datagram 的**目的地址**。那是平台相关代码（Linux/Windows/BSD 各�
 会被改写成「宿主机地址:发布端口」，RFC 5780 的判据就失效了（实测确认）。部署用
 `--network host`，或给容器直连两个地址。
 
+## 多实例集群：`--alt-peer` 联邦（每个实例只拥有一个 IP）
+
+多实例集群（`--cluster-listen`，见 [`turn.md`](turn.md#多实例--cluster-listen-等)）中每个成员只绑定
+自己的一个 IP，全部成员共享同一 `--listen` 端口（例如三个 EIP 各自映射到三台实例的 `:3478`）。
+这种拓扑里没有成员能在本机绑定第二个 IP，因此单实例的四 socket 形态（`--alt-listen`）不适用；
+集群模式会明确拒绝 `--cluster-listen` 与 `--alt-listen` / 单独 `--alt-port` 的组合。
+
+取而代之的是**跨实例联邦**：参与者用 `--alt-peer <ID>` 指向环上的下一个成员，把自己没有的
+「另一个 IP」交给对方代发。每个参与者只额外绑定一个 UDP socket：
+
+```text
+  self_ip:listen_port   ← 已有 UDP --listen socket（含 TURN）
+  self_ip:alt_port      ← 新增 UDP socket，只服务 STUN Binding（不进入 TURN）
+```
+
+参与成员构成**有向置换环**（每个参与者恰好指向一个不同的参与者，且恰好被一个参与者指向）：
+2 实例互指 `a→b→a`，3 实例 `a→b→c→a`，不参与联邦的成员（未写 `--alt-peer`）不绑定 alt 端口。
+
+```bash
+# 3 实例环（a→b→c→a），共同 --listen 3478 / --alt-port 3479 / --cluster-listen 34970
+rstun server \
+  --listen 10.254.66.5:3478 --alt-peer b --alt-port 3479 \
+  --turn --realm example.org --auth-secret "$SECRET" --auth-file /etc/rstun/users.txt \
+  --cluster-listen 10.254.66.5:34970 \
+  --cluster-peer a@10.254.66.5:34970 --cluster-peer b@10.254.66.7:34970 \
+  --cluster-peer c@10.254.66.8:34970 \
+  --cluster-instance-id a --cluster-secret "$CLUSTER_SECRET"
+# b 用 --listen 10.254.66.7:3478 --alt-peer c；c 用 --listen 10.254.66.8:3478 --alt-peer a
+```
+
+- `--alt-peer` 需要 `--cluster-listen`、**显式** `--alt-port`（不回退到 `listen+1`）和非空
+  `--cluster-secret`（集群帧能触发 UDP 发射，必须签名）；不能与 `--alt-listen` 同用。
+- 参与者的 `--listen` 必须**恰有一个具体 IPv4 地址**（`0.0.0.0` 被忽略、不参与；多个具体 IPv4
+  拒绝启动）；联邦只支持 UDP + IPv4。
+- 每个参与者在本机的两个 socket 分别是 `self_ip:listen_port` 与 `self_ip:alt_port`：
+  - 请求到达 `self_ip:listen_port`：四地址对为 `(self, successor)`；
+  - 请求到达 `self_ip:alt_port`：它是**前驱对** `(predecessor, self)` 的 diagonal socket；
+  - `RESPONSE-ORIGIN` / `OTHER-ADDRESS` 与 `CHANGE-REQUEST` 的翻转语义与单实例的对称
+    `other_of(from)` 模型一致。
+- 需要从对端 IP 发出响应时（`change-ip`、`change-both`，以及 alt socket 上的对称路径），
+  入口实例把**已经生成好的** STUN Binding 成功响应经集群控制连接（`EMIT_BINDING` 帧）交给目标
+  成员，对方校验：发送方是已通过 HELLO 的联邦成员、目标 socket 是本实例的两个联邦 socket 之一、
+  载荷是合法 STUN Binding 成功响应且 `RESPONSE-ORIGIN` 等于目标 socket，然后从该 socket
+  `send_to` 客户端。
+- **失败语义**：对端不可达 / 超时（控制请求 500 ms）/ 拒绝时，入口用收到请求的本地 socket 回
+  `500 Server Error`（不静默丢、不伪装 NAT 过滤）；普通 Binding 与 `change-port` 不依赖对端，
+  仍正常工作。
+- **启动校验**：`HELLO` 协议版本升到 **v4**，携带每个成员的 `listen_ipv4` / `alt_port` /
+  `alt_other_ipv4`。只要集群里有任一成员参与联邦，启动握手要求**所有成员可达**才能完成全环校验
+  （非法环、端口不一致、重复 IP、指向非参与者等一律拒绝启动）；非参与成员稍后发现联邦成员时
+  也必须等全员 HELLO 齐全并校验环后才接受该链路。重连时 HELLO 的联邦元数据必须与已校验快照
+  一致（变化会被拒绝且不覆盖缓存）。升级到 v4 后整个集群必须同版本重启一次。
+- **运维**：每个参与实例的防火墙/安全组需要放行 `listen_ipv4:alt_port/udp`；`/healthz` 的
+  `listeners` 计数会多 1（新增 alt socket）；`alt_port` 不能与 `--listen` / TLS / DTLS /
+  `--cluster-listen` 端口冲突。alt socket 只服务 STUN Binding（其上的 TURN 方法按 STUN 路径回
+  `400`），`--tcp` 下联邦成员的 TCP Binding 不返回 RFC 5780 属性。
+- 联邦元数据里的 `listen_ipv4` 由成员的 `--listen` 给出；`--alt-peer` 目标 IP 在启动时按其
+  `--cluster-peer` 地址解析，因此集群联邦要求每个成员的 `--cluster-peer` IP 与其
+  `--listen` IP 相同（例如上面 `10.254.66.5` 同时用于两者）。
+
+> 单实例（无 `--cluster-listen`）的 `--alt-listen` 四 socket 行为完全不变；需要多实例但不想用
+> 联邦时，也可以把某个独立单实例实例同时绑定两个 IP 作为 RFC 5780 入口。
+
 ## 客户端侧
 
 客户端只认 `RESPONSE-ORIGIN` / `OTHER-ADDRESS`（老客户端会忽略这两个属性），

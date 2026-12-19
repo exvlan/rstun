@@ -5,6 +5,34 @@
 
 ## Unreleased
 
+### RFC 5780 跨实例联邦（集群 `--alt-peer`，HELLO v4）
+
+- **新能力**：多实例集群中每个成员只拥有一个 IP、共享同一 `--listen` 端口（如 EXVlan 三 EIP）
+  时，可用 `--alt-peer <ID>` + 显式 `--alt-port <PORT>` 组成有向置换环（2 实例互指、3 实例环），
+  在参与成员的 `listen_ipv4:alt_port` 上增加一个只服务 STUN Binding 的 UDP socket；四地址
+  `RESPONSE-ORIGIN` / `OTHER-ADDRESS` 与 `CHANGE-REQUEST` 的换端口 / 换 IP / 两者三条路径均从真实
+  四地址之一发出（跨成员发射经控制连接 `EMIT_BINDING` 帧，由对端校验目标 socket、发送方 HELLO
+  身份、STUN Binding 成功响应与 `RESPONSE-ORIGIN==target` 后 `send_to`）。对端不可达/超时/拒绝时
+  入口从本地 socket 回 `500 Server Error`；普通 Binding 与换端口不依赖对端。`--alt-peer` 需要
+  非空 `--cluster-secret`，不能与 `--alt-listen` 同用；集群 + `--alt-listen`/单独 `--alt-port`
+  明确拒绝并提示改用 `--alt-peer` 或独立单实例端点。`--tcp` 下联邦成员的 TCP Binding 不返回
+  RFC 5780 属性；alt socket 上的 TURN 方法按 STUN 路径 `400`。不新增指标名。
+- **内部协议（不兼容变更）**：`HELLO_VERSION` 3 → 4，追加 10 字节 RFC 5780 联邦元数据
+  （`listen_ipv4 [4]`、`alt_port u16`、`alt_other_ipv4 [4]`）；新增 `EMIT_BINDING` 帧（0x0D）。
+  **升级注意**：收到 v3 及更早版本的 HELLO 载荷即被拒绝并给出明确错误
+  （`cluster HELLO version N is not supported (expected 4)`；若旧进程不回复直接关闭连接，对端
+  只能看到连接关闭），静态成员表需**集群全组同版本重启**；只要任一成员启用联邦，启动握手要求
+  **所有成员可达**并完成置换环校验（环非法/端口不一致/重复 IP/指向非参与者/成员不可达均拒绝启动），
+  非参与成员启动时若稍后发现联邦成员也会等全员 HELLO 齐全并校验环后才接受链路；重连时若联邦
+  元数据与已校验快照不一致会被拒绝且不覆盖缓存。
+- **兼容性**：无 `--alt-peer` 的单实例与集群路径行为不变（`frozen` 3×17 不变）；单实例
+  `--alt-listen` 四 socket 语义不变。文档（`nat-discovery.md` / `turn.md` / `cli.md` / README）
+  与 `.trellis/spec/backend/turn.md` 同步。
+- **测试**：`HELLO v4` 往返与旧长度/版本拒绝、`validate_federation_ring` 2/3 环与各类非法形态、
+  `FederationPlan` 四路径路由、`EMIT_BINDING` 帧与接收方拒绝、端到端两实例四路径（真实
+  `recvfrom` 源）+ 直探 `OTHER-ADDRESS` + 对端宕机 `500` + alt socket 跳过 TURN、`--alt-peer`
+  CLI/启动校验单测。
+
 ### 修复
 
 - **`--alt-listen` 不再隐式绑定 TCP 监听器**：此前 `bind()` 无条件加入

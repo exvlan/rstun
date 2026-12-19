@@ -216,8 +216,9 @@
 | --- | --- |
 | 归属键 | `(client_ip, client_port, transport_class, listen_port)`；`transport_class ∈ udp/tcp/dtls`（TLS 归 tcp）；IPv4-mapped IPv6 先归一；**集群模式**下 `Key.server = 0.0.0.0:<listen_port>`，非集群保持原值 |
 | 成员环 | 成员按 id 排序 + 16 个虚拟点，`FNV-1a`（**不得**用 `RandomState`：跨进程必须一致）；`owner_for` 纯函数；改成员 = 排空重建（不做在线迁移）|
-| 启动握手 | 每条控制连接先交换 `HELLO`（**协议版本 3**，版本不符即断连并报 `version N is not supported (expected 3)`；v2 及更早不兼容，升级需全组同版本重启）+ instance-id + `--listen`/TLS/DTLS 端口 + 本实例 TCP relay 段 + **成员表摘要**。**成员必须服务同一组端口**（靠 IP/netns 区分实例），TCP relay 段必须**互不重叠**，每个实例的 `--cluster-peer` 必须**完全一致**（摘要 + 成员数）；任一项不一致 → **拒绝启动**；peer 不可达仅告警。连接的首帧必须是 `HELLO`，否则断连 |
-| 内部帧 | 12 字节头 `len(4)|type(1)|flags(2)|reserved(1)|session(4)`；`flags & 0x01` = HMAC-SHA256 截断 16B（覆盖 header + payload，尾随）；有 secret 时**未签名帧拒绝**；`len > 1 MiB` / 未知 type / 未知 flag 一律断连。类型：`REQUEST/RESPONSE/PUSH_DATA/PUSH_CLIENT/PUSH_CLIENT_UDP/CLIENT_CLOSED/RAW_RELAY/PING/PONG/HELLO/BOUND/RAW_CLOSED` |
+| 启动握手 | 每条控制连接先交换 `HELLO`（**协议版本 4**，收到旧版 HELLO 载荷即断连并报 `cluster HELLO version N is not supported (expected 4)`；旧进程不回复直接断开时表现为连接关闭；v3 及更早不兼容，升级需全组同版本重启）+ instance-id + `--listen`/TLS/DTLS 端口 + 本实例 TCP relay 段 + **成员表摘要** + RFC 5780 联邦元数据（`listen_ipv4 [4]`、`alt_port u16`、`alt_other_ipv4 [4]`；未参与全 0）。**成员必须服务同一组端口**（靠 IP/netns 区分实例），TCP relay 段必须**互不重叠**，每个实例的 `--cluster-peer` 必须**完全一致**（摘要 + 成员数）；任一项不一致 → **拒绝启动**；未启用联邦时 peer 不可达仅告警。**只要任一成员 `alt_port != 0`**，启动握手要求**所有成员可达**并校验置换环（见联邦行），否则拒绝启动。连接的首帧必须是 `HELLO`，否则断连 |
+| 内部帧 | 12 字节头 `len(4)|type(1)|flags(2)|reserved(1)|session(4)`；`flags & 0x01` = HMAC-SHA256 截断 16B（覆盖 header + payload，尾随）；有 secret 时**未签名帧拒绝**；`len > 1 MiB` / 未知 type / 未知 flag 一律断连。类型：`REQUEST/RESPONSE/PUSH_DATA/PUSH_CLIENT/PUSH_CLIENT_UDP/CLIENT_CLOSED/RAW_RELAY/PING/PONG/HELLO/BOUND/RAW_CLOSED/EMIT_BINDING(0x0D)` |
+| RFC 5780 联邦 | `--alt-peer <ID> --alt-port <P>`（仅集群；不能与 `--alt-listen` 同用；集群 + `--alt-listen`/单独 `--alt-port` 拒绝启动；需非空 `--cluster-secret`；参与成员的 `--listen` 必须恰有一个具体 IPv4，忽略 `0.0.0.0`/`--listen-v6`）。参与者额外绑定 `listen_ipv4:alt_port` 的 UDP socket（STUN Binding-only：跳过 `turn.handle`，其上的 TURN 方法按 STUN 路径 `400`；`--tcp` 下联邦成员 TCP Binding **不输出** 5780 属性）。参与者集合 = `alt_port != 0` 的成员：所有 `alt_port` 相同、`listen_ipv4` 具体且唯一、`alt_other_ipv4` 非自身且必须指向某个参与者的 `listen_ipv4`；每个参与者恰好被一个参与者指向（有向置换环，支持 2 互指 / 3 环）。本机 primary 入口用 `(self, successor)` 对、alt 入口用 `(predecessor, self)` 对（alt 是前驱对的 diagonal）；`RESPONSE-ORIGIN`/`OTHER-ADDRESS`/`CHANGE-REQUEST` 沿用对称 `other_of` 语义。远端源地址经控制连接 `EMIT_BINDING`（帧载荷 `target endpoint \| client endpoint \| stun bytes`，500 ms 超时）；接收方校验发送方 HELLO 为联邦参与者、目标是本机两个联邦 socket 之一、载荷是合法 STUN Binding 成功响应且 `RESPONSE-ORIGIN == target`（≤65507 字节），再从目标 socket `send_to`，ACK 用 `RESPONSE{session}` 状态字节（0 成功/1 拒绝/2 发送失败）。入口失败/超时 → 从入口本地 socket 回 `500 Server Error` 并 warn（`cluster=emit peer_instance=… client=… target=…`），不静默丢；普通 Binding/换端口不依赖对端；成功只在入口计一次 answered；不新增指标名。ACK 状态字节必须恰好 1 字节（`0` 成功/`1` 拒绝/`2` 发送失败），空或其它长度/值均视为失败回 `500`；接收方只在上下文已有校验通过的联邦 plan 后允许发射（启动握手失败不装 plan、不发射），目标必须是该 plan 的 primary 或 alt socket。重连 HELLO 必须与已校验快照一致（联邦字段/其它元数据变化拒绝并保持缓存不被覆盖）；非参与成员启动时若发现联邦成员 HELLO 则必须等所有成员 HELLO 齐全并校验置换环后才接受该链路，之前只记 pending、不进校验缓存。`--tcp` 下联邦成员 TCP Binding 不输出 5780 属性 |
 | 承载 | `--cluster-listen` **同端口**：TCP 长连（请求/响应/推送/裸字节）+ UDP（`PUSH_DATA`）。每对端一条 TCP，断线重连；控制请求 **500 ms** 超时 |
 | 转发面 | 只有 TURN 帧转发：`ChannelData` / `Send` indication / 四个 request 方法 / `Connect` / `ConnectionBind`。**非 TURN 帧必须原样返回 `None`**。`ConnectionBind` **只按 `CONNECTION-ID` 的实例下标路由**，绝不回退到 5 元组键 |
 | 执行 | 鉴权、permission/channel 判定、带宽桶**只在 owner**；owner 用请求验证通过的 key `seal`，入口只回写字节、不解析。relay 绑定地址按**传输类别**从 owner 自己的监听表解析（UDP/TCP = `--listen`，TLS = `--turn-tls-listen`，DTLS = `--turn-dtls-listen`），同机多 IP 同端口时 `XOR-RELAYED-ADDRESS` 必须是归属实例自己的 IP |
@@ -227,7 +228,7 @@
 | 错误 | 归属实例不可达 / 超时 → **`500 Server Error`**（不签名：入口没有验证过的 key）；**不回 437、不静默丢**；客户端重试需用**新的本地端口**（同一 5 元组仍命中同一 owner）；日志 `cluster=forward peer_instance=<id>`、`session=<n>` |
 | `EVEN-PORT` | token = `port(2) \| issuer_index(1) \| unique(5)`；issuer 走预留表（一次性 + 30 s）；**另一个实例**优先用同端口（自己的 relay IP），被占用则用该实例的空闲奇数端口。返回 `508`（§7.2 step 8）会让 coturn `uclient` 在端口对跨实例时直接退出 |
 | 端口 | 每实例 `--listen`/TLS/DTLS **端口相同、IP 不同**；UDP relay 段可共用（bind 失败自动分区）；**`--turn-tcp-relay` 在集群中必须显式 `--tcp-relay-ports`**，且与 `--relay-ports` 及其它成员不重叠（TCP relay listener 用 `SO_REUSEPORT`）|
-| 启动校验 | 无 `--turn` / 无 `--cluster-peer` / 公网**或通配**（`0.0.0.0`、`::`）`--cluster-listen` 或 peer 无 `--cluster-secret` / 成员 > 255 / 同一实例的多个监听地址端口不一致 / TCP relay 段重叠或缺失 / 成员表不一致 → **拒绝启动** |
+| 启动校验 | 无 `--turn` / 无 `--cluster-peer` / 公网**或通配**（`0.0.0.0`、`::`）`--cluster-listen` 或 peer 无 `--cluster-secret` / 成员 > 255 / 同一实例的多个监听地址端口不一致 / TCP relay 段重叠或缺失 / 成员表不一致 / 联邦：缺 `--alt-port`、自指或不在 `--cluster-peer` 的目标、通配 `--listen`、缺/空 `--cluster-secret`、`alt_port` 冲突、环非法或成员不可达 → **拒绝启动** |
 | 指标 | **不新增指标名/标签**（`ops.md` 固定集合）；每实例 `/metrics` 仍是本进程视角，全局上限 = N × 单实例 |
 | 并发创建 | 同一 5 元组的 `Allocate` 在「查表 → 绑端口 → 插入」之间用 per-key 占位串行化；并发落败者回 `437`（同一 tid 的后续重传由查表路径幂等回 `200`），**不得出现两个 200 / 两个 relay 地址**；`insert` 对存活条目再做一次防御性拒绝并归还新端口 |
 | 发送方校验 | 入口处理 `PUSH_CLIENT` / `PUSH_CLIENT_UDP` / `RAW_RELAY` / `RAW_CLOSED` / `BOUND` 时校验发送实例 == 该 session 记录的 owner（UDP 为 `owner_for(NodeKey(client, Udp, entry_local))`），不匹配丢弃 + warn |
@@ -241,7 +242,7 @@
 UDP 入口回推（`cluster_udp_reply_returns_via_the_entry_socket`，connected UDP 跨入口、断言源 = 入口；
 `a_push_client_udp_from_the_wrong_instance_is_dropped`、`a_push_client_udp_for_an_unknown_entry_socket_is_dropped`、
 `push_client_udp_frames_carry_both_endpoints_and_bytes`、payload 往返含 `entry_local` 双族、
-HELLO v2/v1 拒绝）；RFC 6062 出站（`cluster_raw_relay_binds_and_carries_bytes_both_ways`）与被动
+HELLO v2/v1/v3 拒绝，v4 往返/长度严格校验）；RFC 5780 联邦（`validate_federation_ring` 2/3 环与非法形态、`federation_plan` 路由纯函数、`EMIT_BINDING` 帧与接收方校验、端到端两实例四路径真实源地址 + 直探 OTHER-ADDRESS + 对端宕机 500 + alt socket 上 TURN/集群跳过、`--alt-peer` CLI 校验）；RFC 6062 出站（`cluster_raw_relay_binds_and_carries_bytes_both_ways`）与被动
 （`cluster_passive_attempt_is_pushed_to_the_entry`）；B2（`concurrent_allocate_for_one_five_tuple_yields_one_allocation`，120 轮双 200=0）；B3（`cluster_hello_rejects_a_member_list_mismatch`）；B4（`a_wildcard_cluster_listener_needs_a_secret`、`a_push_client_from_the_wrong_instance_is_dropped`）；S1（`owner_local_resolves_each_transport_listener` + lab `multi-instance-tls-relay-ip`）；N2（`a_full_raw_relay_queue_aborts_the_session`、`a_full_owner_raw_queue_aborts_the_relay`）；lab `multi-instance-{udp,tcp,tcp-relay,tls,dtls}`，其中 `multi-instance-udp` 含 connected UDP 跨入口断言（源 = 入口）。
 
 **部署前提（C1，2026-12-18 已支持 A 形态入口回推）**：`turnutils_uclient` 的 UDP socket 是 `connect` 过的
@@ -251,8 +252,8 @@ HELLO v2/v1 拒绝）；RFC 6062 出站（`cluster_raw_relay_binds_and_carries_b
 `Allocate` 所在入口（connected socket 固定打一个入口）；入口无持久化会话表，只校验「发送方 ==
 `owner_for(NodeKey(client, Udp, entry_local))` 且本进程绑定了该 socket」。TLS/DTLS/TCP 仍经入口连接
 `PUSH_CLIENT` 回推（源 = 入口），STUN 在入口直接应答。每实例 IPv6 TURN、成员在线迁移、同机多实例下
-`--alt-listen`/RFC 5780 仍不在范围；lab 的假 LB 覆盖 NAT 形态，`multi-instance` 探针的 connected 段
-覆盖直连形态。
+`--alt-listen` 仍不在范围（集群模式拒绝；需要 RFC 5780 时用 `--alt-peer` 联邦，每成员仅一个 IP）；
+lab 的假 LB 覆盖 NAT 形态，`multi-instance` 探针的 connected 段覆盖直连形态。
 
 ## 6. Wrong vs Correct
 

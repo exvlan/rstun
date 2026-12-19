@@ -56,6 +56,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::protocol::{self, MessageClass};
+use crate::rfc5780;
 use crate::turn::{ClientTransport, Key as TurnKey, Turn};
 use crate::{Decision, ServerContext};
 
@@ -70,6 +72,8 @@ pub const HMAC_TAG_LEN: usize = 16;
 /// Upper bound for one frame's payload. A STUN frame is at most 64 KiB; the
 /// bound keeps a corrupt length field from making us allocate megabytes.
 pub const MAX_PAYLOAD: usize = 1 << 20;
+/// Largest UDP payload an `EmitBinding` request may ask us to transmit.
+const MAX_UDP_PAYLOAD: usize = 65_507;
 
 /// Control-channel request budget (design §6: 500 ms, well inside a client's
 /// retransmission window). A request that is not answered in time becomes an
@@ -131,6 +135,10 @@ pub enum FrameType {
     Bound = 0x0A,
     /// Either side: one direction of a raw relay ended. Payload is one byte.
     RawClosed = 0x0B,
+    /// Entry → owner-ish peer: emit an already-built Binding success response
+    /// from one of the receiver's federated RFC 5780 sockets (RFC 5780 cluster
+    /// federation). Payload: `target endpoint | client endpoint | stun bytes`.
+    EmitBinding = 0x0D,
 }
 
 impl FrameType {
@@ -148,6 +156,7 @@ impl FrameType {
             0x0A => Self::Bound,
             0x0B => Self::RawClosed,
             0x0C => Self::PushClientUdp,
+            0x0D => Self::EmitBinding,
             _ => return None,
         })
     }
@@ -159,7 +168,7 @@ impl FrameType {
 
 /// Wire version of [`Hello`]. A member speaking another version is refused
 /// instead of being served with mismatched semantics.
-pub const HELLO_VERSION: u8 = 3;
+pub const HELLO_VERSION: u8 = 4;
 
 /// Payload of a [`FrameType::Hello`] frame.
 ///
@@ -187,12 +196,19 @@ pub struct Hello {
     /// sets must match exactly (B3).
     pub member_count: u16,
     pub member_digest: [u8; 8],
+    /// Concrete IPv4 `--listen` address used for RFC 5780 federation;
+    /// `0.0.0.0` when this member does not participate.
+    pub listen_ipv4: Ipv4Addr,
+    /// RFC 5780 federation alt port; `0` when this member does not participate.
+    pub alt_port: u16,
+    /// The `--alt-peer` target's `listen_ipv4`; `0.0.0.0` when not participating.
+    pub alt_other_ipv4: Ipv4Addr,
 }
 
 impl Hello {
     fn encode(&self) -> Vec<u8> {
         let id = self.instance_id.as_bytes();
-        let mut out = Vec::with_capacity(22 + id.len());
+        let mut out = Vec::with_capacity(32 + id.len());
         out.push(self.version);
         out.extend_from_slice(&self.listen_port.to_be_bytes());
         out.extend_from_slice(&self.tls_port.to_be_bytes());
@@ -201,16 +217,24 @@ impl Hello {
         out.extend_from_slice(&self.tcp_relay_ports.1.to_be_bytes());
         out.extend_from_slice(&self.member_count.to_be_bytes());
         out.extend_from_slice(&self.member_digest);
+        out.extend_from_slice(&self.listen_ipv4.octets());
+        out.extend_from_slice(&self.alt_port.to_be_bytes());
+        out.extend_from_slice(&self.alt_other_ipv4.octets());
         out.push(id.len().min(u8::MAX as usize) as u8);
         out.extend_from_slice(&id[..id.len().min(u8::MAX as usize)]);
         out
     }
 
-    fn decode(payload: &[u8]) -> Option<Self> {
-        if payload.len() < 22 {
-            return None;
+    fn decode(payload: &[u8]) -> Result<Self, HelloDecodeError> {
+        let Some(&version) = payload.first() else {
+            return Err(HelloDecodeError::Malformed);
+        };
+        if version != HELLO_VERSION {
+            return Err(HelloDecodeError::UnsupportedVersion(version));
         }
-        let version = payload[0];
+        if payload.len() < 32 {
+            return Err(HelloDecodeError::Malformed);
+        }
         let listen_port = u16::from_be_bytes([payload[1], payload[2]]);
         let tls_port = u16::from_be_bytes([payload[3], payload[4]]);
         let dtls_port = u16::from_be_bytes([payload[5], payload[6]]);
@@ -218,10 +242,28 @@ impl Hello {
         let tcp_hi = u16::from_be_bytes([payload[9], payload[10]]);
         let member_count = u16::from_be_bytes([payload[11], payload[12]]);
         let mut member_digest = [0_u8; 8];
-        member_digest.copy_from_slice(payload.get(13..21)?);
-        let id_len = usize::from(*payload.get(21)?);
-        let id = std::str::from_utf8(payload.get(22..22 + id_len)?).ok()?;
-        Some(Self {
+        member_digest.copy_from_slice(payload.get(13..21).ok_or(HelloDecodeError::Malformed)?);
+        let listen_ipv4 = Ipv4Addr::from(
+            <[u8; 4]>::try_from(payload.get(21..25).ok_or(HelloDecodeError::Malformed)?)
+                .map_err(|_| HelloDecodeError::Malformed)?,
+        );
+        let alt_port = u16::from_be_bytes([payload[25], payload[26]]);
+        let alt_other_ipv4 = Ipv4Addr::from(
+            <[u8; 4]>::try_from(payload.get(27..31).ok_or(HelloDecodeError::Malformed)?)
+                .map_err(|_| HelloDecodeError::Malformed)?,
+        );
+        let id_len = usize::from(*payload.get(31).ok_or(HelloDecodeError::Malformed)?);
+        // Strict: old v3 layouts and trailing junk must not decode as v4.
+        if payload.len() != 32 + id_len {
+            return Err(HelloDecodeError::Malformed);
+        }
+        let id = std::str::from_utf8(
+            payload
+                .get(32..32 + id_len)
+                .ok_or(HelloDecodeError::Malformed)?,
+        )
+        .map_err(|_| HelloDecodeError::Malformed)?;
+        Ok(Self {
             version,
             instance_id: id.to_string(),
             listen_port,
@@ -230,9 +272,40 @@ impl Hello {
             tcp_relay_ports: (tcp_lo, tcp_hi),
             member_count,
             member_digest,
+            listen_ipv4,
+            alt_port,
+            alt_other_ipv4,
         })
     }
 }
+
+/// Why a `HELLO` payload was refused.
+///
+/// Version is checked before the v4 length/shape rules so a legacy peer gets
+/// the actionable "version N is not supported" message instead of a generic
+/// malformed-payload error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelloDecodeError {
+    /// Payload starts with a HELLO version this build does not speak.
+    UnsupportedVersion(u8),
+    /// Payload is structurally not a v4 HELLO (short, bad id/length, trailing junk).
+    Malformed,
+}
+
+impl std::fmt::Display for HelloDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedVersion(version) => write!(
+                f,
+                "cluster HELLO version {version} is not supported (expected {HELLO_VERSION}); \
+                 every instance must run the same rstun build"
+            ),
+            Self::Malformed => write!(f, "malformed cluster HELLO"),
+        }
+    }
+}
+
+impl std::error::Error for HelloDecodeError {}
 
 /// One decoded frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -633,6 +706,27 @@ fn decode_push_client(payload: &[u8]) -> Option<Vec<u8>> {
     Some(bytes.to_vec())
 }
 
+/// Is `bytes` a well-formed STUN Binding **success** response whose
+/// `RESPONSE-ORIGIN` names `target`? Keeps `EmitBinding` from being abusable as
+/// an arbitrary UDP byte emitter.
+fn valid_emitted_binding(bytes: &[u8], target: SocketAddr) -> bool {
+    if protocol::peek_frame_len(bytes) != Ok(bytes.len()) {
+        return false;
+    }
+    let Ok(message) = protocol::parse(bytes) else {
+        return false;
+    };
+    if message.msg_type != protocol::BINDING_SUCCESS_RESPONSE
+        || protocol::message_class(message.msg_type) != MessageClass::SuccessResponse
+    {
+        return false;
+    }
+    protocol::attributes(message.body)
+        .find(|attribute| attribute.attr_type == protocol::ATTR_RESPONSE_ORIGIN)
+        .and_then(|attribute| protocol::decode_address_value(attribute.value))
+        == Some(target)
+}
+
 /// `AsyncRead` over the owner-side inbound half of a raw relay: each
 /// `RAW_RELAY` payload is one chunk, and the channel closing is EOF.
 struct ChannelReader {
@@ -787,6 +881,16 @@ pub struct Config {
     pub tls_listen: Vec<SocketAddr>,
     /// Concrete `--turn-dtls-listen` addresses, same reason.
     pub dtls_listen: Vec<SocketAddr>,
+    /// RFC 5780 federation: the `--alt-peer` cluster member id, `None` when
+    /// this instance does not participate.
+    pub alt_peer: Option<String>,
+    /// RFC 5780 federation alt port (`Some` iff `alt_peer` is `Some`).
+    pub alt_port: Option<u16>,
+    /// This instance's concrete IPv4 `--listen` address (`0.0.0.0` when not
+    /// participating).
+    pub listen_ipv4: Ipv4Addr,
+    /// The `--alt-peer` target's `listen_ipv4` (`0.0.0.0` when not participating).
+    pub alt_other_ipv4: Ipv4Addr,
 }
 
 impl Config {
@@ -863,7 +967,93 @@ impl Config {
                 }
             }
         }
+        match (&self.alt_peer, self.alt_port) {
+            (None, None) => {}
+            (Some(_), None) => {
+                return Err(
+                    "--alt-peer needs an explicit --alt-port <PORT> (all participating members must use the same port)"
+                        .to_string(),
+                );
+            }
+            (None, Some(_)) => {
+                return Err(
+                    "--alt-port in a cluster needs --alt-peer <ID>; a standalone --alt-port has no \
+                     second IP (single-instance form: --alt-listen, or use --alt-peer in a cluster)"
+                        .to_string(),
+                );
+            }
+            (Some(peer), Some(port)) => {
+                if peer.is_empty() {
+                    return Err("--alt-peer must not be empty".to_string());
+                }
+                if peer == &self.instance_id {
+                    return Err(format!(
+                        "--alt-peer {peer:?} points at this instance; the RFC 5780 ring needs a \
+                         different member as the other IP"
+                    ));
+                }
+                if port == 0 {
+                    return Err("--alt-port 0 is not a usable port".to_string());
+                }
+                if port == self.listen_port {
+                    return Err(format!(
+                        "--alt-port {port} must differ from the --listen port {}: CHANGE-REQUEST needs a second port",
+                        self.listen_port
+                    ));
+                }
+                if port == self.listen.port() {
+                    return Err(format!(
+                        "--alt-port {port} conflicts with --cluster-listen port {}; pick a separate port",
+                        self.listen.port()
+                    ));
+                }
+                if self.tls_port == Some(port) || self.dtls_port == Some(port) {
+                    return Err(format!(
+                        "--alt-port {port} conflicts with a TURN TLS/DTLS listen port; pick a separate port"
+                    ));
+                }
+                if self.listen_ipv4.is_unspecified() {
+                    return Err(
+                        "--alt-peer needs a concrete IPv4 --listen address (not a wildcard) as its RFC 5780 primary"
+                            .to_string(),
+                    );
+                }
+                if self.alt_other_ipv4.is_unspecified() {
+                    return Err(format!(
+                        "--alt-peer target {peer:?} needs a concrete IPv4 listen address (its --cluster-peer address must be IPv4 for RFC 5780 federation)"
+                    ));
+                }
+                if self.alt_other_ipv4 == self.listen_ipv4 {
+                    return Err(format!(
+                        "--alt-peer target {peer:?} resolves to this instance's listen IP {}; the RFC 5780 ring needs two distinct IPs",
+                        self.listen_ipv4
+                    ));
+                }
+                if self.secret.as_ref().is_none_or(Vec::is_empty) {
+                    return Err(
+                        "--alt-peer (RFC 5780 federation) needs a non-empty --cluster-secret: cluster frames can trigger UDP emission"
+                            .to_string(),
+                    );
+                }
+                if !self.peers.iter().any(|member| member.id == *peer) {
+                    return Err(format!(
+                        "--alt-peer target {peer:?} is not in --cluster-peer; list the whole cluster (self included)"
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// The extra UDP socket (`listen_ipv4:alt_port`) a federation participant
+    /// binds; `None` for every other instance.
+    pub fn federation_socket(&self) -> Option<SocketAddr> {
+        let port = self.alt_port?;
+        if self.alt_peer.is_some() && !self.listen_ipv4.is_unspecified() {
+            Some(SocketAddr::new(IpAddr::V4(self.listen_ipv4), port))
+        } else {
+            None
+        }
     }
 
     /// `--cluster-peer` plus self when the operator omitted it (the same set
@@ -888,11 +1078,7 @@ impl Config {
 /// interpreted (the member digest extended it from 12 to 22 bytes).
 fn check_hello_version(peer: &Hello) -> Result<(), String> {
     if peer.version != HELLO_VERSION {
-        return Err(format!(
-            "cluster HELLO version {} is not supported (expected {HELLO_VERSION}); \
-             every instance must run the same rstun build",
-            peer.version
-        ));
+        return Err(HelloDecodeError::UnsupportedVersion(peer.version).to_string());
     }
     Ok(())
 }
@@ -919,6 +1105,155 @@ fn check_hello_members(own: &Hello, peer: &Hello) -> Result<(), String> {
             "--cluster-peer must be identical on every instance: this instance lists {} member(s), \
              {:?} lists {}; copy the same ids to every member",
             own.member_count, peer.instance_id, peer.member_count
+        ));
+    }
+    Ok(())
+}
+
+/// Static validity of the RFC 5780 federation fields a member advertised.
+fn check_hello_federation_fields(hello: &Hello) -> Result<(), String> {
+    if hello.alt_port == 0 {
+        if !hello.listen_ipv4.is_unspecified() || !hello.alt_other_ipv4.is_unspecified() {
+            return Err(format!(
+                "cluster member {:?} advertises RFC 5780 federation addresses without an --alt-port",
+                hello.instance_id
+            ));
+        }
+        return Ok(());
+    }
+    if hello.listen_ipv4.is_unspecified() {
+        return Err(format!(
+            "cluster member {:?} advertises --alt-port {} without a concrete IPv4 --listen address",
+            hello.instance_id, hello.alt_port
+        ));
+    }
+    if hello.alt_other_ipv4.is_unspecified() {
+        return Err(format!(
+            "cluster member {:?} advertises --alt-port {} without an --alt-peer target address",
+            hello.instance_id, hello.alt_port
+        ));
+    }
+    if hello.alt_other_ipv4 == hello.listen_ipv4 {
+        return Err(format!(
+            "cluster member {:?} points its --alt-peer at its own listen IP {}",
+            hello.instance_id, hello.listen_ipv4
+        ));
+    }
+    if hello.alt_port == hello.listen_port {
+        return Err(format!(
+            "cluster member {:?} uses the same port ({}) for --listen and --alt-port",
+            hello.instance_id, hello.alt_port
+        ));
+    }
+    Ok(())
+}
+
+/// Pair-level federation consistency: both participants must use the same
+/// `--alt-port`. A non-participant (`alt_port == 0`) is allowed pair-wise; the
+/// full ring check catches anyone pointing at it.
+fn check_hello_federation(own: &Hello, peer: &Hello) -> Result<(), String> {
+    check_hello_federation_fields(peer)?;
+    if own.alt_port != 0 && peer.alt_port != 0 && own.alt_port != peer.alt_port {
+        return Err(format!(
+            "RFC 5780 federation members must use the same --alt-port: this instance serves {}, {:?} serves {}",
+            own.alt_port, peer.instance_id, peer.alt_port
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the RFC 5780 permutation ring over the collected member HELLOs.
+///
+/// The participant set is every member with `alt_port != 0`. It must be a
+/// directed permutation (a union of cycles): each participant points at exactly
+/// one other participant's `listen_ipv4`, every participant is pointed at by
+/// exactly one participant, and all participants share one `alt_port`.
+pub fn validate_federation_ring(hellos: &HashMap<String, Hello>) -> Result<(), String> {
+    for hello in hellos.values() {
+        check_hello_federation_fields(hello)?;
+    }
+    let mut enabled: Vec<&Hello> = hellos
+        .values()
+        .filter(|hello| hello.alt_port != 0)
+        .collect();
+    if enabled.is_empty() {
+        return Ok(());
+    }
+    enabled.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
+
+    let common_port = enabled[0].alt_port;
+    for hello in &enabled {
+        if hello.alt_port != common_port {
+            return Err(format!(
+                "RFC 5780 federation members must all use the same --alt-port: {:?} uses {}, {:?} uses {}",
+                enabled[0].instance_id, common_port, hello.instance_id, hello.alt_port
+            ));
+        }
+    }
+
+    // Listen IPv4 must be concrete for participants and unique across all
+    // members that advertise one.
+    let mut seen_ips: HashMap<Ipv4Addr, &str> = HashMap::new();
+    for hello in hellos.values() {
+        if hello.listen_ipv4.is_unspecified() {
+            continue;
+        }
+        if let Some(other) = seen_ips.insert(hello.listen_ipv4, &hello.instance_id) {
+            return Err(format!(
+                "RFC 5780 federation needs unique --listen IPv4 addresses: {:?} and {:?} both advertise {}",
+                other, hello.instance_id, hello.listen_ipv4
+            ));
+        }
+    }
+    for hello in &enabled {
+        if hello.listen_ipv4.is_unspecified() {
+            return Err(format!(
+                "RFC 5780 federation participant {:?} has no concrete IPv4 --listen address",
+                hello.instance_id
+            ));
+        }
+    }
+
+    let participant_by_ip: HashMap<Ipv4Addr, &str> = enabled
+        .iter()
+        .map(|hello| (hello.listen_ipv4, hello.instance_id.as_str()))
+        .collect();
+    let member_by_ip: HashMap<Ipv4Addr, &str> = hellos
+        .values()
+        .filter(|hello| !hello.listen_ipv4.is_unspecified())
+        .map(|hello| (hello.listen_ipv4, hello.instance_id.as_str()))
+        .collect();
+
+    let mut indegree: HashMap<&str, u32> = enabled
+        .iter()
+        .map(|hello| (hello.instance_id.as_str(), 0))
+        .collect();
+    for hello in &enabled {
+        let target_ip = hello.alt_other_ipv4;
+        let Some(target_id) = participant_by_ip.get(&target_ip).copied() else {
+            return if let Some(non_participant) = member_by_ip.get(&target_ip) {
+                Err(format!(
+                    "RFC 5780 federation target {target_ip} for {:?} is member {non_participant:?}, which does not participate (no --alt-port)",
+                    hello.instance_id
+                ))
+            } else {
+                Err(format!(
+                    "RFC 5780 federation target {target_ip} for {:?} matches no participating member's --listen IPv4",
+                    hello.instance_id
+                ))
+            };
+        };
+        let count = indegree.entry(target_id).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            return Err(format!(
+                "RFC 5780 federation ring is not a permutation: member {target_id:?} is the --alt-peer target of more than one participant"
+            ));
+        }
+    }
+    if let Some((missing, count)) = indegree.iter().find(|(_, count)| **count != 1) {
+        return Err(format!(
+            "RFC 5780 federation ring is not a permutation: member {missing:?} is pointed at by {count} participant(s) (expected exactly 1)"
         ));
     }
     Ok(())
@@ -1067,6 +1402,25 @@ pub struct Cluster {
     /// Owner role: `(entry, session)` → the `CONNECTION-ID` it bound (M3).
     raw_connections: Mutex<HashMap<SessionKey, u32>>,
     next_client_session: AtomicU32,
+    /// RFC 5780 federation HELLO cache and ring-validation state.
+    federation: Mutex<FederationState>,
+    /// Wakes link reconnect sleeps when startup validation completes, so
+    /// links rejected while the ring was still converging come up immediately.
+    link_wake: watch::Sender<u64>,
+}
+
+/// Validated HELLO metadata and pending late-federation discovery.
+#[derive(Default)]
+struct FederationState {
+    /// Pair-wise verified / globally validated peer HELLOs, keyed by instance id.
+    peers: HashMap<String, Hello>,
+    /// True once the complete four-address ring has been validated (startup or
+    /// late convergence). A peer reconnect must match this snapshot.
+    ring_validated: bool,
+    /// Pair-wise valid peer HELLOs seen while waiting for the rest of the
+    /// membership; never used as validated topology and never copied into
+    /// `peers` until the whole ring validates.
+    pending: HashMap<String, Hello>,
 }
 
 impl std::fmt::Debug for Cluster {
@@ -1101,6 +1455,7 @@ impl Cluster {
         let mut effective = config;
         effective.listen = bound;
         let (shutdown, _) = watch::channel(false);
+        let (link_wake, _) = watch::channel(0_u64);
         Ok((
             Arc::new(Self {
                 config: effective,
@@ -1118,6 +1473,8 @@ impl Cluster {
                 raw_in: Mutex::new(HashMap::new()),
                 raw_connections: Mutex::new(HashMap::new()),
                 next_client_session: AtomicU32::new(session_start()),
+                federation: Mutex::new(FederationState::default()),
+                link_wake,
             }),
             listener,
         ))
@@ -1146,6 +1503,17 @@ impl Cluster {
             tcp_relay_ports: self.config.tcp_relay_ports.unwrap_or((0, 0)),
             member_count,
             member_digest,
+            listen_ipv4: if self.config.alt_peer.is_some() {
+                self.config.listen_ipv4
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            },
+            alt_port: self.config.alt_port.unwrap_or(0),
+            alt_other_ipv4: if self.config.alt_peer.is_some() {
+                self.config.alt_other_ipv4
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            },
         }
     }
 
@@ -1188,10 +1556,13 @@ impl Cluster {
     /// Fail-fast startup check: exchange `HELLO` with every reachable peer and
     /// refuse the configuration when a member serves a different port set (the
     /// ownership key contains the listen port, so mismatched ports split one
-    /// client into two allocations). An unreachable peer is only a warning:
-    /// requests to it already answer `500`, and it may come up later.
+    /// client into two allocations). An unreachable peer is only a warning
+    /// unless RFC 5780 federation is in play: a federation ring must be complete
+    /// at startup, so every member has to be reachable to validate it.
     pub async fn handshake(self: &Arc<Self>) -> Result<(), String> {
         let own = self.hello();
+        let mut collected: HashMap<String, Hello> = HashMap::new();
+        let mut unreachable: Vec<(String, SocketAddr, Unreachable)> = Vec::new();
         for member in self.members() {
             if member.id == self.config.instance_id {
                 continue;
@@ -1202,27 +1573,227 @@ impl Cluster {
             )
             .await;
             match exchange {
-                Ok(Ok(_)) => {}
                 // A definite configuration mismatch: refuse to start.
+                Ok(Ok(hello)) => {
+                    collected.insert(member.id.clone(), hello);
+                }
                 Ok(Err(HelloError::Invalid(message))) => return Err(message),
                 Ok(Err(HelloError::Unreachable(message))) => {
-                    tracing::warn!(
-                        peer_instance = %member.id,
-                        address = %member.addr,
+                    unreachable.push((member.id, member.addr, Unreachable::Message(message)));
+                }
+                Err(_) => unreachable.push((member.id, member.addr, Unreachable::Timeout)),
+            }
+        }
+        let any_federation =
+            own.alt_port != 0 || collected.values().any(|hello| hello.alt_port != 0);
+        if any_federation && !unreachable.is_empty() {
+            // Members are commonly started one after another; once federation
+            // is in play the ring validation needs every HELLO, so give peers
+            // the rest of the startup HELLO budget to come up.
+            let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+            let mut still_unreachable = Vec::new();
+            for (id, addr, _reason) in unreachable {
+                match exchange_hello_until(
+                    &addr,
+                    &own,
+                    self.config.secret.as_deref(),
+                    self,
+                    deadline,
+                )
+                .await
+                {
+                    Ok(hello) => {
+                        collected.insert(id, hello);
+                    }
+                    Err(HelloError::Invalid(message)) => return Err(message),
+                    Err(HelloError::Unreachable(message)) => {
+                        still_unreachable.push((id, addr, Unreachable::Message(message)))
+                    }
+                }
+            }
+            unreachable = still_unreachable;
+        }
+        if any_federation {
+            if let Some((id, addr, reason)) = unreachable.first() {
+                return Err(format!(
+                    "RFC 5780 federation needs every cluster member reachable at startup to validate \
+                     the four-address ring: {id:?} at {addr} {}",
+                    reason.describe()
+                ));
+            }
+            let mut all = collected.clone();
+            all.insert(self.config.instance_id.clone(), own.clone());
+            validate_federation_ring(&all)?;
+        } else {
+            for (id, addr, reason) in unreachable {
+                match reason {
+                    Unreachable::Message(message) => tracing::warn!(
+                        peer_instance = %id,
+                        address = %addr,
                         %message,
                         "rstun: TURN cluster peer is not reachable yet, starting anyway"
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        peer_instance = %member.id,
-                        address = %member.addr,
+                    ),
+                    Unreachable::Timeout => tracing::warn!(
+                        peer_instance = %id,
+                        address = %addr,
                         "rstun: TURN cluster peer did not answer HELLO, starting anyway"
-                    );
+                    ),
                 }
             }
         }
+        {
+            let mut state = lock_lock(&self.federation);
+            if any_federation {
+                state.peers = collected;
+                state.ring_validated = true;
+                state.pending.clear();
+            } else if !state.ring_validated {
+                // Preserve pair-verified peers that arrived on inbound links
+                // while the startup preflight was still running.
+                for (id, hello) in collected {
+                    state.peers.insert(id, hello);
+                }
+            }
+        }
+        if let Some(plan) = self.federation_plan()?
+            && let Some(runtime) = self.runtime.get()
+        {
+            runtime.context.set_federation(plan);
+        }
+        self.link_wake.send_modify(|epoch| {
+            *epoch = epoch.wrapping_add(1);
+        });
         Ok(())
+    }
+
+    /// Validate a peer HELLO on a live/reconnecting control link and update
+    /// the federation cache only when the global ring rules allow it.
+    ///
+    /// * Reconnects must match the previously accepted HELLO (no silent
+    ///   overwrite of validated federation metadata).
+    /// * If this instance did not discover federation at startup, a HELLO with
+    ///   `alt_port != 0` triggers full-ring validation over every member; until
+    ///   all member HELLOs are available the link is refused and the HELLO is
+    ///   kept only as pending (never in the validated cache).
+    fn accept_peer_hello(&self, hello: &Hello, expected_id: Option<&str>) -> Result<(), String> {
+        self.verify_hello(hello, expected_id)?;
+        let own = self.hello();
+        let member_ids: Vec<String> = self.members().into_iter().map(|m| m.id).collect();
+        let mut state = lock_lock(&self.federation);
+        if let Some(previous) = state.peers.get(&hello.instance_id) {
+            if previous != hello {
+                return Err(format!(
+                    "cluster member {:?} reconnected with changed HELLO metadata; refusing the \
+                     link so validated federation topology is not overwritten",
+                    hello.instance_id
+                ));
+            }
+            if state.ring_validated {
+                return Ok(());
+            }
+        }
+        if state.ring_validated {
+            return Err(format!(
+                "cluster member {:?} is not in the validated federation HELLO snapshot",
+                hello.instance_id
+            ));
+        }
+        let federation_involved = own.alt_port != 0
+            || hello.alt_port != 0
+            || state.pending.values().any(|entry| entry.alt_port != 0)
+            || state.peers.values().any(|entry| entry.alt_port != 0);
+        if !federation_involved {
+            state.peers.insert(hello.instance_id.clone(), hello.clone());
+            state.pending.remove(&hello.instance_id);
+            return Ok(());
+        }
+        let mut candidate = state.peers.clone();
+        for (id, entry) in &state.pending {
+            candidate.entry(id.clone()).or_insert_with(|| entry.clone());
+        }
+        candidate.insert(hello.instance_id.clone(), hello.clone());
+        let missing: Vec<String> = member_ids
+            .iter()
+            .filter(|id| *id != &self.config.instance_id && !candidate.contains_key(*id))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            state
+                .pending
+                .insert(hello.instance_id.clone(), hello.clone());
+            return Err(format!(
+                "RFC 5780 federation needs every cluster member HELLO to validate the \
+                 four-address ring; still waiting for {:?}",
+                missing
+            ));
+        }
+        candidate.insert(self.config.instance_id.clone(), own);
+        // Track the latest incoming HELLO before ring validation so a failed
+        // validation cannot leave an older pending entry for the same member
+        // behind for a later (successful) validation round to consume.
+        state
+            .pending
+            .insert(hello.instance_id.clone(), hello.clone());
+        validate_federation_ring(&candidate)?;
+        candidate.remove(&self.config.instance_id);
+        state.peers = candidate;
+        state.pending.clear();
+        state.ring_validated = true;
+        Ok(())
+    }
+
+    /// Build this instance's federated RFC 5780 plan from the validated HELLOs
+    /// collected at startup. `Ok(None)` when this instance does not participate.
+    pub fn federation_plan(&self) -> Result<Option<rfc5780::FederationPlan>, String> {
+        let own = self.hello();
+        if own.alt_port == 0 {
+            return Ok(None);
+        }
+        let Some(target_id) = self.config.alt_peer.as_deref() else {
+            return Err("RFC 5780 federation is enabled without --alt-peer".to_string());
+        };
+        let state = lock_lock(&self.federation);
+        if !state.ring_validated {
+            return Err("RFC 5780 federation ring has not been validated yet".to_string());
+        }
+        let hellos = &state.peers;
+        let Some(successor) = hellos.get(target_id) else {
+            return Err(format!(
+                "RFC 5780 federation target {target_id:?} has no validated HELLO yet"
+            ));
+        };
+        if successor.listen_ipv4 != own.alt_other_ipv4 {
+            return Err(format!(
+                "RFC 5780 federation target {target_id:?} advertises listen IPv4 {}, expected {}",
+                successor.listen_ipv4, own.alt_other_ipv4
+            ));
+        }
+        let Some(predecessor) = hellos
+            .values()
+            .find(|hello| hello.alt_port != 0 && hello.alt_other_ipv4 == own.listen_ipv4)
+        else {
+            return Err(format!(
+                "RFC 5780 federation ring has no member pointing at this instance (listen IPv4 {})",
+                own.listen_ipv4
+            ));
+        };
+        if predecessor.instance_id == self.config.instance_id {
+            return Err("RFC 5780 federation predecessor is this instance".to_string());
+        }
+        Ok(Some(rfc5780::FederationPlan {
+            instance_id: self.config.instance_id.clone(),
+            self_ip: own.listen_ipv4,
+            listen_port: own.listen_port,
+            alt_port: own.alt_port,
+            successor: rfc5780::FederationMember {
+                id: target_id.to_string(),
+                ip: successor.listen_ipv4,
+            },
+            predecessor: rfc5780::FederationMember {
+                id: predecessor.instance_id.clone(),
+                ip: predecessor.listen_ipv4,
+            },
+        }))
     }
 
     /// Validate a peer's `HELLO` against this instance's configuration.
@@ -1254,7 +1825,8 @@ impl Cluster {
         }
         let own = self.hello();
         check_hello_ports(&own, hello)?;
-        check_hello_members(&own, hello)
+        check_hello_members(&own, hello)?;
+        check_hello_federation(&own, hello)
     }
 
     /// Spawn the accept loop, the UDP push loop and one control link per peer.
@@ -1395,6 +1967,51 @@ impl Cluster {
             _ => {
                 lock_lock(&self.pending).remove(&session);
                 None
+            }
+        }
+    }
+
+    /// Ask another federation participant to send an already-built RFC 5780
+    /// Binding response from one of its own federated sockets.
+    ///
+    /// Runs over the existing control connection with the same 500 ms request
+    /// budget as TURN forwarding. Any transport/timeout/rejection is an explicit
+    /// error; the caller answers `500 Server Error` from the local entry socket.
+    pub async fn emit_binding(
+        self: &Arc<Self>,
+        peer: &Member,
+        target: SocketAddr,
+        client: SocketAddr,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        if self.config.secret.as_ref().is_none_or(Vec::is_empty) {
+            return Err("RFC 5780 federation needs --cluster-secret".to_string());
+        }
+        let sender = self
+            .ensure_link(peer)
+            .ok_or_else(|| "no control link to peer".to_string())?;
+        let session = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let (response_tx, response_rx) = oneshot::channel::<Reply>();
+        lock_lock(&self.pending).insert(session, response_tx);
+        let mut payload = encode_endpoint(target);
+        payload.extend_from_slice(&encode_endpoint(client));
+        payload.extend_from_slice(bytes);
+        let frame = encode_frame(
+            FrameType::EmitBinding,
+            session,
+            &payload,
+            self.config.secret.as_deref(),
+        );
+        if sender.send(frame).await.is_err() {
+            lock_lock(&self.pending).remove(&session);
+            return Err("control link closed before emit".to_string());
+        }
+        match tokio::time::timeout(REQUEST_TIMEOUT, response_rx).await {
+            Ok(Ok(Reply::Response(status))) => parse_emit_ack(&status),
+            Ok(Ok(_)) => Err("peer answered emit with an unexpected reply".to_string()),
+            _ => {
+                lock_lock(&self.pending).remove(&session);
+                Err("timed out waiting for emit acknowledgement".to_string())
             }
         }
     }
@@ -1616,7 +2233,7 @@ impl Cluster {
                                 ));
                             }
                             let hello = Hello::decode(&frame.payload)
-                                .ok_or_else(|| io::Error::other("malformed cluster HELLO"))?;
+                                .map_err(|error| io::Error::other(error.to_string()))?;
                             // Answer first: the dialer then diagnoses a port
                             // mismatch itself instead of just seeing EOF.
                             let reply = encode_frame(
@@ -1626,7 +2243,15 @@ impl Cluster {
                                 self.config.secret.as_deref(),
                             );
                             writer.write_all(&reply).await?;
-                            self.verify_hello(&hello, None).map_err(io::Error::other)?;
+                            if let Err(message) = self.accept_peer_hello(&hello, None) {
+                                tracing::warn!(
+                                    %peer,
+                                    peer_instance = %hello.instance_id,
+                                    %message,
+                                    "rstun: TURN cluster HELLO refused"
+                                );
+                                return Err(io::Error::other(message));
+                            }
                             peer_id = Some(hello.instance_id);
                             continue;
                         }
@@ -1776,6 +2401,16 @@ impl Cluster {
                     );
                 }
             }
+            FrameType::EmitBinding => {
+                let status = self.execute_emit_binding(peer_id, &frame.payload).await;
+                let reply = encode_frame(
+                    FrameType::Response,
+                    frame.session,
+                    &[status],
+                    self.config.secret.as_deref(),
+                );
+                writer.write_all(&reply).await?;
+            }
             FrameType::Hello => {
                 // A repeated HELLO after the handshake: answer it, it is inert.
                 let reply = encode_frame(
@@ -1836,6 +2471,7 @@ impl Cluster {
     /// lost mid-connection is detected by the request timeout.
     async fn link_loop(self: Arc<Self>, owner: Member, mut outgoing: mpsc::Receiver<Vec<u8>>) {
         let mut shutdown = self.shutdown.subscribe();
+        let mut link_wake = self.link_wake.subscribe();
         loop {
             if *shutdown.borrow() {
                 return;
@@ -1850,6 +2486,7 @@ impl Cluster {
                     );
                     tokio::select! {
                         _ = tokio::time::sleep(RETRY_DELAY) => {}
+                        _ = link_wake.changed() => {}
                         _ = shutdown.changed() => return,
                     }
                     continue;
@@ -1869,37 +2506,45 @@ impl Cluster {
             let mut hello_done = false;
             let mut frames = FrameReader::new();
             let mut chunk = vec![0_u8; READ_CHUNK];
-            loop {
+            'session: loop {
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => return,
                     outgoing = outgoing.recv() => {
                         let Some(bytes) = outgoing else { return };
                         if writer.write_all(&bytes).await.is_err() {
-                            break;
+                            break 'session;
                         }
                     }
                     read = frames.read_more(&mut reader, &mut chunk) => {
                         match read {
                             Ok(true) => {}
-                            Ok(false) | Err(_) => break,
+                            Ok(false) | Err(_) => break 'session,
                         }
                         loop {
                             match frames.next(self.config.secret.as_deref()) {
                                 Ok(Some(frame)) => {
                                     if !hello_done {
-                                        let hello = (frame.kind == FrameType::Hello)
-                                            .then(|| Hello::decode(&frame.payload))
-                                            .flatten();
-                                        let Some(hello) = hello else {
-                                            tracing::error!(peer_instance = %owner.id, "rstun: TURN cluster link did not start with HELLO");
-                                            break;
+                                        if frame.kind != FrameType::Hello {
+                                            tracing::error!(peer_instance = %owner.id, kind = ?frame.kind, payload_len = frame.payload.len(), "rstun: TURN cluster link did not start with HELLO");
+                                            break 'session;
+                                        }
+                                        let hello = match Hello::decode(&frame.payload) {
+                                            Ok(hello) => hello,
+                                            Err(error) => {
+                                                tracing::error!(
+                                                    peer_instance = %owner.id,
+                                                    %error,
+                                                    "rstun: TURN cluster link HELLO refused"
+                                                );
+                                                break 'session;
+                                            }
                                         };
                                         if let Err(message) =
-                                            self.verify_hello(&hello, Some(&owner.id))
+                                            self.accept_peer_hello(&hello, Some(&owner.id))
                                         {
-                                            tracing::error!(peer_instance = %owner.id, %message, "rstun: TURN cluster peer refused");
-                                            break;
+                                            tracing::error!(peer_instance = %owner.id, %message, "rstun: TURN cluster link refused");
+                                            break 'session;
                                         }
                                         hello_done = true;
                                         continue;
@@ -1909,13 +2554,13 @@ impl Cluster {
                                         .await
                                         .is_err()
                                     {
-                                        break;
+                                        break 'session;
                                     }
                                 }
                                 Ok(None) => break,
                                 Err(error) => {
                                     tracing::debug!(peer_instance = %owner.id, ?error, "rstun: TURN cluster frame refused");
-                                    break;
+                                    break 'session;
                                 }
                             }
                         }
@@ -1925,12 +2570,100 @@ impl Cluster {
             tracing::debug!(peer_instance = %owner.id, "rstun: TURN cluster link lost, reconnecting");
             tokio::select! {
                 _ = tokio::time::sleep(RETRY_DELAY) => {}
+                _ = link_wake.changed() => {}
                 _ = shutdown.changed() => return,
             }
         }
     }
 
     // -- owner-side execution --------------------------------------------
+
+    /// Receiver side of `EmitBinding`: validate sender, target socket and STUN
+    /// payload, then send the response from the requested federated socket.
+    /// Returns `0` on success, `1` on a refused/invalid request, `2` on send
+    /// failure (the caller echoes this as the ACK status byte).
+    async fn execute_emit_binding(&self, peer_id: Option<&str>, payload: &[u8]) -> u8 {
+        let Some(peer) = peer_id else {
+            tracing::warn!("rstun: RFC 5780 EmitBinding without a HELLO identity");
+            return 1;
+        };
+        let Some((_, context)) = self.run_time() else {
+            tracing::warn!(from = %peer, "rstun: RFC 5780 EmitBinding before runtime is ready");
+            return 1;
+        };
+        // Gate on the *validated* federation plan populated by startup
+        // validation: before that the accept loop may already be live (or the
+        // handshake may have failed), and configuration alone must not be
+        // enough to turn this into an arbitrary UDP emitter.
+        let Some(plan) = context.federation() else {
+            tracing::warn!(
+                from = %peer,
+                "rstun: RFC 5780 EmitBinding before federation startup validation"
+            );
+            return 1;
+        };
+        let sender_participates = {
+            let state = lock_lock(&self.federation);
+            state.ring_validated
+                && state
+                    .peers
+                    .get(peer)
+                    .is_some_and(|hello| hello.alt_port != 0)
+        };
+        if !sender_participates {
+            tracing::warn!(
+                from = %peer,
+                "rstun: RFC 5780 EmitBinding from a non-participating or unvalidated member"
+            );
+            return 1;
+        }
+        let Some((target, rest)) = decode_endpoint(payload) else {
+            tracing::warn!(from = %peer, "rstun: RFC 5780 EmitBinding has a malformed target");
+            return 1;
+        };
+        let Some((client, bytes)) = decode_endpoint(rest) else {
+            tracing::warn!(from = %peer, "rstun: RFC 5780 EmitBinding has a malformed client");
+            return 1;
+        };
+        if !target.is_ipv4() || !client.is_ipv4() || !plan.is_local_socket(target) {
+            tracing::warn!(
+                from = %peer,
+                %target,
+                %client,
+                "rstun: RFC 5780 EmitBinding requested a socket that is not in the validated federation plan"
+            );
+            return 1;
+        }
+        if bytes.len() > MAX_UDP_PAYLOAD || !valid_emitted_binding(bytes, target) {
+            tracing::warn!(
+                from = %peer,
+                %target,
+                "rstun: RFC 5780 EmitBinding payload is not a valid Binding success response for the target"
+            );
+            return 1;
+        }
+        let Some(socket) = context.socket_for(target) else {
+            tracing::warn!(
+                from = %peer,
+                %target,
+                "rstun: RFC 5780 EmitBinding target socket is not bound"
+            );
+            return 1;
+        };
+        match socket.send_to(bytes, client).await {
+            Ok(_) => 0,
+            Err(error) => {
+                tracing::warn!(
+                    from = %peer,
+                    %target,
+                    %client,
+                    %error,
+                    "rstun: RFC 5780 EmitBinding send_to failed"
+                );
+                2
+            }
+        }
+    }
 
     async fn execute_request(self: &Arc<Self>, payload: &[u8], peer_id: Option<&str>) -> Reply {
         let Some((session, client, transport, entry_local, datagram)) = decode_payload(payload)
@@ -2269,6 +3002,56 @@ enum HelloError {
     Invalid(String),
 }
 
+/// Why a member did not answer the startup handshake.
+enum Unreachable {
+    Message(String),
+    Timeout,
+}
+
+impl Unreachable {
+    fn describe(&self) -> String {
+        match self {
+            Self::Message(message) => format!("could not be reached: {message}"),
+            Self::Timeout => "did not answer HELLO in time".to_string(),
+        }
+    }
+}
+
+/// Retry an unreachable peer until `deadline` (federation ring validation needs
+/// every member's HELLO, and instances are often started sequentially).
+async fn exchange_hello_until(
+    address: &SocketAddr,
+    own: &Hello,
+    secret: Option<&[u8]>,
+    cluster: &Cluster,
+    deadline: tokio::time::Instant,
+) -> Result<Hello, HelloError> {
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(HelloError::Unreachable(format!(
+                "{address}: timed out waiting for HELLO"
+            )));
+        }
+        let remaining = deadline - now;
+        match tokio::time::timeout(remaining, exchange_hello(address, own, secret, cluster)).await {
+            Ok(Ok(hello)) => return Ok(hello),
+            Ok(Err(HelloError::Invalid(message))) => return Err(HelloError::Invalid(message)),
+            Ok(Err(HelloError::Unreachable(message))) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(HelloError::Unreachable(message));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(_) => {
+                return Err(HelloError::Unreachable(format!(
+                    "{address}: timed out waiting for HELLO"
+                )));
+            }
+        }
+    }
+}
+
 /// Send our `HELLO` on a freshly dialled connection and validate the reply.
 /// Used by the startup preflight; the long-lived link repeats the exchange.
 async fn exchange_hello(
@@ -2305,8 +3088,13 @@ async fn exchange_hello(
                         "peer answered the HELLO with a non-HELLO frame".to_string(),
                     ));
                 }
-                let hello = Hello::decode(&frame.payload).ok_or_else(|| {
-                    HelloError::Invalid("peer sent a malformed HELLO".to_string())
+                let hello = Hello::decode(&frame.payload).map_err(|error| match error {
+                    HelloDecodeError::UnsupportedVersion(_) => {
+                        HelloError::Invalid(error.to_string())
+                    }
+                    HelloDecodeError::Malformed => {
+                        HelloError::Invalid("peer sent a malformed HELLO".to_string())
+                    }
                 })?;
                 cluster
                     .verify_hello(&hello, None)
@@ -2327,6 +3115,20 @@ async fn connect(address: &SocketAddr) -> io::Result<TcpStream> {
     tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "cluster connect timed out"))?
+}
+
+/// Decode the status byte carried by an `EmitBinding` ACK (`FrameType::Response`).
+/// The status is mandatory: only the exact single-byte `0` is success.
+fn parse_emit_ack(status: &[u8]) -> Result<(), String> {
+    match status {
+        [0] => Ok(()),
+        [1] => Err("peer rejected emit (status 1)".to_string()),
+        [2] => Err("peer failed to send the emitted binding (status 2)".to_string()),
+        [] => Err("peer answered emit without a status byte".to_string()),
+        other => Err(format!(
+            "peer answered emit with a malformed status ({other:?})"
+        )),
+    }
 }
 
 fn lock_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {

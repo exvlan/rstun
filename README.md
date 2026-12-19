@@ -26,6 +26,8 @@ RFC 6062 的 TCP allocation（`--turn-tcp-relay`，默认关）也支持，**出
 `ConnectionAttempt` 通知（`turnutils_uclient -T`/`-P` 都能完成）。**多实例**（`--cluster-listen`
 等，默认关）也支持：静态成员表 + 一致性哈希定归属，跨实例转发控制面与数据面，无 5 元组粘性的
 负载均衡后仍能正确服务（前提与端口规划见 [`docs/book/src/turn.md`](docs/book/src/turn.md) 的「多实例」）。
+集群每个成员只有一个 IP 时，可用 `--alt-peer` 组成联邦环代发 RFC 5780 四地址响应（见
+[`docs/book/src/nat-discovery.md`](docs/book/src/nat-discovery.md) 的「多实例集群」）。
 **不做**：ACME/OCSP、租户/数据库/配置文件。需要这些时请用 coturn。
 
 **命名**：crate 与二进制都叫 `rstun`。**绝对不能改叫 `stun`** —— Debian 的 `stun-client`

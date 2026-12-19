@@ -49,9 +49,15 @@ Options:
           IPv4 --listen address; other addresses (including --listen-v6) stay plain Binding
 
       --alt-port <PORT>
-          RFC 5780 "other port"; defaults to the --listen port + 1. Used as the source port of a
-          `CHANGE-REQUEST` answer and as half of `OTHER-ADDRESS`. (`RESPONSE-PORT` names a
-          *destination* port and never refers to this.)
+          RFC 5780 "other port"; defaults to the --listen port + 1 with --alt-listen. With
+          --alt-peer it is mandatory and must be the same on every participating member. Used as the
+          source port of a `CHANGE-REQUEST` answer and as half of `OTHER-ADDRESS`. (`RESPONSE-PORT`
+          names a *destination* port and never refers to this.)
+
+      --alt-peer <ID>
+          RFC 5780 federation in a cluster: the member id whose listen IP is this instance's "other
+          address". Needs --cluster-listen, an explicit --alt-port and a non-empty --cluster-secret;
+          cannot be combined with --alt-listen
 
       --tcp
           also answer STUN Binding over TCP on every listen address

@@ -16,8 +16,8 @@
 | `REFLECT_ALLOWANCE` | `32`（`XOR-MAPPED 12 + ORIGIN 12 + OTHER 12 - 头 20` 的固定开销，`SOFTWARE` 不计入）|
 | 允许值 | `allowed = max(len_request × ratio, len_request + 32)`；默认 `ratio = 2.0` |
 | 最小请求 | `--reflect-min-request` 默认 `20`（STUN 帧最小长度；40 会误杀 28 字节真实探针）|
-| 管辖谓词 | `redirect_is_guarded(transport, message, context)`：**UDP** 且（有 `RESPONSE-PORT` 或（有 `CHANGE-REQUEST` 且 `plan.is_some()`））|
-| 省略 SOFTWARE | 仅当 `redirect_is_guarded` 且 `len_request < 40`；普通 Binding、TCP、无 plan 的 UDP 一律保留 |
+| 管辖谓词 | `redirect_is_guarded(transport, message, context)`：**UDP** 且（有 `RESPONSE-PORT` 或（有 `CHANGE-REQUEST` 且 RFC 5780 已启用：`context.is_rfc5780_enabled()` = 本地 `--alt-listen` plan **或**启动校验通过的集群 `--alt-peer` 联邦 plan））|
+| 省略 SOFTWARE | 仅当 `redirect_is_guarded` 且 `len_request < 40`；普通 Binding、TCP、未启用 RFC 5780 的 UDP 一律保留。集群联邦仅 UDP 参与 RFC 5780（联邦成员的 TCP Binding 不返回 5780 属性）|
 | 在途上限 | `--max-inflight` 默认**不限**；设置时 UDP 每 datagram `try_acquire` + spawn，未设置走串行（零额外 spawn）|
 | 判定顺序 | 名单（deny 优先）→ 在途 → 速率桶 |
 | 指标/统计 | `rate_limited_ip/port/global`、`inflight_dropped`、`denied`、`reflect_rejected`、`allowlisted` |
