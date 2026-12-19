@@ -21,6 +21,10 @@ Actions 日志/artifact 定位实例启动失败原因。
   （UDP/TCP LB `--source-port` 可重复），不再依赖 OS 临时端口随机落 B；避免
   `multi-instance-dtls-cross — no allocation landed on the other instance` 假红
   （preflight run `50508018216`）。
+- 集群单测共享端口勿依赖重复 `bind(0)` 探测：`shared_loopback_port` 改为在
+  20000–32000 显式扫描（同时占住双 IP 的 UDP+TCP 四把绑定，轮转起点），
+  避免 Windows CI `cluster_control_*` / `cluster_does_not_*` 在瞬时端口冲突窗口
+  连续 64 次重试全败（CI run `50509116945`）。
 
 ## Acceptance Criteria
 

@@ -162,6 +162,10 @@
   按 `mi_owner_b_ports` 预计算的 owner-B ring 端口池绑定（transport byte 0/1/2，listen_port
   取请求到达的 TLS/DTLS/明文端口）；`multi-instance-{tls,dtls}-cross` 曾因 active allocation
   随机落 A 而假红（preflight run `50508018216` 实测 B 有 2 个空 allocation、bytes=0）。
+- **共享监听端口不要循环 `bind(0)` 探测**：`shared_loopback_port` 在 20000–32000 显式轮转
+  扫描，并同时占住 `127.0.0.1`/`127.0.0.2` 的 UDP+TCP 四把绑定（低于 OS 临时端口段与默认
+  relay 段 49152+）；Windows CI run `50509116945` 中两个集群用例在瞬时冲突窗口内 64 次
+  `bind(0)` 重试全败、相邻用例 2 ms 后通过。
 
 ## 6. Tests Required（断言点）
 

@@ -3312,20 +3312,49 @@ macro_rules! require_cluster_loopback {
     };
 }
 
-/// A loopback port that is free on both `127.0.0.1` and `127.0.0.2`.
+/// Is `port` free for both UDP and TCP on both loopback addresses?
+///
+/// All four sockets are held until every bind succeeds, so another test thread
+/// cannot steal a lower-numbered one between probes.
+fn dual_loopback_port_free(port: u16) -> bool {
+    let Ok(_udp_a) = std::net::UdpSocket::bind(("127.0.0.1", port)) else {
+        return false;
+    };
+    let Ok(_tcp_a) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+        return false;
+    };
+    let Ok(_udp_b) = std::net::UdpSocket::bind(("127.0.0.2", port)) else {
+        return false;
+    };
+    let Ok(_tcp_b) = std::net::TcpListener::bind(("127.0.0.2", port)) else {
+        return false;
+    };
+    true
+}
+
+/// A loopback port that is free for UDP and TCP on both `127.0.0.1` and
+/// `127.0.0.2`.
+///
+/// Scan explicit ports instead of re-probing `bind("127.0.0.1:0")`: retrying
+/// port 0 can hand back a colliding port again, and on Windows CI both probes
+/// failed all 64 retries during a ~15 ms window in which another test held the
+/// TCP half (run `50509116945`, `cluster_control_*` + `cluster_does_not_*` both
+/// panicked while neighbouring cluster tests passed 2 ms later). The scanned
+/// range stays below every OS ephemeral range (Windows/macOS 49152+, Linux
+/// 32768+) and below the default TURN relay range (49152+), with a rotating
+/// start so consecutive pairs do not reuse the same port immediately.
 ///
 /// Only called by tests that already passed `require_cluster_loopback!`, so a
 /// host without the macOS alias never reaches the panic below.
 fn shared_loopback_port() -> u16 {
-    for _ in 0..64 {
-        let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe bind");
-        let port = probe.local_addr().expect("probe addr").port();
-        drop(probe);
-        let dual_free = ["127.0.0.1", "127.0.0.2"].iter().all(|ip| {
-            std::net::UdpSocket::bind((*ip, port)).is_ok()
-                && std::net::TcpListener::bind((*ip, port)).is_ok()
-        });
-        if dual_free {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const START: u16 = 20000;
+    const COUNT: u32 = 12001; // 20000..=32000
+    for _ in 0..COUNT {
+        let offset = NEXT.fetch_add(1, Ordering::Relaxed) % COUNT;
+        let port = START + offset as u16;
+        if dual_loopback_port_free(port) {
             return port;
         }
     }
@@ -3862,26 +3891,6 @@ struct TcpClusterPair {
     _serial: tokio::sync::OwnedMutexGuard<()>,
 }
 
-fn shared_loopback_tcp_port() -> u16 {
-    for _ in 0..64 {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
-        let port = probe.local_addr().expect("probe addr").port();
-        drop(probe);
-        let free = ["127.0.0.1", "127.0.0.2"].iter().all(|host| {
-            let tcp = std::net::TcpListener::bind((*host, port));
-            let udp = std::net::UdpSocket::bind((*host, port));
-            tcp.is_ok() && udp.is_ok()
-        });
-        if free {
-            return port;
-        }
-    }
-    panic!(
-        "no loopback port free (TCP+UDP) on both 127.0.0.1 and 127.0.0.2 (macOS needs \
-         `sudo ifconfig lo0 alias 127.0.0.2 up`)"
-    );
-}
-
 async fn start_tcp_cluster_pair(config: Config) -> TcpClusterPair {
     start_tcp_cluster_pair_each(config, config).await
 }
@@ -3895,7 +3904,7 @@ fn tcp_cluster_config(id: &str, listen: &str, port: u16, turn_config: &Config) -
 
 async fn start_tcp_cluster_pair_each(config_a: Config, config_b: Config) -> TcpClusterPair {
     let serial = cluster_test_lock().lock_owned().await;
-    let port = shared_loopback_tcp_port();
+    let port = shared_loopback_port();
     let a = start_tcp_on(&format!("127.0.0.1:{port}"), config_a, long_term_auth()).await;
     let b = start_tcp_on(&format!("127.0.0.2:{port}"), config_b, long_term_auth()).await;
     let (cluster_a, listener_a) =
