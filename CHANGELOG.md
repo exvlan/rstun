@@ -5,6 +5,12 @@
 
 ## Unreleased
 
+### 修复
+
+- **`--alt-listen` 不再隐式绑定 TCP 监听器**：此前 `bind()` 无条件加入
+  `Plan::tcp_listeners()`，未传 `--tcp` 也会占用两个 IP 的 primary 端口 TCP；
+  现在仅在 `--tcp` 时绑定（与 CLI 帮助一致），`--alt-listen --tcp` 行为不变。
+
 ### 测试与 CI 稳定性
 
 - **preflight 多实例就绪与失败可观测**：`script/lab/rstun-turn.sh` 的 `wait_health_at` 默认

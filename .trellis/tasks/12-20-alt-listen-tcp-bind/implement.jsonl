@@ -1,0 +1,2 @@
+{"file":".trellis/spec/backend/quality-gates.md","reason":"验收命令、单测与文档检查门禁"}
+{"file":".trellis/spec/backend/directory-structure.md","reason":"变更位于 main.rs 与 CHANGELOG 的既有结构约定"}

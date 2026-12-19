@@ -972,7 +972,9 @@ fn bind(
     let mut tcp_addresses: Vec<SocketAddr> = Vec::with_capacity(addresses.len() + 2);
     if let Some(plan) = plan {
         udp_addresses.extend(plan.sockets());
-        tcp_addresses.extend(plan.tcp_listeners());
+        if tcp {
+            tcp_addresses.extend(plan.tcp_listeners());
+        }
     }
     // 普通 Binding 的地址（多 v4 / 全部 v6）：已在计划的 socket 集合里就跳过。
     for address in addresses {
@@ -5598,6 +5600,39 @@ mod tests {
         udp.sort_unstable();
         udp.dedup();
         assert_eq!(udp.len(), 4, "没有地址被绑两次");
+    }
+
+    #[tokio::test]
+    async fn alt_listen_without_tcp_binds_udp_only() {
+        let probe = match udp_socket("127.0.0.1:0".parse().unwrap()) {
+            Ok(probe) => probe,
+            Err(_) => return,
+        };
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let primary = SocketAddr::from(([127, 0, 0, 1], port));
+        let alt_ip: IpAddr = "127.0.0.2".parse().unwrap();
+        let Some(other_port) = port.checked_add(1) else {
+            return;
+        };
+        let plan = rfc5780::Plan::new(primary, alt_ip, other_port);
+        let bound = match bind(&[primary], Some(plan), false) {
+            Ok(bound) => bound,
+            Err(error) => {
+                eprintln!("skipping alt-listen-udp-only test: cannot bind: {error}");
+                return;
+            }
+        };
+        assert_eq!(
+            bound.udp.len(),
+            4,
+            "RFC 5780 still binds all four UDP sockets"
+        );
+        assert!(
+            bound.tcp.is_empty(),
+            "--alt-listen without --tcp must not bind TCP listeners"
+        );
     }
 
     #[tokio::test]
