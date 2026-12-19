@@ -264,6 +264,17 @@ wait_health_at() { # ip [tries]
   return 1
 }
 
+dump_log_tail() { # name...
+  local name file
+  for name in "$@"; do
+    file="$LOG_DIR/$name.log"
+    [ -f "$file" ] || continue
+    echo "::group::$(basename "$file") (tail -30)" >&2
+    tail -30 "$file" >&2 || true
+    echo "::endgroup::" >&2
+  done
+}
+
 relay_listeners() {
   # Listening UDP sockets whose local port is inside the relay range.
   ss -lunH 2>/dev/null | awk '{print $4}' | awk -F: -v lo="$RELAY_LO" -v hi="$RELAY_HI" '
@@ -1631,6 +1642,7 @@ finally:
     --health-listen "127.0.0.2:$HEALTH_PORT"
   if ! wait_health_at 127.0.0.1 || ! wait_health_at 127.0.0.2; then
     fail "$name" "instances did not become healthy (see $LOG_DIR/$name-*.log)"
+    dump_log_tail "$name-a" "$name-b"
     stop_server "$name-b"
     stop_server "$name-a"
     return
@@ -1781,6 +1793,7 @@ run_multi_instance_tcp() {
   start_mi_pair "$name" --tcp
   if ! wait_health_at 127.0.0.1 || ! wait_health_at 127.0.0.2; then
     fail "$name" "instances did not become healthy (see $LOG_DIR/$name-*.log)"
+    dump_log_tail "$name-a" "$name-b"
     stop_mi_pair "$name"
     return
   fi
@@ -1910,6 +1923,7 @@ run_multi_instance_tcp_relay() {
     --health-listen "127.0.0.2:$HEALTH_PORT"
   if ! wait_health_at 127.0.0.1 || ! wait_health_at 127.0.0.2; then
     fail "$name" "instances did not become healthy (see $LOG_DIR/$name-*.log)"
+    dump_log_tail "$name-a" "$name-b"
     stop_server "$name-b"
     stop_server "$name-a"
     return
@@ -2089,6 +2103,7 @@ run_mi_secure() { # name proto(tls|dtls)
     --health-listen "127.0.0.2:$HEALTH_PORT"
   if ! wait_health_at 127.0.0.1 || ! wait_health_at 127.0.0.2; then
     fail "$name" "instances did not become healthy (see $LOG_DIR/$name-*.log)"
+    dump_log_tail "$name-a" "$name-b"
     stop_server "$name-b"
     stop_server "$name-a"
     return
