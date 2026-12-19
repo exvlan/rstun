@@ -203,6 +203,7 @@ ALLOW_NON_RSTUN = {
     "--ref": "gh workflow run --ref <tag>（发布演练/补发 crate、release-prep 从 tag 树构建）",
     "--release": "cargo build --release",
     "--rm": "docker run --rm",
+    "--source-port": "script/lab/rstun-turn-{lb,tcp-lb}.py（多实例 lab fake LB 的上游源端口池）",
     "--tls": "script/lab/rstun-turn.sh --tls",
     "--only": "script/lab/rstun-turn.sh --only <item>（lab 的单项选择）",
     "--family": "script/lab/rstun-turn-probe.py --family inet|inet6（探针的地址族）",
