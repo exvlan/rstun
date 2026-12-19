@@ -3,6 +3,21 @@
 版本线**独立于任何宿主项目**：`YY.QMM.Mmpp`（年.季度月.月日+序号），首发 `26.410.100`。
 `rstun-v*` 的 Release tag / 镜像 tag / 资产名都用这里给出的版本号。
 
+## Unreleased
+
+### 测试与 CI 稳定性
+
+- **preflight 多实例就绪与失败可观测**：`script/lab/rstun-turn.sh` 的 `wait_health_at` 默认
+  预算由 5 s 提高到 15 s，健康失败时报告未就绪端点（`127.0.0.1`/`127.0.0.2`）并打印两实例
+  日志尾部；`release-preflight.yml` 在 `TURN acceptance`（lean/full）失败时上传
+  `turn-lab-logs-<run_id>-<attempt>` artifact（7 天），避免日志随 runner 销毁。
+- **多实例跨实例测试确定性**：新增 `mi_owner_b_ports` 预计算 owner-B ring 源端口池，
+  UDP/TCP fake LB 支持可重复 `--source-port`；TLS/DTLS 跨实例用例不再依赖 OS 临时端口随机
+  落点，消除 `multi-instance-dtls-cross` 假红。
+- **共享回环端口探测**：`shared_loopback_port` 改为在 20000–32000 显式轮转扫描并同时占住
+  `127.0.0.1`/`127.0.0.2` 的 UDP+TCP 绑定，避免 Windows CI 连续 `bind(0)` 重试全败导致的
+  集群单测 panic；规范同步到 `quality-gates.md` §5.4。
+
 ## 26.410.110
 
 ### 依赖与发布维护
