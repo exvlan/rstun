@@ -66,3 +66,11 @@
 - 保持 `prd.md` 聚焦需求、范围与验收标准；技术细节见 `design.md`，证据见
   `research/assessment.md`，条件执行计划见 `implement.md`。
 - 当前任务状态为 `planning`：评审通过并授权后再进入 `in_progress` 实施。
+
+## 决策记录（2026-12-20）
+
+- 用户决策：**立项跨实例联邦方案 C**（转入新任务 `12-20-rfc5780-cluster-federation` 规划实施）；
+  方案 A/B/D 不在本任务实施。
+- 附带发现 `--alt-listen` 隐式绑定 TCP listener：用户选择**一并修正**，已在
+  `5541e52` 修复并归档任务 `12-20-alt-listen-tcp-bind`。
+- 本评估的证据、拓扑矩阵与方案 C 边界作为新任务的输入；评估任务按完成归档。
