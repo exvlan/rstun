@@ -9,13 +9,14 @@
 ```console
 $ rstun --help
 Standalone STUN/TURN server (RFC 5389 Binding; RFC 5780 with --alt-listen; RFC 8656 relay over
-UDP/TCP, turns: (TLS) and DTLS with --turn)
+UDP/TCP, turns: (TLS) and DTLS with --turn; standalone STUN over TLS/DTLS)
 
 Usage: rstun <COMMAND>
 
 Commands:
-  server  Serve STUN Binding over UDP (and TCP with --tcp); TURN relay with --turn (UDP/TCP, turns:
-          with the `tls` feature, DTLS with the `dtls` feature)
+  server  Serve STUN Binding over UDP (and TCP with --tcp), standalone STUN over TLS/DTLS
+          (--stun-tls-listen/--stun-dtls-listen); TURN relay with --turn (UDP/TCP, turns: with the
+          `tls` feature, DTLS with the `dtls` feature)
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -28,8 +29,9 @@ Options:
 <!-- check-docs: help=server -->
 ```console
 $ rstun server --help
-Serve STUN Binding over UDP (and TCP with --tcp); TURN relay with --turn (UDP/TCP, turns: with the
-`tls` feature, DTLS with the `dtls` feature)
+Serve STUN Binding over UDP (and TCP with --tcp), standalone STUN over TLS/DTLS
+(--stun-tls-listen/--stun-dtls-listen); TURN relay with --turn (UDP/TCP, turns: with the `tls`
+feature, DTLS with the `dtls` feature)
 
 Usage: rstun server [OPTIONS]
 
@@ -211,17 +213,28 @@ Options:
           TURN over DTLS (1.2) listen address, repeatable. Needs --tls-cert, --tls-key (ECDSA P-256
           or Ed25519: what webrtc-dtls supports) and a build with the `dtls` feature
 
+      --stun-tls-listen <ADDR>
+          Standalone STUN over TLS (STUN Binding only, no --turn or credentials needed) listen
+          address, repeatable. Needs --tls-cert, --tls-key and a build with the `tls` feature (cargo
+          build --features tls,dtls); advertises ALPN `stun.nat-discovery`
+
+      --stun-dtls-listen <ADDR>
+          Standalone STUN over DTLS (1.2, STUN Binding only, no --turn or credentials needed) listen
+          address, repeatable. Needs --tls-cert, --tls-key (ECDSA P-256 or Ed25519) and a build with
+          the `dtls` feature
+
       --tls-cert <PATH>
-          PEM certificate chain for --turn-tls-listen / --turn-dtls-listen
+          PEM certificate chain for --turn-tls-listen / --turn-dtls-listen / --stun-tls-listen /
+          --stun-dtls-listen
 
       --tls-key <PATH>
-          PEM private key for --turn-tls-listen / --turn-dtls-listen (unencrypted PKCS#8, e.g.
-          `openssl genpkey`)
+          PEM private key for --turn-tls-listen / --turn-dtls-listen / --stun-tls-listen /
+          --stun-dtls-listen (unencrypted PKCS#8, e.g. `openssl genpkey`)
 
       --tls-cert-poll <SECONDS>
           Certificate rotation poll interval in seconds (default 30; 0 = no polling, SIGHUP only).
-          Needs --turn-tls-listen or --turn-dtls-listen. Windows has no SIGHUP, so 0 is refused
-          there
+          Needs a secure listener: --turn-tls-listen / --turn-dtls-listen / --stun-tls-listen /
+          --stun-dtls-listen. Windows has no SIGHUP, so 0 is refused there
 
       --rest-secret <SECRET>
           TURN REST API shared secret (coturn `use-auth-secret`): username = `<expiry>:<label>`,
@@ -282,3 +295,19 @@ Options:
   要求已配置任一鉴权方式（长期 `--realm` + `--auth-secret` + 用户，或短期
   `--auth-user`/`--auth-pass`），匿名回退需显式 `--alternate-allow-anonymous`
   （见 [协议行为](protocol.md) 与 [鉴权](auth.md)）。
+- **独立 STUN over TLS/DTLS**：`--stun-tls-listen <ADDR>`（可重复）与
+  `--stun-dtls-listen <ADDR>`（可重复）分别启动 STUN-over-TLS（TCP 流分帧）与
+  STUN-over-DTLS（1.2，一 datagram 一条消息）监听；**不需要 `--turn`，也不需要配置鉴权**
+  （匿名 Binding 可用，配置了凭据时走同一鉴权/401/438/bid-down 路径）。二者分别需要 `tls` /
+  `dtls` 构建 feature，lean 构建给出任一 flag 会拒绝启动并提示 `` `tls` ``/`` `dtls` `` feature 与
+  `--features tls,dtls`；DTLS 材料规则只在本次启动配置了任一 DTLS 监听时应用
+  （TLS-only 仍接受 RSA）。环境变量映射：`RSTUN_STUN_TLS_LISTEN` / `RSTUN_STUN_DTLS_LISTEN`
+  （逗号分隔、命令行优先、空值视为未设置、非法值启动失败）。
+  四类安全监听（`--turn-tls-listen` / `--turn-dtls-listen` / `--stun-tls-listen` /
+  `--stun-dtls-listen`）共享 `--tls-cert` + `--tls-key` 成对材料与
+  `--tls-cert-poll`（无任一安全监听时给这些 flag 仍启动失败；`SIGHUP` + 轮询热加载对新监听同样生效，
+  新连接用新材料、已建立会话保持旧材料）。TLS 监听按 RFC 7443 通告 ALPN：独立 STUN TLS 为
+  `stun.nat-discovery`，TURN TLS 为 `stun.turn`；客户端不提供 ALPN 时仍兼容握手，仅提供不匹配 ALPN
+  则握手失败。DTLS 监听（独立 STUN 与 TURN）因 `webrtc-dtls 0.12` 不支持 ALPN 扩展协商而保持
+  专用端口、不协商 ALPN（见 [TURN](turn.md) 与 [FAQ](faq.md)）。
+  `--stun-tls-listen` / `--stun-dtls-listen` 不参与 TURN 集群端口集合/ownership 校验。

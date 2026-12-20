@@ -156,17 +156,17 @@
 
 | 项 | 契约 |
 | --- | --- |
-| TLS | `--turn-tls-listen` + `--tls-cert`/`--tls-key`；材料在**启动时**解析，缺失/不可读/不配对 → exit 1（**不降级明文**）；TLS 与明文**不共用端口**；握手 **5s** 超时，失败计数（退出日志 `handshake_failed`），日志不含证书内容 |
-| DTLS | `--turn-dtls-listen` + 同材料；DTLS **1.2**（`webrtc-dtls`）；**一个 datagram = 一个 STUN/TURN 消息或一个 `ChannelData`**（无 4 字节对齐）；5 元组 client transport = `ClientTransport::Dtls`；握手在每客户端任务里（5s），不阻塞 accept |
+| TLS | `--turn-tls-listen` + `--tls-cert`/`--tls-key`；材料在**启动时**解析，缺失/不可读/不配对 → exit 1（**不降级明文**）；TLS 与明文**不共用端口**；通告 ALPN **`stun.turn`**（RFC 7443：匹配则协商、无 ALPN 兼容握手、仅不匹配则握手失败）；独立 STUN TLS（`--stun-tls-listen`）另用 ALPN `stun.nat-discovery`，两者共享同一 cert/key 材料与热载槽位、各自持有按角色配置的 `ServerConfig`；握手 **5s** 超时，失败计数（退出日志 `handshake_failed`，仅 TURN 监听），日志不含证书内容 |
+| DTLS | `--turn-dtls-listen` / `--stun-dtls-listen` + 同材料；DTLS **1.2**（`webrtc-dtls`）；**一个 datagram = 一个 STUN/TURN 消息或一个 `ChannelData`**（无 4 字节对齐）；5 元组 client transport = `ClientTransport::Dtls`；握手在每客户端任务里（5s），不阻塞 accept；**不协商 ALPN**（`webrtc-dtls 0.12` 无 ALPN API；STUN DTLS 与 TURN DTLS 保持专用端口，不新增依赖/不改上游） |
 | DTLS 私钥 | 必须 PKCS#8 + **ECDSA P-256 / Ed25519**（`webrtc-dtls` 的硬限制）；启动时明确报错，不得静默跳过 DTLS |
-| **证书热加载** | `SIGHUP`（`cfg(unix)`，独立任务，不塞进 `wait_for_shutdown`）+ **文件轮询**（`(mtime,len)` 去重；间隔由 `--tls-cert-poll <秒>` 决定：**默认 30s**、`0` = **不启动轮询**、只认 `SIGHUP`、其它正整数 = 该间隔；Windows 无 `SIGHUP` ⇒ 轮询是唯一触发，`0` **启动即拒绝**）共用同一个 `reload`，该 reload **必须**调用 `load_secure_material`（不得另写校验）；成功后**一次** `Arc` swap 整个 `SharedMaterial`（TLS `Arc<ServerConfig>` + DTLS `Config`），TLS/DTLS 同时生效；失败后 1s 重试一次，两次都失败才计 failed 并保留旧材料；SIGHUP 立即重试，轮询只在 `(mtime,len)` 变化时解析。`--tls-cert-poll` 属 secure-material 组：给了却没有 `--turn-tls-listen`/`--turn-dtls-listen` → 启动失败；lean 构建给出 → `` `tls` feature `` 错误。**启动时**打一行 `rstun: certificate reloader started poll=Some(30s)|None`（即 `?setup.poll` 的原值；SIGHUP 注册失败时按 `poll` 分支：`Some` → warn「falls back to polling」，`None` → error「不再自动轮换」），lab 用它断言 `0` 真的没装定时器（只等 4s 抓不到 30s 定时器的变异体：`setup.poll.or(Some(30s))` 必须让 `poll=None` 断言变红）。**生效范围**：新连接/新 DTLS 会话用新材料，已建立会话持旧材料（无重协商）；路径不可运行期修改。日志含路径与 mtime/notAfter，不含私钥。**`SIGHUP` 是稳定接口**：`--tls-cert-poll 0` 的部署（写文件 + 主动发信号）完全依赖它，移除/改名/语义变化按**破坏性变更**处理（CHANGELOG + 发版前通知）|
-| **材料校验范围** | DTLS 的密钥规则**只在该次启动真的配了 `--turn-dtls-listen` 时**才应用。只开 `--turn-tls-listen` 时 RSA 证书必须被接受（Let's Encrypt 的默认形态）；`--features tls`（无 dtls）单独构建同理。反例：同时配 DTLS 监听 + RSA → 启动失败（热载沿用同一 `needs_dtls`）|
+| **证书热加载** | `SIGHUP`（`cfg(unix)`，独立任务，不塞进 `wait_for_shutdown`）+ **文件轮询**（`(mtime,len)` 去重；间隔由 `--tls-cert-poll <秒>` 决定：**默认 30s**、`0` = **不启动轮询**、只认 `SIGHUP`、其它正整数 = 该间隔；Windows 无 `SIGHUP` ⇒ 轮询是唯一触发，`0` **启动即拒绝**）共用同一个 `reload`，该 reload **必须**调用 `load_secure_material`（不得另写校验）；成功后**一次** `Arc` swap 整个 `SharedMaterial`（角色配置 `tls_turn`/`tls_stun` 两份 `Arc<ServerConfig>` + DTLS `Config`），对 TURN 与独立 STUN 监听同时生效；失败后 1s 重试一次，两次都失败才计 failed 并保留旧材料；SIGHUP 立即重试，轮询只在 `(mtime,len)` 变化时解析。`--tls-cert-poll` 属 secure-material 组：给了却没有任何安全监听（`--turn-tls-listen` / `--turn-dtls-listen` / `--stun-tls-listen` / `--stun-dtls-listen`）→ 启动失败；lean 构建给出 → `` `tls` feature `` 错误。仅配置独立 STUN 安全监听时 reloader 同样启动。**启动时**打一行 `rstun: certificate reloader started poll=Some(30s)|None`（即 `?setup.poll` 的原值；SIGHUP 注册失败时按 `poll` 分支：`Some` → warn「falls back to polling」，`None` → error「不再自动轮换」），lab 用它断言 `0` 真的没装定时器（只等 4s 抓不到 30s 定时器的变异体：`setup.poll.or(Some(30s))` 必须让 `poll=None` 断言变红）。**生效范围**：新连接/新 DTLS 会话用新材料，已建立会话持旧材料（无重协商）；路径不可运行期修改。日志含路径与 mtime/notAfter，不含私钥。**`SIGHUP` 是稳定接口**：`--tls-cert-poll 0` 的部署（写文件 + 主动发信号）完全依赖它，移除/改名/语义变化按**破坏性变更**处理（CHANGELOG + 发版前通知）|
+| **材料校验范围** | DTLS 的密钥规则**只在该次启动真的配了任一 DTLS 监听（`--turn-dtls-listen` 或 `--stun-dtls-listen`）时**才应用。只开 TLS 监听（TURN 或 STUN）时 RSA 证书必须被接受（Let's Encrypt 的默认形态）；`--features tls`（无 dtls）单独构建同理。反例：同时配任一 DTLS 监听 + RSA → 启动失败（热载沿用同一 `needs_dtls`）。四类安全监听（两个 TURN + 两个 STUN）共享 `--tls-cert`/`--tls-key` 成对材料与 `--tls-cert-poll`；无任一安全监听时给 materials/poll → 启动失败；`--turn-tls-listen`/`--turn-dtls-listen` 仍要求 `--turn` 与长期凭据，`--stun-tls-listen`/`--stun-dtls-listen` 不需要 |
 | TLS 5 元组 | 与明文 TCP 相同（`ClientTransport::Tcp`）；区分靠监听端口 |
 | REST | `--rest-secret`；`username=<expiry>:<label>`（按**第一个** `:` 切分，label 可含 `:`）、`password=base64(HMAC-SHA1(secret, username))`（**标准 base64，带 padding**）；过期 → **401**（不是 438）；错 secret → 401；**REST 优先于用户表**（能解出时间戳即不查表）；`--rest-secret` 需要 `--realm` + `--auth-secret`，可以没有静态用户 |
 | 带宽 | `--turn-bandwidth` 字节/秒，**每方向**一个令牌桶，容量 = 1 秒，默认 1 MiB/s，`0` = 不限；超限**丢该包 + 计数**，allocation 不销毁；与端口/分配配额独立 |
-| 指标 | T2 新增 `rstun_turn_bytes_dropped_total{direction}`、`rstun_turn_tls_reload_total{result=ok\|failed}`、`rstun_turn_tls_cert_expires_seconds`（gauge，`notAfter − now`，`-1` = 不可解析；仅配了 TLS/DTLS 监听时出现）；握手失败**不进 `/metrics`**（保持标签集合），只进退出日志 |
+| 指标 | T2 新增 `rstun_turn_bytes_dropped_total{direction}`；证书热载按监听角色输出：配了 TURN 安全监听（`--turn-tls-listen`/`--turn-dtls-listen`）→ `rstun_turn_tls_reload_total{result=ok\|failed}` + `rstun_turn_tls_cert_expires_seconds`；配了独立 STUN 安全监听（`--stun-tls-listen`/`--stun-dtls-listen`）→ `rstun_stun_tls_reload_total{result=ok\|failed}` + `rstun_stun_tls_cert_expires_seconds`；两族共享同一计数/到期值，默认无安全监听都不出现；握手失败**不进 `/metrics`**（保持标签集合；TURN 只进退出日志，STUN 只记 debug 日志） |
 | 默认关闭 | 不配任何 T2 开关时与 T1 逐字节一致（`frozen` 项 3 配置 × 17 请求）|
-| **构建 feature** | `default = []`（lean）／`tls`／`dtls`（含 `tls`）／`full`。TLS/DTLS 的监听、材料解析、连接处理与单测全部 `#[cfg(feature = …)]`；**四个 flag 始终定义**（`--help` 不随构建变化），lean 下给出 → 启动失败且错误含 `` `tls` ``／`` `dtls` `` feature 名与 `--features tls,dtls`。`--rest-secret` / `--turn-bandwidth` **不 gate** |
+| **构建 feature** | `default = []`（lean）／`tls`／`dtls`（含 `tls`）／`full`。TLS/DTLS 的监听、材料解析、连接处理与单测全部 `#[cfg(feature = …)]`；**七个 flag 始终定义**（四个监听：`--turn-tls-listen` / `--turn-dtls-listen` / `--stun-tls-listen` / `--stun-dtls-listen`，加三个材料/poll：`--tls-cert` / `--tls-key` / `--tls-cert-poll`；`--help` 不随构建变化），lean 下给出 → 启动失败且错误含 `` `tls` ``／`` `dtls` `` feature 名与 `--features tls,dtls`。`--rest-secret` / `--turn-bandwidth` **不 gate** |
 
 ### Tests Required（T2 断言点）
 
@@ -183,8 +183,10 @@
 8. **RSA 证书 + 仅 TLS**：full 构建下 `--turn-tls-listen` + RSA 私钥必须能启动并完成 TLS 中继
    （lab `tls` 项第 4 步；单测 `full_build_accepts_an_rsa_certificate_when_dtls_is_off`）；
    同一份 RSA 材料再开 `--turn-dtls-listen` → 启动失败。
-9. **lean 构建拒绝 secure flag**：`--turn-tls-listen` → 错误含 `` `tls` feature ``；
-   `--turn-dtls-listen` → 错误含 `` `dtls` feature ``（`#[cfg(not(feature = …))]` 单测）。
+9. **lean 构建拒绝 secure flag**：`--turn-tls-listen` / `--stun-tls-listen` / `--tls-cert` /
+   `--tls-key` / `--tls-cert-poll` → 错误含 `` `tls` feature `` 与 `--features tls,dtls`；
+   `--turn-dtls-listen` / `--stun-dtls-listen` → 错误含 `` `dtls` feature `` 与 `--features tls,dtls`
+   （`#[cfg(not(feature = …))]` 单测，经 `validate_secure_listeners`）。
 10. **脚本**：`rstun-turn.sh` 默认用 lean 构建，`tls`/`dtls`/`multi-instance-tls`/`multi-instance-dtls`/`cert-reload`/`cert-poll` 项记 SKIP 并说明；
    `--tls`/`--dtls`（或 `--only tls|dtls|multi-instance-tls|multi-instance-dtls|cert-reload|cert-poll|coturn`）自动 `--features full` 构建；
    `--no-build` 时探测二进制是否带 feature（读启动错误里的 feature 名，不猜）。
@@ -196,21 +198,45 @@
    （不传 → `Some(30s)`；`0` → `None`，即不 spawn 轮询；`2` → `Some(2s)`）；
    `cert_poll_needs_a_secure_listener_and_a_signal_source`（无 secure 监听 → 错误；
    `has_sighup=false` + `0` → 错误且文案含 `SIGHUP`；Windows 下正整数值仍可用）；
-   `tls_cert_poll_needs_a_secure_listener`（`build_turn` 两条负例 + 有监听时接受 0/2）；
+   `tls_cert_poll_needs_a_secure_listener`（`validate_secure_listeners` 两条负例 + 四类监听任一
+   接受 0/2；`--tls-cert-poll` 不再是 TURN 专属 flag）；
    lab `cert-poll` 项：无监听 + flag → 启动失败、`0` 下改文件 4s 不重载而 `SIGHUP` 重载、
    `2s` 下改文件约 2s 内重载。
 12. **坏材料**：不配对 / 截断 / 非 PKCS#8 / RSA（DTLS 监听下）→ 旧证书继续服务、
    `reload_total{result="failed"}` 增长、进程存活（单测两条 + lab 的坏密钥对一段）。
 13. **到期 gauge**：`load_reads_the_leaf_not_after`、`secure_stats_expiry_follows_the_clock_and_marks_unknown_as_minus_one`；
    lab 断言 `rstun_turn_tls_cert_expires_seconds` 与 `openssl x509 -enddate` 差 ≤ 60s。
-14. **门禁**：未配 `turns:`/DTLS 时两个证书指标**不出现**
-   （`tls_reload_metrics_appear_only_with_secure_material`、`turn_metrics_appear_only_when_enabled`）；
+14. **门禁**：未配任何安全监听时两个证书族**都不出现**
+   （`tls_reload_metrics_appear_only_with_secure_material`、
+   `stun_tls_reload_metrics_follow_the_configured_secure_scope`、`turn_metrics_appear_only_when_enabled`）；
+   作用域四态：无 secure、仅 TURN、仅 STUN、两者都配（两族均出且同计数/到期值）；
    `cargo check --target x86_64-pc-windows-msvc`（`cfg(unix)` 隔离 SIGHUP）。
+15. **独立 STUN TLS/DTLS**（`--stun-tls-listen` / `--stun-dtls-listen`）：
+    - 配置/校验：无需 `--turn`/凭据；half cert/key、无安全监听给 cert/key/poll 拒启动且文案列四类
+      监听；`--turn-tls-listen`/`--turn-dtls-listen` 仍要求 `--turn`；env
+      `RSTUN_STUN_TLS_LISTEN`/`RSTUN_STUN_DTLS_LISTEN` 映射/CLI 优先/空值/非法值；DTLS 规则仅任一
+      DTLS 监听（RSA + stun-dtls 拒绝、RSA + TLS-only 接受）。
+    - 真实 TLS：匿名 Binding 200 + `XOR-MAPPED-ADDRESS`（无 `--turn`）；ALPN `stun.nat-discovery`
+      协商成功、无 ALPN 兼容、仅 `stun.turn`/未知 ALPN 握手失败；鉴权 401→签名 200 +
+      `--fingerprint`/`--no-software-attribute`；TURN `Allocate` 400；TURN TLS 以 `stun.turn`
+      协商且拒绝 `stun.nat-discovery`、无 ALPN 兼容；`SharedMaterial` 双配置热载 swap 失败保留旧材料。
+    - 真实 DTLS：匿名 Binding 200；长期凭据 401→200；TURN `Allocate` 400；握手 5s 超时/在途拒绝
+      /关闭清理；不协商 ALPN。
+    - 集成：`/healthz` listeners 计数包含新监听；仅 STUN 安全监听时 reloader 启动且真实 `run`
+      的 `/metrics` 只输出 `rstun_stun_tls_*`
+      （`run_stun_tls_only_exposes_stun_metrics_and_reloads_certificate` 用轮询轮换断言
+      reload 计数与到期值变化）；lean 下 DTLS flag + cert/key 报 `dtls` feature 与两类
+      DTLS 监听（`lean_build_reports_dtls_feature_when_dtls_flags_carry_cert_material`）；
+      默认无新 flag 的监听集合/字节/指标/env 不变。
 
 ## 5c. 多实例契约（`--cluster-listen` 等，M1–M3）
 
 > 来源：2026-11-28 `rstun-turn-multi-instance`。M1 UDP → M2 TCP/TLS/DTLS → M3 RFC 6062 已全部落地；
 > 任何改动归属键、内部帧、会话联动或 `--cluster-*` 配置的提交都必须满足本节。
+>
+> **独立 STUN 安全监听边界（2026-12-20）**：`--stun-tls-listen` / `--stun-dtls-listen` 不加入
+> TURN 集群端口集合、HELLO 端口校验或 ownership（`--cluster-*` 可与之共存，但成员表不声明它们；
+> 端口冲突由 bind 失败启动失败）。
 
 | 项 | 契约 |
 | --- | --- |

@@ -59,7 +59,7 @@ use std::{
 };
 
 #[cfg(feature = "tls")]
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 #[cfg(feature = "tls")]
 use std::time::UNIX_EPOCH;
 
@@ -149,7 +149,7 @@ const BUILD_FEATURES: &str = if cfg!(feature = "dtls") {
 #[command(
     name = "rstun",
     version = BUILD_VERSION,
-    about = "Standalone STUN/TURN server (RFC 5389 Binding; RFC 5780 with --alt-listen; RFC 8656 relay over UDP/TCP, turns: (TLS) and DTLS with --turn)",
+    about = "Standalone STUN/TURN server (RFC 5389 Binding; RFC 5780 with --alt-listen; RFC 8656 relay over UDP/TCP, turns: (TLS) and DTLS with --turn; standalone STUN over TLS/DTLS)",
     long_about = None,
     arg_required_else_help = true,
     subcommand_required = true,
@@ -161,7 +161,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 enum Command {
-    /// Serve STUN Binding over UDP (and TCP with --tcp); TURN relay with --turn
+    /// Serve STUN Binding over UDP (and TCP with --tcp), standalone STUN over
+    /// TLS/DTLS (--stun-tls-listen/--stun-dtls-listen); TURN relay with --turn
     /// (UDP/TCP, turns: with the `tls` feature, DTLS with the `dtls` feature)
     Server(Args),
 }
@@ -390,18 +391,34 @@ struct Args {
     #[arg(long, value_name = "ADDR")]
     turn_dtls_listen: Vec<SocketAddr>,
 
-    /// PEM certificate chain for --turn-tls-listen / --turn-dtls-listen
+    /// Standalone STUN over TLS (STUN Binding only, no --turn or credentials
+    /// needed) listen address, repeatable. Needs --tls-cert, --tls-key and a
+    /// build with the `tls` feature (cargo build --features tls,dtls);
+    /// advertises ALPN `stun.nat-discovery`
+    #[arg(long, value_name = "ADDR")]
+    stun_tls_listen: Vec<SocketAddr>,
+
+    /// Standalone STUN over DTLS (1.2, STUN Binding only, no --turn or
+    /// credentials needed) listen address, repeatable. Needs --tls-cert,
+    /// --tls-key (ECDSA P-256 or Ed25519) and a build with the `dtls` feature
+    #[arg(long, value_name = "ADDR")]
+    stun_dtls_listen: Vec<SocketAddr>,
+
+    /// PEM certificate chain for --turn-tls-listen / --turn-dtls-listen /
+    /// --stun-tls-listen / --stun-dtls-listen
     #[arg(long, value_name = "PATH")]
     tls_cert: Option<PathBuf>,
 
-    /// PEM private key for --turn-tls-listen / --turn-dtls-listen
-    /// (unencrypted PKCS#8, e.g. `openssl genpkey`)
+    /// PEM private key for --turn-tls-listen / --turn-dtls-listen /
+    /// --stun-tls-listen / --stun-dtls-listen (unencrypted PKCS#8, e.g.
+    /// `openssl genpkey`)
     #[arg(long, value_name = "PATH")]
     tls_key: Option<PathBuf>,
 
     /// Certificate rotation poll interval in seconds (default 30; 0 = no
-    /// polling, SIGHUP only). Needs --turn-tls-listen or --turn-dtls-listen.
-    /// Windows has no SIGHUP, so 0 is refused there
+    /// polling, SIGHUP only). Needs a secure listener: --turn-tls-listen /
+    /// --turn-dtls-listen / --stun-tls-listen / --stun-dtls-listen. Windows
+    /// has no SIGHUP, so 0 is refused there
     #[arg(long, value_name = "SECONDS")]
     tls_cert_poll: Option<u64>,
 
@@ -677,11 +694,17 @@ impl ServerStats {
     }
 }
 
-/// Certificate reload bookkeeping for `turns:` / DTLS.
+/// Certificate reload bookkeeping for the secure listeners (`turns:`, TURN
+/// DTLS, standalone STUN TLS and standalone STUN DTLS).
 ///
 /// Deliberately separate from [`turn::Counters`]: a `--turn` server without a
-/// secure listener must not grow these two metric families, and a lean build
-/// does not compile this type at all.
+/// secure listener must not grow these metric families, and a lean build does
+/// not compile this type at all.
+///
+/// The two metric families (`rstun_turn_tls_*` and `rstun_stun_tls_*`) share
+/// the same counters and expiry value; `turn_scope` / `stun_scope` record which
+/// listener roles this start actually configured, so `/metrics` emits only the
+/// families that match (both when both roles are configured).
 #[cfg(feature = "tls")]
 #[derive(Debug, Default)]
 pub struct SecureStats {
@@ -690,6 +713,8 @@ pub struct SecureStats {
     /// Unix seconds of the current leaf certificate's `notAfter`; `0` means
     /// "could not parse", which the gauge reports as `-1` (design §3.1).
     not_after: AtomicI64,
+    turn_scope: AtomicBool,
+    stun_scope: AtomicBool,
 }
 
 /// One consistent read of [`SecureStats`] (`/metrics` and the exit log).
@@ -719,6 +744,26 @@ impl SecureStats {
     pub fn set_not_after(&self, not_after: Option<i64>) {
         self.not_after
             .store(not_after.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// This start configured a TURN secure listener (`--turn-tls-listen` /
+    /// `--turn-dtls-listen`): emit `rstun_turn_tls_*`.
+    pub fn set_turn_scope(&self) {
+        self.turn_scope.store(true, Ordering::Relaxed);
+    }
+
+    /// This start configured a standalone STUN secure listener
+    /// (`--stun-tls-listen` / `--stun-dtls-listen`): emit `rstun_stun_tls_*`.
+    pub fn set_stun_scope(&self) {
+        self.stun_scope.store(true, Ordering::Relaxed);
+    }
+
+    pub fn turn_scope(&self) -> bool {
+        self.turn_scope.load(Ordering::Relaxed)
+    }
+
+    pub fn stun_scope(&self) -> bool {
+        self.stun_scope.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> SecureSnapshot {
@@ -1348,17 +1393,13 @@ fn build_turn(args: &Args, auth: Option<&auth::Auth>) -> Result<Option<turn::Con
         || args.turn_tcp_relay
         || args.tcp_relay_ports.is_some()
         || !args.turn_tls_listen.is_empty()
-        || !args.turn_dtls_listen.is_empty()
-        || args.tls_cert.is_some()
-        || args.tls_key.is_some()
-        || args.tls_cert_poll.is_some();
+        || !args.turn_dtls_listen.is_empty();
     if !args.turn {
         if any_turn_flag {
             return Err(
                 "--relay-ports / --max-allocations-* / --permission-limit / \
                  --allocation-lifetime / --turn-bandwidth / --turn-tcp-relay / \
-                 --turn-tls-listen / --turn-dtls-listen / --tls-cert / --tls-key / \
-                 --tls-cert-poll / --tcp-relay-ports \
+                 --turn-tls-listen / --turn-dtls-listen / --tcp-relay-ports \
                  need --turn"
                     .to_string(),
             );
@@ -1368,60 +1409,6 @@ fn build_turn(args: &Args, auth: Option<&auth::Auth>) -> Result<Option<turn::Con
         }
         return Ok(None);
     }
-    // Feature gate first: with `default = []` the flags still exist (help text
-    // never changes with the build), but a lean build cannot serve them. Saying
-    // so is more useful than "missing certificate" — the operator needs to know
-    // they are running the wrong artifact.
-    #[cfg(not(feature = "tls"))]
-    if !args.turn_tls_listen.is_empty()
-        || args.tls_cert.is_some()
-        || args.tls_key.is_some()
-        || args.tls_cert_poll.is_some()
-    {
-        return Err(
-            "--turn-tls-listen / --tls-cert / --tls-key / --tls-cert-poll need a build with the \
-             `tls` feature (cargo build --features tls,dtls)"
-                .to_string(),
-        );
-    }
-    #[cfg(not(feature = "dtls"))]
-    if !args.turn_dtls_listen.is_empty() {
-        return Err("--turn-dtls-listen needs a build with the `dtls` feature \
-             (cargo build --features tls,dtls)"
-            .to_string());
-    }
-    // TLS/DTLS are a pair of flags each: a listener without material would
-    // silently serve plaintext, which is exactly what design §3.2 forbids.
-    if !args.turn_tls_listen.is_empty() || !args.turn_dtls_listen.is_empty() {
-        match (&args.tls_cert, &args.tls_key) {
-            (Some(_), Some(_)) => {}
-            (None, None) => {
-                return Err(
-                    "--turn-tls-listen / --turn-dtls-listen need --tls-cert and --tls-key"
-                        .to_string(),
-                );
-            }
-            (Some(_), None) => return Err("--tls-cert needs --tls-key".to_string()),
-            (None, Some(_)) => return Err("--tls-key needs --tls-cert".to_string()),
-        }
-    }
-    if args.tls_cert.is_some()
-        && args.turn_tls_listen.is_empty()
-        && args.turn_dtls_listen.is_empty()
-    {
-        return Err(
-            "--tls-cert / --tls-key need --turn-tls-listen or --turn-dtls-listen".to_string(),
-        );
-    }
-    // `--tls-cert-poll` belongs to the same secure-material group: a value with
-    // no secure listener would never take effect, and `0` without SIGHUP would
-    // leave a certificate that can never rotate. `run` calls this same helper
-    // for the interval it hands to the reloader, so the two cannot disagree.
-    cert_poll_interval(
-        args.tls_cert_poll,
-        !args.turn_tls_listen.is_empty() || !args.turn_dtls_listen.is_empty(),
-        cfg!(unix),
-    )?;
     let Some(auth) = auth else {
         return Err(
             "--turn needs long-term credentials: --realm, --auth-secret and at least one user \
@@ -1465,6 +1452,112 @@ fn build_turn(args: &Args, auth: Option<&auth::Auth>) -> Result<Option<turn::Con
     }
     config.validate()?;
     Ok(Some(config))
+}
+
+/// Which secure listener roles this start actually configured.
+///
+/// The TURN and standalone-STUN listeners share one certificate material and
+/// one reload slot (design §3.1) but expose separate metric families
+/// (`rstun_turn_tls_*` / `rstun_stun_tls_*`, design §3.2).
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+struct SecureScopes {
+    turn: bool,
+    stun: bool,
+}
+
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+impl SecureScopes {
+    fn any(self) -> bool {
+        self.turn || self.stun
+    }
+}
+
+/// Validate the shared certificate-material flags against the four secure
+/// listener kinds (`--turn-tls-listen`, `--turn-dtls-listen`,
+/// `--stun-tls-listen`, `--stun-dtls-listen`).
+///
+/// Kept apart from [`build_turn`] so standalone STUN listeners need neither
+/// `--turn` nor credentials: TURN-only flags are still gated inside
+/// `build_turn`, while feature gates, the cert/key pair and
+/// `--tls-cert-poll` apply to every secure listener (design §2.2).
+fn validate_secure_listeners(args: &Args) -> Result<SecureScopes, String> {
+    let turn = !args.turn_tls_listen.is_empty() || !args.turn_dtls_listen.is_empty();
+    let stun = !args.stun_tls_listen.is_empty() || !args.stun_dtls_listen.is_empty();
+    let any = turn || stun;
+
+    // Feature gate first: with `default = []` the flags still exist (help text
+    // never changes with the build), but a lean build cannot serve them. Saying
+    // so is more useful than "missing certificate" — the operator needs to know
+    // they are running the wrong artifact.
+    #[cfg(not(feature = "tls"))]
+    let tls_flags = !args.stun_tls_listen.is_empty()
+        || !args.turn_tls_listen.is_empty()
+        || args.tls_cert.is_some()
+        || args.tls_key.is_some()
+        || args.tls_cert_poll.is_some();
+    #[cfg(not(feature = "dtls"))]
+    let dtls_flags = !args.stun_dtls_listen.is_empty() || !args.turn_dtls_listen.is_empty();
+
+    // A lean build compiles both gates in. When DTLS flags also carry cert/key
+    // (or both listener families are requested), name both features and every
+    // offending flag instead of blaming only the TLS gate.
+    #[cfg(all(not(feature = "tls"), not(feature = "dtls")))]
+    if tls_flags && dtls_flags {
+        return Err(
+            "--stun-tls-listen / --turn-tls-listen / --tls-cert / --tls-key / \
+             --tls-cert-poll / --stun-dtls-listen / --turn-dtls-listen need a build with the \
+             `tls` feature and the `dtls` feature (cargo build --features tls,dtls)"
+                .to_string(),
+        );
+    }
+    #[cfg(not(feature = "dtls"))]
+    if dtls_flags {
+        return Err(
+            "--stun-dtls-listen / --turn-dtls-listen need a build with the `dtls` feature \
+             (cargo build --features tls,dtls)"
+                .to_string(),
+        );
+    }
+    #[cfg(not(feature = "tls"))]
+    if tls_flags {
+        return Err(
+            "--stun-tls-listen / --turn-tls-listen / --tls-cert / --tls-key / --tls-cert-poll \
+             need a build with the `tls` feature (cargo build --features tls,dtls)"
+                .to_string(),
+        );
+    }
+
+    // Every secure listener needs the complete pair: a listener without
+    // material would silently serve plaintext, which is exactly what design
+    // §5 forbids.
+    if any {
+        match (&args.tls_cert, &args.tls_key) {
+            (Some(_), Some(_)) => {}
+            (None, None) => {
+                return Err(
+                    "--stun-tls-listen / --stun-dtls-listen / --turn-tls-listen / \
+                     --turn-dtls-listen need --tls-cert and --tls-key"
+                        .to_string(),
+                );
+            }
+            (Some(_), None) => return Err("--tls-cert needs --tls-key".to_string()),
+            (None, Some(_)) => return Err("--tls-key needs --tls-cert".to_string()),
+        }
+    }
+    if (args.tls_cert.is_some() || args.tls_key.is_some()) && !any {
+        return Err(
+            "--tls-cert / --tls-key need --stun-tls-listen / --stun-dtls-listen / \
+             --turn-tls-listen or --turn-dtls-listen"
+                .to_string(),
+        );
+    }
+    // `--tls-cert-poll` belongs to the same secure-material group: a value with
+    // no secure listener would never take effect, and `0` without SIGHUP would
+    // leave a certificate that can never rotate. `run` calls this same helper
+    // for the interval it hands to the reloader, so the two cannot disagree.
+    cert_poll_interval(args.tls_cert_poll, any, cfg!(unix))?;
+    Ok(SecureScopes { turn, stun })
 }
 
 /// Turn the multi-instance flags into a validated cluster configuration.
@@ -1841,14 +1934,18 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         tracing::error!(%message, "rstun: invalid alternate-server configuration");
         return ExitCode::FAILURE;
     }
-
-    let Bound { udp, tcp } = match bind(&addresses, plan, federation_socket, args.tcp) {
-        Ok(bound) => bound,
-        Err(error) => {
-            tracing::error!(%error, "rstun: failed to bind");
+    // Secure-listener configuration is validated before any socket is bound:
+    // a lean build, an incomplete cert/key pair or a poll interval without a
+    // secure listener is a refused start, never a silent plaintext fallback.
+    let secure_scopes = match validate_secure_listeners(&args) {
+        Ok(scopes) => scopes,
+        Err(message) => {
+            tracing::error!(%message, "rstun: invalid TLS configuration");
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(not(feature = "tls"))]
+    let _ = secure_scopes;
 
     let software: Arc<str> = Arc::from(format!("rstun/{BUILD_VERSION}"));
     let stats = Arc::new(ServerStats::default());
@@ -1878,23 +1975,26 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         stats.set_turn(turn.clone());
     }
     // TLS/DTLS material is read **before** anything is served: a bad path or an
-    // unusable pair must never degrade into "plaintext on the turns port".
-    // Absent in a lean build (`default = []`): `build_turn` already refused the
-    // flags there, so there is nothing to read.
+    // unusable pair must never degrade into "plaintext on the turns/stuns port".
+    // Absent in a lean build (`default = []`): `validate_secure_listeners`
+    // already refused the flags there, so there is nothing to read.
     #[cfg(feature = "tls")]
-    let secure = if args.turn_tls_listen.is_empty() && args.turn_dtls_listen.is_empty() {
+    let secure = if !secure_scopes.any() {
         None
     } else {
         let (Some(cert), Some(key)) = (&args.tls_cert, &args.tls_key) else {
-            // `build_turn` already refused this; keep the invariant local.
+            // `validate_secure_listeners` already refused this; keep the
+            // invariant local.
             tracing::error!(
-                "rstun: --turn-tls-listen / --turn-dtls-listen need --tls-cert and --tls-key"
+                "rstun: --stun-tls-listen / --stun-dtls-listen / --turn-tls-listen / \
+                 --turn-dtls-listen need --tls-cert and --tls-key"
             );
             return ExitCode::FAILURE;
         };
-        let needs_dtls = !args.turn_dtls_listen.is_empty();
+        let needs_dtls = !args.turn_dtls_listen.is_empty() || !args.stun_dtls_listen.is_empty();
         // The listeners are non-empty here (`secure` is `None` otherwise), and
-        // `build_turn` already validated the value — same helper, same rule.
+        // `validate_secure_listeners` already validated the value — same
+        // helper, same rule.
         let poll = match cert_poll_interval(args.tls_cert_poll, true, cfg!(unix)) {
             Ok(poll) => poll,
             Err(message) => {
@@ -1906,6 +2006,12 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
             Ok(loaded) => {
                 let secure_stats = Arc::new(SecureStats::default());
                 secure_stats.set_not_after(loaded.not_after);
+                if secure_scopes.turn {
+                    secure_stats.set_turn_scope();
+                }
+                if secure_scopes.stun {
+                    secure_stats.set_stun_scope();
+                }
                 stats.set_secure(secure_stats.clone());
                 Some(SecureSetup {
                     slot: Arc::new(std::sync::RwLock::new(loaded.material)),
@@ -1920,6 +2026,14 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
                 tracing::error!(%message, "rstun: invalid TLS configuration");
                 return ExitCode::FAILURE;
             }
+        }
+    };
+
+    let Bound { udp, tcp } = match bind(&addresses, plan, federation_socket, args.tcp) {
+        Ok(bound) => bound,
+        Err(error) => {
+            tracing::error!(%error, "rstun: failed to bind");
+            return ExitCode::FAILURE;
         }
     };
     // Every listener shares one view of the bound sockets: that is what makes
@@ -2008,74 +2122,121 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         },
     };
 
-    // `turns:` listeners are bound up front with the same "all or nothing" rule
-    // as the STUN sockets: a port already taken is a refused start, not a
-    // server that silently has one transport less than announced.
+    // Secure listeners (`turns:`, TURN DTLS, standalone STUN TLS/DTLS) are
+    // bound up front with the same "all or nothing" rule as the STUN sockets:
+    // a port already taken is a refused start, not a server that silently has
+    // one transport less than announced. Everything is bound before any
+    // listener task starts serving.
     #[cfg(feature = "tls")]
     let mut tls_listeners = Vec::new();
     #[cfg(feature = "tls")]
     if let Some(material) = &secure {
-        for address in &args.turn_tls_listen {
-            match tcp_listener(*address) {
-                Ok(listener) => tls_listeners.push((*address, listener, material.slot.clone())),
-                Err(error) => {
-                    tracing::error!(%address, %error, "rstun: failed to bind --turn-tls-listen");
-                    return ExitCode::FAILURE;
+        for (is_turn, addresses, flag) in [
+            (true, &args.turn_tls_listen, "--turn-tls-listen"),
+            (false, &args.stun_tls_listen, "--stun-tls-listen"),
+        ] {
+            for address in addresses {
+                match tcp_listener(*address) {
+                    Ok(listener) => {
+                        tls_listeners.push((is_turn, *address, listener, material.slot.clone()))
+                    }
+                    Err(error) => {
+                        tracing::error!(%address, %error, "rstun: failed to bind {}", flag);
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
         }
     }
-    #[cfg(feature = "tls")]
-    for (local, listener, material) in tls_listeners {
-        let (task, health) = spawn_listener(
-            format!("tls {local}"),
-            serve_turn_tls(
-                listener,
-                material,
-                context.clone(),
-                software.clone(),
-                stats.clone(),
-            ),
-        );
-        tasks.push(task);
-        listeners.push(health);
-    }
-    // DTLS: the parent UDP listener is bound here; the handshake happens per
-    // client in its own task (see `serve_turn_dtls`). The accept filter keeps a
-    // non-DTLS datagram from allocating a session at all.
     #[cfg(feature = "dtls")]
-    if !args.turn_dtls_listen.is_empty()
-        && let Some(material) = &secure
-    {
-        // `load_secure_material(…, needs_dtls = !turn_dtls_listen.is_empty())`
-        // guarantees this; failing loudly beats serving a listener every client
-        // would fail to handshake with.
-        if current_material(&material.slot).dtls.is_none() {
+    let mut dtls_listeners = Vec::new();
+    #[cfg(feature = "dtls")]
+    if let Some(material) = &secure {
+        // `load_secure_material(…, needs_dtls = !turn_dtls_listen.is_empty() ||
+        // !stun_dtls_listen.is_empty())` guarantees this; failing loudly beats
+        // serving a listener every client would fail to handshake with.
+        if (!args.turn_dtls_listen.is_empty() || !args.stun_dtls_listen.is_empty())
+            && current_material(&material.slot).dtls.is_none()
+        {
             tracing::error!("rstun: DTLS listener without DTLS material (internal bug)");
             return ExitCode::FAILURE;
         }
-        for address in &args.turn_dtls_listen {
-            let mut config = webrtc_util::conn::conn_udp_listener::ListenConfig {
-                accept_filter: Some(Box::new(|packet: &[u8]| {
-                    // ContentType::Handshake == 22 (RFC 6347 §4.1); a record
-                    // header is 13 bytes. Anything else is not a handshake.
-                    let looks_like_handshake = packet.len() >= 13 && packet[0] == 22;
-                    Box::pin(async move { looks_like_handshake })
-                })),
-                ..Default::default()
-            };
-            let listener = match config.listen(*address).await {
-                Ok(listener) => listener,
-                Err(error) => {
-                    tracing::error!(%address, %error, "rstun: failed to bind --turn-dtls-listen");
-                    return ExitCode::FAILURE;
-                }
-            };
+        for (is_turn, addresses, flag) in [
+            (true, &args.turn_dtls_listen, "--turn-dtls-listen"),
+            (false, &args.stun_dtls_listen, "--stun-dtls-listen"),
+        ] {
+            for address in addresses {
+                let mut config = webrtc_util::conn::conn_udp_listener::ListenConfig {
+                    accept_filter: Some(Box::new(|packet: &[u8]| {
+                        // ContentType::Handshake == 22 (RFC 6347 §4.1); a record
+                        // header is 13 bytes. Anything else is not a handshake.
+                        let looks_like_handshake = packet.len() >= 13 && packet[0] == 22;
+                        Box::pin(async move { looks_like_handshake })
+                    })),
+                    ..Default::default()
+                };
+                let listener = match config.listen(*address).await {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        tracing::error!(%address, %error, "rstun: failed to bind {}", flag);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                dtls_listeners.push((is_turn, *address, listener, material.slot.clone()));
+            }
+        }
+    }
+    #[cfg(feature = "tls")]
+    for (is_turn, local, listener, material) in tls_listeners {
+        if is_turn {
+            let (task, health) = spawn_listener(
+                format!("tls {local}"),
+                serve_turn_tls(
+                    listener,
+                    material,
+                    context.clone(),
+                    software.clone(),
+                    stats.clone(),
+                ),
+            );
+            tasks.push(task);
+            listeners.push(health);
+        } else {
+            let (task, health) = spawn_listener(
+                format!("stun-tls {local}"),
+                serve_stun_tls(
+                    listener,
+                    material,
+                    context.clone(),
+                    software.clone(),
+                    stats.clone(),
+                ),
+            );
+            tasks.push(task);
+            listeners.push(health);
+        }
+    }
+    #[cfg(feature = "dtls")]
+    for (is_turn, address, listener, material) in dtls_listeners {
+        if is_turn {
             let (task, health) = spawn_listener(
                 format!("dtls {address}"),
                 serve_turn_dtls(
                     listener,
-                    material.slot.clone(),
+                    material,
+                    context.clone(),
+                    software.clone(),
+                    stats.clone(),
+                ),
+            );
+            tasks.push(task);
+            listeners.push(health);
+        } else {
+            let (task, health) = spawn_listener(
+                format!("stun-dtls {address}"),
+                serve_stun_dtls(
+                    listener,
+                    material,
                     context.clone(),
                     software.clone(),
                     stats.clone(),
@@ -2211,6 +2372,7 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         if !args.turn_tls_listen.is_empty() {
             tracing::info!(
                 listeners = ?args.turn_tls_listen,
+                alpn = "stun.turn",
                 "rstun: TURN over TLS enabled (turns:)"
             );
         }
@@ -2226,6 +2388,21 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         {
             tracing::info!("rstun: TURN REST API credentials enabled (--rest-secret)");
         }
+    }
+    #[cfg(feature = "tls")]
+    if !args.stun_tls_listen.is_empty() {
+        tracing::info!(
+            listeners = ?args.stun_tls_listen,
+            alpn = "stun.nat-discovery",
+            "rstun: STUN over TLS enabled"
+        );
+    }
+    #[cfg(feature = "dtls")]
+    if !args.stun_dtls_listen.is_empty() {
+        tracing::info!(
+            listeners = ?args.stun_dtls_listen,
+            "rstun: STUN over DTLS enabled"
+        );
     }
     tracing::info!(
         software = %software,
@@ -2352,7 +2529,7 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
             reload_ok = counts.reload_ok,
             reload_failed = counts.reload_failed,
             cert_expires_seconds = counts.cert_expires_seconds,
-            "rstun: TURN TLS certificate counters"
+            "rstun: TLS certificate counters"
         );
     }
     exit_code
@@ -3594,7 +3771,7 @@ async fn serve_tcp(
 
 /// One TCP connection; RFC 5389 §7.2.2 frames messages by the header length.
 async fn serve_tcp_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer: SocketAddr,
     context: Arc<ServerContext>,
     software: &str,
@@ -3608,6 +3785,28 @@ async fn serve_tcp_connection(
         return serve_tcp_turn(stream, peer, context, turn, software, stats, _inflight).await;
     }
     let local = stream.local_addr()?;
+    serve_stun_stream(stream, peer, local, context, software, stats, _inflight).await
+}
+
+/// STUN-only stream loop (plain TCP without `--turn`, and standalone STUN over
+/// TLS): RFC 5389 §7.2.2 / RFC 8489 §7.2.2 framing by the header length.
+///
+/// Shared by both listeners so the plain-TCP byte path and the TLS path cannot
+/// drift. TURN methods are never dispatched here: without a TURN dispatcher a
+/// TURN request is just an unsupported method on the Binding decision path.
+async fn serve_stun_stream<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    local: SocketAddr,
+    context: Arc<ServerContext>,
+    software: &str,
+    stats: &ServerStats,
+    // Held for the whole connection: releasing it is what frees the slot.
+    _inflight: Option<limit::Permit>,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let mut drain = stats.subscribe_drain();
     if stats.is_draining() {
         return Ok(());
@@ -3714,7 +3913,7 @@ async fn serve_tcp_connection(
                 stats.count_ignored(Transport::Tcp);
                 tracing::debug!(%peer, reason, "rstun: ignored message")
             }
-            // Not reachable without `--turn` (this is the pre-TURN loop).
+            // Not reachable without `--turn` (this is the STUN-only loop).
             Ok(Decision::Bind { .. }) | Ok(Decision::BoundRemote { .. }) => {
                 stats.count_error(Transport::Tcp);
                 tracing::error!(%peer, "rstun: ConnectionBind without TURN");
@@ -4247,21 +4446,36 @@ where
 #[cfg(feature = "tls")]
 const SECURE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// RFC 7443 ALPN protocol identifiers. TURN usage over (D)TLS and STUN NAT
+/// discovery usage over (D)TLS, respectively. `webrtc-dtls 0.12` has no ALPN
+/// API, so DTLS listeners stay dedicated ports and do not negotiate ALPN.
+#[cfg(feature = "tls")]
+const ALPN_TURN: &[u8] = b"stun.turn";
+#[cfg(feature = "tls")]
+const ALPN_STUN: &[u8] = b"stun.nat-discovery";
+
 /// One complete set of server-side TLS + DTLS material.
 ///
 /// Replaced **whole** on a reload (design §2 / D2): a single `Arc` swap means a
-/// new `turns:` connection and a new DTLS session can never observe a mix of two
-/// certificate generations. Established sessions keep the copy they handshook
-/// with — neither TLS 1.3/1.2 nor `webrtc-dtls` renegotiates certificates.
+/// new TLS/DTLS connection can never observe a mix of two certificate
+/// generations. Established sessions keep the copy they handshook with —
+/// neither TLS 1.3/1.2 nor `webrtc-dtls` renegotiates certificates.
 ///
-/// `dtls` is `Some` only when the `dtls` feature is on **and** a
-/// `--turn-dtls-listen` address was given. The DTLS side has stricter rules
-/// (PKCS#8, ECDSA P-256/Ed25519) than TLS, so validating it unconditionally
-/// would refuse a perfectly good `turns:`-only deployment that happens to use an
-/// RSA certificate — which is the normal Let's Encrypt shape.
+/// The same certificate/key builds two rustls configurations, one per ALPN
+/// role (`stun.turn` for TURN TLS, `stun.nat-discovery` for standalone STUN
+/// TLS): a client that offers ALPN only ever negotiates the role of the
+/// listener it connected to, while a client that offers no ALPN still
+/// handshakes (rustls leaves the protocol unset).
+///
+/// `dtls` is `Some` only when the `dtls` feature is on **and** a TURN or STUN
+/// DTLS listen address was given. The DTLS side has stricter rules (PKCS#8,
+/// ECDSA P-256/Ed25519) than TLS, so validating it unconditionally would
+/// refuse a perfectly good TLS-only deployment that happens to use an RSA
+/// certificate — which is the normal Let's Encrypt shape.
 #[cfg(feature = "tls")]
 struct SharedMaterial {
-    tls: Arc<tokio_rustls::rustls::ServerConfig>,
+    tls_turn: Arc<tokio_rustls::rustls::ServerConfig>,
+    tls_stun: Arc<tokio_rustls::rustls::ServerConfig>,
     #[cfg(feature = "dtls")]
     dtls: Option<webrtc_dtls::config::Config>,
 }
@@ -4307,7 +4521,7 @@ fn current_material(slot: &MaterialSlot) -> Arc<SharedMaterial> {
 
 /// Load `--tls-cert` / `--tls-key` into the stacks this start actually serves.
 ///
-/// `needs_dtls` must be `true` only when a `--turn-dtls-listen` address was
+/// `needs_dtls` must be `true` only when a TURN or STUN DTLS listen address was
 /// given: the DTLS side has two extra constraints that `webrtc-dtls` enforces
 /// (the private key must be unencrypted **PKCS#8**, and its algorithm must be
 /// ECDSA P-256 or Ed25519), and applying them to a TLS-only start would reject
@@ -4318,8 +4532,8 @@ fn load_secure_material(
     key_path: &std::path::Path,
     needs_dtls: bool,
 ) -> Result<LoadedMaterial, String> {
-    // A `tls`-only build has no DTLS path at all; `build_turn` already refused
-    // `--turn-dtls-listen` there, so the flag is simply not consulted.
+    // A `tls`-only build has no DTLS path at all; `validate_secure_listeners`
+    // already refused the DTLS flags there, so they are not consulted.
     #[cfg(not(feature = "dtls"))]
     let _ = needs_dtls;
 
@@ -4352,16 +4566,22 @@ fn load_secure_material(
             )
         })?;
 
-    let tls_config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs.clone(), key.clone_key())
-        .map_err(|error| {
-            format!(
-                "--tls-cert {} / --tls-key {} do not form a usable pair: {error}",
-                cert_path.display(),
-                key_path.display()
-            )
-        })?;
+    let build_tls_config = |alpn: &[u8]| -> Result<tokio_rustls::rustls::ServerConfig, String> {
+        let mut config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs.clone(), key.clone_key())
+            .map_err(|error| {
+                format!(
+                    "--tls-cert {} / --tls-key {} do not form a usable pair: {error}",
+                    cert_path.display(),
+                    key_path.display()
+                )
+            })?;
+        config.alpn_protocols = vec![alpn.to_vec()];
+        Ok(config)
+    };
+    let tls_turn_config = build_tls_config(ALPN_TURN)?;
+    let tls_stun_config = build_tls_config(ALPN_STUN)?;
 
     // DTLS needs the private key as PKCS#8 DER and only signs with ECDSA P-256
     // or Ed25519. Both are `webrtc-dtls` limits, so they are checked here —
@@ -4413,15 +4633,17 @@ fn load_secure_material(
         })
     };
 
-    // The leaf's validity, for `rstun_turn_tls_cert_expires_seconds`. rustls
-    // does not expose it, and re-parsing here is the only way to keep the
-    // gauge without a second validation path: this is read-only, the DER has
-    // already passed `with_single_cert` above.
+    // The leaf's validity, for `rstun_turn_tls_cert_expires_seconds` /
+    // `rstun_stun_tls_cert_expires_seconds`. rustls does not expose it, and
+    // re-parsing here is the only way to keep the gauge without a second
+    // validation path: this is read-only, the DER has already passed
+    // `with_single_cert` above.
     let not_after = certificate_not_after(certs[0].as_ref());
 
     Ok(LoadedMaterial {
         material: Arc::new(SharedMaterial {
-            tls: Arc::new(tls_config),
+            tls_turn: Arc::new(tls_turn_config),
+            tls_stun: Arc::new(tls_stun_config),
             #[cfg(feature = "dtls")]
             dtls,
         }),
@@ -4468,8 +4690,9 @@ fn cert_poll_interval(
     };
     if !has_secure_listener {
         return Err(
-            "--tls-cert-poll needs --turn-tls-listen or --turn-dtls-listen: \
-             without a secure listener there is nothing to rotate"
+            "--tls-cert-poll needs a secure listener: --turn-tls-listen / --turn-dtls-listen / \
+             --stun-tls-listen / --stun-dtls-listen: without a secure listener there is nothing \
+             to rotate"
                 .to_string(),
         );
     }
@@ -4551,7 +4774,7 @@ async fn reload_secure_material(setup: &SecureSetup) -> bool {
                         key = %setup.key.display(),
                         error = %second_error,
                         first_error = %first_error,
-                        "rstun: TURN TLS certificate reload rejected, keeping the previous material"
+                        "rstun: TLS certificate reload rejected, keeping the previous material"
                     );
                     false
                 }
@@ -4582,7 +4805,7 @@ fn swap_material(setup: &SecureSetup, loaded: LoadedMaterial) {
             tracing::warn!(
                 cert = %setup.cert.display(),
                 "rstun: cannot read the certificate validity; \
-                 rstun_turn_tls_cert_expires_seconds will report -1"
+                 rstun_turn_tls_cert_expires_seconds / rstun_stun_tls_cert_expires_seconds will report -1"
             );
         });
     }
@@ -4599,7 +4822,7 @@ fn swap_material(setup: &SecureSetup, loaded: LoadedMaterial) {
         cert_mtime_unix = cert_modified,
         not_after_unix = loaded.not_after,
         days_left,
-        "rstun: TURN TLS certificate reloaded"
+        "rstun: TLS certificate reloaded"
     );
 }
 
@@ -4689,7 +4912,7 @@ fn spawn_cert_reloader(setup: SecureSetup, stats: Arc<ServerStats>) -> tokio::ta
             last_attempt = stamp;
             let _ = reload_secure_material(&setup).await;
         }
-        tracing::debug!("rstun: TURN TLS certificate reloader stopped (draining)");
+        tracing::debug!("rstun: TLS certificate reloader stopped (draining)");
     })
 }
 
@@ -4806,7 +5029,8 @@ async fn serve_turn_tls(
         // Read the live material **after** accepting: this is where a reload
         // takes effect. Established connections keep the `Arc<ServerConfig>`
         // their handshake cloned, so they are unaffected.
-        let acceptor = tokio_rustls::TlsAcceptor::from(current_material(&material).tls.clone());
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(current_material(&material).tls_turn.clone());
         let context = context.clone();
         let software = software.clone();
         let stats = stats.clone();
@@ -4849,6 +5073,87 @@ async fn serve_turn_tls(
         });
     }
     tracing::info!(%local, "rstun: TURN TLS listener stopped (draining)");
+    Ok(())
+}
+
+/// Accept standalone STUN-over-TLS connections (`--stun-tls-listen`): no TURN
+/// table, no credentials required; TLS handshake (5 s budget, ALPN
+/// `stun.nat-discovery` from `SharedMaterial::tls_stun`), then the shared
+/// STUN-only stream loop.
+#[cfg(feature = "tls")]
+async fn serve_stun_tls(
+    listener: TcpListener,
+    material: MaterialSlot,
+    context: Arc<ServerContext>,
+    software: Arc<str>,
+    stats: Arc<ServerStats>,
+) -> std::io::Result<()> {
+    let local = listener.local_addr()?;
+    tracing::info!(%local, "rstun: STUN TLS listener ready");
+    let mut drain = stats.subscribe_drain();
+    if stats.is_draining() {
+        return Ok(());
+    }
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = drain.changed() => break,
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                stats.count_socket_error(Transport::Tcp);
+                tracing::warn!(%local, %error, "rstun: STUN TLS accept failed");
+                tokio::time::sleep(RECV_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
+        let permit = match context.acquire_inflight() {
+            None => None,
+            Some(Ok(permit)) => Some(permit),
+            Some(Err(refusal)) => {
+                stats.count_dropped(Transport::Tcp);
+                tracing::debug!(
+                    %local,
+                    %peer,
+                    reason = refusal.reason(),
+                    counter = refusal.counter(),
+                    "rstun: STUN TLS connection refused by abuse guard"
+                );
+                drop(stream);
+                continue;
+            }
+        };
+        // Read the live material **after** accepting: a reload applies to the
+        // next connection, established connections keep their handshake copy.
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(current_material(&material).tls_stun.clone());
+        let context = context.clone();
+        let software = software.clone();
+        let stats = stats.clone();
+        let in_flight = stats.enter();
+        tokio::spawn(async move {
+            match tokio::time::timeout(SECURE_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                Ok(Ok(tls)) => {
+                    if let Err(error) =
+                        serve_stun_stream(tls, peer, local, context, &software, &stats, permit)
+                            .await
+                    {
+                        tracing::debug!(%peer, %error, "rstun: STUN TLS connection closed");
+                    }
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(%peer, %error, "rstun: STUN TLS handshake failed");
+                }
+                Err(_elapsed) => {
+                    tracing::debug!(%peer, "rstun: STUN TLS handshake timed out");
+                }
+            }
+            drop(in_flight);
+        });
+    }
+    tracing::info!(%local, "rstun: STUN TLS listener stopped (draining)");
     Ok(())
 }
 
@@ -5084,6 +5389,200 @@ async fn serve_turn_dtls_connection(
     unregister_session(&turn, session);
     drop(sender);
     writer_task.abort();
+    let _ = conn.close().await;
+}
+
+/// Accept standalone STUN-over-DTLS clients (`--stun-dtls-listen`): no TURN
+/// table, no credentials required. The handshake happens in a per-client task
+/// with the same 5 s budget as the TURN DTLS listener; the parent accept filter
+/// ignores non-handshake datagrams. `webrtc-dtls 0.12` has no ALPN API, so this
+/// listener stays a dedicated port and does not negotiate ALPN.
+#[cfg(feature = "dtls")]
+async fn serve_stun_dtls<L>(
+    listener: L,
+    material: MaterialSlot,
+    context: Arc<ServerContext>,
+    software: Arc<str>,
+    stats: Arc<ServerStats>,
+) -> std::io::Result<()>
+where
+    L: webrtc_util::conn::Listener + Send + Sync + 'static,
+{
+    let local = listener
+        .addr()
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    tracing::info!(%local, "rstun: STUN DTLS listener ready");
+    let mut drain = stats.subscribe_drain();
+    if stats.is_draining() {
+        return Ok(());
+    }
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = drain.changed() => break,
+            accepted = listener.accept() => accepted,
+        };
+        let (conn, peer) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!(%local, %error, "rstun: STUN DTLS accept failed");
+                tokio::time::sleep(RECV_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
+        let permit = match context.acquire_inflight() {
+            None => None,
+            Some(Ok(permit)) => Some(permit),
+            Some(Err(refusal)) => {
+                stats.count_dropped(Transport::Udp);
+                tracing::debug!(
+                    %local,
+                    %peer,
+                    reason = refusal.reason(),
+                    counter = refusal.counter(),
+                    "rstun: STUN DTLS connection refused by abuse guard"
+                );
+                let _ = conn.close().await;
+                continue;
+            }
+        };
+        let Some(config) = current_material(&material).dtls.clone() else {
+            tracing::error!(%local, %peer, "rstun: STUN DTLS listener without material");
+            let _ = conn.close().await;
+            continue;
+        };
+        let context = context.clone();
+        let software = software.clone();
+        let stats = stats.clone();
+        let in_flight = stats.enter();
+        tokio::spawn(async move {
+            match tokio::time::timeout(
+                SECURE_HANDSHAKE_TIMEOUT,
+                webrtc_dtls::conn::DTLSConn::new(conn, config, false, None),
+            )
+            .await
+            {
+                Ok(Ok(dtls)) => {
+                    serve_stun_dtls_connection(
+                        Arc::new(dtls),
+                        peer,
+                        local,
+                        context,
+                        software,
+                        stats,
+                        permit,
+                    )
+                    .await;
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(%peer, %error, "rstun: STUN DTLS handshake failed");
+                }
+                Err(_elapsed) => {
+                    tracing::debug!(%peer, "rstun: STUN DTLS handshake timed out");
+                }
+            }
+            drop(in_flight);
+        });
+    }
+    tracing::info!(%local, "rstun: STUN DTLS listener stopped (draining)");
+    Ok(())
+}
+
+/// One standalone STUN-over-DTLS "connection": one datagram carries exactly one
+/// STUN Binding message (no TURN dispatcher, no `ChannelData`). RFC 5780
+/// UDP-only routing is not extended here; the decision path is the same
+/// `decide_guarded` Binding fallback as TURN DTLS.
+#[cfg(feature = "dtls")]
+#[allow(clippy::too_many_arguments)]
+async fn serve_stun_dtls_connection(
+    conn: Arc<dyn webrtc_util::conn::Conn + Send + Sync>,
+    peer: SocketAddr,
+    local: SocketAddr,
+    context: Arc<ServerContext>,
+    software: Arc<str>,
+    stats: Arc<ServerStats>,
+    _inflight: Option<limit::Permit>,
+) {
+    let mut drain = stats.subscribe_drain();
+    if stats.is_draining() {
+        let _ = conn.close().await;
+        return;
+    }
+    let mut buffer = vec![0_u8; UDP_RECV_BUFFER];
+    loop {
+        let received = tokio::select! {
+            biased;
+            _ = drain.changed() => break,
+            received = conn.recv(&mut buffer) => received,
+        };
+        let length = match received {
+            Ok(0) => break,
+            Ok(length) => length,
+            Err(error) => {
+                tracing::debug!(%peer, %error, "rstun: STUN DTLS recv failed");
+                break;
+            }
+        };
+        if let Some(Err(refusal)) = context.check_rates(peer) {
+            stats.count_dropped(Transport::Udp);
+            tracing::debug!(
+                %peer,
+                reason = refusal.reason(),
+                counter = refusal.counter(),
+                "rstun: STUN DTLS datagram refused by abuse guard"
+            );
+            continue;
+        }
+        stats.count_received(Transport::Udp);
+        let datagram = &buffer[..length];
+        let decision = decide_guarded(
+            datagram,
+            peer,
+            local,
+            Transport::Udp,
+            &context,
+            &software,
+            &stats,
+        );
+        match decision {
+            Ok(Decision::Respond(response)) => {
+                if !response_is_encodable(&response) {
+                    stats.count_error(Transport::Udp);
+                    tracing::error!(%peer, "rstun: response violates STUN wire invariants");
+                } else if let Err(error) = conn.send(&response).await {
+                    stats.count_dropped(Transport::Udp);
+                    tracing::debug!(%peer, %error, "rstun: STUN DTLS send failed");
+                } else {
+                    stats.count_answered(Transport::Udp);
+                }
+            }
+            Ok(Decision::RespondFrom { bytes, .. }) => {
+                // UDP-only routing (RFC 5780): never reachable on DTLS; answer
+                // on the same session like the TURN DTLS Binding fallback.
+                if let Err(error) = conn.send(&bytes).await {
+                    stats.count_dropped(Transport::Udp);
+                    tracing::debug!(%peer, %error, "rstun: STUN DTLS send failed");
+                } else {
+                    stats.count_answered(Transport::Udp);
+                }
+            }
+            Ok(Decision::Ignore(reason)) => {
+                stats.count_ignored(Transport::Udp);
+                tracing::debug!(%peer, reason, "rstun: ignored message")
+            }
+            Ok(Decision::Bind { .. }) | Ok(Decision::BoundRemote { .. }) => {
+                // A DTLS session is not a stream: `ConnectionBind` is refused
+                // with 400 before it could ever get here.
+                stats.count_error(Transport::Udp);
+                tracing::error!(%peer, "rstun: ConnectionBind on STUN DTLS");
+            }
+            Err(error) => {
+                stats.count_error(Transport::Udp);
+                tracing::debug!(%peer, %error, "rstun: malformed DTLS STUN message");
+            }
+        }
+    }
     let _ = conn.close().await;
 }
 
@@ -10069,16 +10568,35 @@ mod tests {
                 ..Args::default()
             },
             Args {
-                tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
-                tls_key: Some(PathBuf::from("/tmp/key.pem")),
-                ..Args::default()
-            },
-            Args {
                 rest_secret: Some("secret".to_string()),
                 ..Args::default()
             },
         ] {
             assert!(build_turn(&args, Some(&long)).is_err());
+        }
+
+        // Standalone STUN secure listeners are NOT TURN flags: they do not make
+        // `build_turn` demand `--turn` (they are validated by the shared secure
+        // listener validation instead).
+        for args in [
+            Args {
+                stun_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                ..Args::default()
+            },
+            Args {
+                stun_dtls_listen: vec!["127.0.0.1:5350".parse().unwrap()],
+                ..Args::default()
+            },
+            Args {
+                tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
+                tls_key: Some(PathBuf::from("/tmp/key.pem")),
+                ..Args::default()
+            },
+        ] {
+            assert!(
+                build_turn(&args, Some(&long)).unwrap().is_none(),
+                "secure-listener material is not a TURN-only flag"
+            );
         }
 
         // Bandwidth is a transport-independent knob: the lean build accepts it.
@@ -10093,46 +10611,102 @@ mod tests {
 
     /// Material handling only exists when the transport was compiled in; the
     /// lean build's answer to these flags is the feature error (next test).
+    /// Every secure listener kind shares the same pair/poll validation.
     #[cfg(feature = "tls")]
     #[test]
     fn tls_flags_need_certificate_material() {
-        let long = long_term_auth(false);
         // A listener without material is a refused start, never a silent
-        // plaintext fallback (design §3.2).
+        // plaintext fallback (design §5). This holds for TURN and STUN alike.
+        for (args, listener) in [
+            (
+                Args {
+                    turn_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                    ..Args::default()
+                },
+                "--turn-tls-listen",
+            ),
+            (
+                Args {
+                    stun_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                    ..Args::default()
+                },
+                "--stun-tls-listen",
+            ),
+            (
+                Args {
+                    tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
+                    stun_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                    ..Args::default()
+                },
+                "--stun-tls-listen",
+            ),
+        ] {
+            let message = validate_secure_listeners(&args).unwrap_err();
+            assert!(message.contains("--tls-cert"), "{listener}: {message}");
+            assert!(message.contains("--tls-key"), "{listener}: {message}");
+        }
+        // Cert alone / key alone are half pairs.
         let args = Args {
-            turn: true,
-            turn_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
-            ..Args::default()
-        };
-        let message = build_turn(&args, Some(&long)).unwrap_err();
-        assert!(message.contains("--tls-cert"), "{message}");
-        let args = Args {
-            turn: true,
-            turn_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+            stun_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
             tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
             ..Args::default()
         };
-        assert!(build_turn(&args, Some(&long)).is_err(), "--tls-cert alone");
+        assert!(
+            validate_secure_listeners(&args)
+                .unwrap_err()
+                .contains("--tls-cert needs --tls-key"),
+            "--tls-cert alone"
+        );
         let args = Args {
-            turn: true,
-            tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
+            stun_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
             tls_key: Some(PathBuf::from("/tmp/key.pem")),
             ..Args::default()
         };
         assert!(
-            build_turn(&args, Some(&long)).is_err(),
-            "material without a listener is a half configuration"
+            validate_secure_listeners(&args)
+                .unwrap_err()
+                .contains("--tls-key needs --tls-cert"),
+            "--tls-key alone"
         );
-        // With --turn, each half of a TLS pair alone is still an error.
+        // Material without any secure listener is a half configuration; the
+        // error points at all four listener flags.
+        for args in [
+            Args {
+                tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
+                tls_key: Some(PathBuf::from("/tmp/key.pem")),
+                ..Args::default()
+            },
+            Args {
+                tls_key: Some(PathBuf::from("/tmp/key.pem")),
+                ..Args::default()
+            },
+        ] {
+            let message = validate_secure_listeners(&args).unwrap_err();
+            for flag in [
+                "--stun-tls-listen",
+                "--stun-dtls-listen",
+                "--turn-tls-listen",
+                "--turn-dtls-listen",
+            ] {
+                assert!(message.contains(flag), "missing {flag}: {message}");
+            }
+        }
+
+        // The complete pair is accepted for a standalone STUN listener without
+        // `--turn`, and `build_turn` stays `None`.
         let args = Args {
-            turn: true,
-            turn_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+            stun_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+            tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
             tls_key: Some(PathBuf::from("/tmp/key.pem")),
             ..Args::default()
         };
-        assert!(build_turn(&args, Some(&long)).is_err(), "--tls-key alone");
+        let scopes = validate_secure_listeners(&args).expect("STUN TLS is self-contained");
+        assert!(scopes.stun && !scopes.turn && scopes.any());
+        let long = long_term_auth(false);
+        assert!(build_turn(&args, Some(&long)).unwrap().is_none());
 
-        // The complete pair is accepted and reaches the TURN config.
+        // The complete pair with a TURN TLS listener still reaches the TURN
+        // config, and with a DTLS listener too when the feature is on.
         #[cfg(feature = "dtls")]
         let turn_dtls_listen = vec!["127.0.0.1:5350".parse().unwrap()];
         #[cfg(not(feature = "dtls"))]
@@ -10146,6 +10720,8 @@ mod tests {
             turn_bandwidth: Some(4096),
             ..Args::default()
         };
+        let scopes = validate_secure_listeners(&args).expect("valid pair");
+        assert!(scopes.turn && !scopes.stun);
         let config = build_turn(&args, Some(&long)).unwrap().expect("enabled");
         assert_eq!(config.bandwidth, 4096);
     }
@@ -10206,19 +10782,19 @@ mod tests {
         );
     }
 
-    /// `build_turn` is where the flag's half configurations are refused: a
-    /// value with no secure listener, and any value without `--turn`.
+    /// Shared secure-listener validation is where the flag's half
+    /// configurations are refused: a value with no secure listener, and `0`
+    /// without a SIGHUP source; any of the four listeners accepts it.
     #[cfg(feature = "tls")]
     #[test]
     fn tls_cert_poll_needs_a_secure_listener() {
-        let long = long_term_auth(false);
         for seconds in [0, 2] {
             let args = Args {
                 turn: true,
                 tls_cert_poll: Some(seconds),
                 ..Args::default()
             };
-            let message = build_turn(&args, Some(&long)).unwrap_err();
+            let message = validate_secure_listeners(&args).unwrap_err();
             assert!(
                 message.contains("--tls-cert-poll") && message.contains("--turn-tls-listen"),
                 "poll {seconds}: {message}"
@@ -10227,39 +10803,53 @@ mod tests {
 
         // With a secure listener the value is accepted (the paths themselves
         // are only read at startup, so a placeholder pair is enough here).
-        let args = Args {
-            turn: true,
-            turn_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
-            tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
-            tls_key: Some(PathBuf::from("/tmp/key.pem")),
-            tls_cert_poll: Some(2),
-            ..Args::default()
-        };
-        assert!(build_turn(&args, Some(&long)).is_ok());
-        let zero = Args {
-            turn: true,
-            turn_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
-            tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
-            tls_key: Some(PathBuf::from("/tmp/key.pem")),
-            tls_cert_poll: Some(0),
-            ..Args::default()
-        };
-        // `0` means "SIGHUP only", so it needs a platform that has SIGHUP.
-        #[cfg(unix)]
-        assert!(build_turn(&zero, Some(&long)).is_ok(), "0 on unix is legal");
-        #[cfg(not(unix))]
-        assert!(
-            build_turn(&zero, Some(&long)).is_err(),
-            "0 without SIGHUP would freeze the certificate"
-        );
+        for listener in [
+            Args {
+                turn: true,
+                turn_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                ..Args::default()
+            },
+            Args {
+                stun_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                ..Args::default()
+            },
+        ] {
+            let args = Args {
+                tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
+                tls_key: Some(PathBuf::from("/tmp/key.pem")),
+                tls_cert_poll: Some(2),
+                ..listener.clone()
+            };
+            assert!(validate_secure_listeners(&args).is_ok());
+            let zero = Args {
+                tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
+                tls_key: Some(PathBuf::from("/tmp/key.pem")),
+                tls_cert_poll: Some(0),
+                ..listener
+            };
+            // `0` means "SIGHUP only", so it needs a platform that has SIGHUP.
+            #[cfg(unix)]
+            assert!(
+                validate_secure_listeners(&zero).is_ok(),
+                "0 on unix is legal"
+            );
+            #[cfg(not(unix))]
+            assert!(
+                validate_secure_listeners(&zero).is_err(),
+                "0 without SIGHUP would freeze the certificate"
+            );
+        }
 
-        // Without `--turn` it is one more TURN-only flag.
+        // A poll interval without any secure listener is still refused; it is
+        // no longer a TURN-only flag (so `build_turn` itself accepts it).
         let args = Args {
             tls_cert_poll: Some(30),
             ..Args::default()
         };
-        let message = build_turn(&args, Some(&long)).unwrap_err();
-        assert!(message.contains("--turn"), "{message}");
+        let message = validate_secure_listeners(&args).unwrap_err();
+        assert!(message.contains("--tls-cert-poll"), "{message}");
+        let long = long_term_auth(false);
+        assert!(build_turn(&args, Some(&long)).unwrap().is_none());
     }
 
     /// The lean build must not pretend: the flag exists (help is build-independent)
@@ -10267,7 +10857,6 @@ mod tests {
     #[cfg(not(feature = "tls"))]
     #[test]
     fn lean_build_refuses_tls_flags_with_the_feature_name() {
-        let long = long_term_auth(false);
         for args in [
             Args {
                 turn: true,
@@ -10287,8 +10876,19 @@ mod tests {
                 turn_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
                 ..Args::default()
             },
+            Args {
+                stun_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                ..Args::default()
+            },
+            Args {
+                stun_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
+                tls_key: Some(PathBuf::from("/tmp/key.pem")),
+                tls_cert_poll: Some(30),
+                ..Args::default()
+            },
         ] {
-            let message = build_turn(&args, Some(&long)).unwrap_err();
+            let message = validate_secure_listeners(&args).unwrap_err();
             assert!(message.contains("`tls` feature"), "{message}");
             assert!(
                 message.contains("--features tls,dtls"),
@@ -10300,18 +10900,56 @@ mod tests {
     #[cfg(not(feature = "dtls"))]
     #[test]
     fn build_without_dtls_refuses_dtls_listeners_with_the_feature_name() {
-        let long = long_term_auth(false);
-        let args = Args {
-            turn: true,
-            turn_dtls_listen: vec!["127.0.0.1:5350".parse().unwrap()],
-            ..Args::default()
-        };
-        let message = build_turn(&args, Some(&long)).unwrap_err();
-        assert!(message.contains("`dtls` feature"), "{message}");
-        assert!(
-            message.contains("--features tls,dtls"),
-            "the error must say how to fix it: {message}"
-        );
+        for args in [
+            Args {
+                turn: true,
+                turn_dtls_listen: vec!["127.0.0.1:5350".parse().unwrap()],
+                ..Args::default()
+            },
+            Args {
+                stun_dtls_listen: vec!["127.0.0.1:5350".parse().unwrap()],
+                ..Args::default()
+            },
+        ] {
+            let message = validate_secure_listeners(&args).unwrap_err();
+            assert!(message.contains("`dtls` feature"), "{message}");
+            assert!(
+                message.contains("--features tls,dtls"),
+                "the error must say how to fix it: {message}"
+            );
+        }
+    }
+
+    /// A lean build gives DTLS flags + cert/key a DTLS-feature error naming the
+    /// DTLS flags, even though the TLS material flags are present too.
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn lean_build_reports_dtls_feature_when_dtls_flags_carry_cert_material() {
+        for args in [
+            Args {
+                stun_dtls_listen: vec!["127.0.0.1:5350".parse().unwrap()],
+                tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
+                tls_key: Some(PathBuf::from("/tmp/key.pem")),
+                ..Args::default()
+            },
+            Args {
+                turn: true,
+                turn_dtls_listen: vec!["127.0.0.1:5350".parse().unwrap()],
+                tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
+                tls_key: Some(PathBuf::from("/tmp/key.pem")),
+                ..Args::default()
+            },
+        ] {
+            let message = validate_secure_listeners(&args).unwrap_err();
+            assert!(message.contains("`dtls` feature"), "{message}");
+            for flag in ["--stun-dtls-listen", "--turn-dtls-listen"] {
+                assert!(message.contains(flag), "missing {flag}: {message}");
+            }
+            assert!(
+                message.contains("--features tls,dtls"),
+                "the error must say how to fix it: {message}"
+            );
+        }
     }
 
     #[test]
@@ -10427,6 +11065,16 @@ mod tests {
             material.material.dtls.is_none(),
             "no DTLS listener → no DTLS material to build"
         );
+        assert_eq!(
+            material.material.tls_turn.alpn_protocols,
+            vec![b"stun.turn".to_vec()],
+            "TURN TLS advertises alpn stun.turn"
+        );
+        assert_eq!(
+            material.material.tls_stun.alpn_protocols,
+            vec![b"stun.nat-discovery".to_vec()],
+            "STUN TLS advertises alpn stun.nat-discovery"
+        );
 
         let Err(error) = load_secure_material(&cert, &key, true) else {
             panic!("DTLS still cannot sign with RSA: the start must be refused");
@@ -10505,6 +11153,15 @@ mod tests {
             !Arc::ptr_eq(&original, &after_ok),
             "a reload rebuilds the whole ServerConfig on purpose"
         );
+        assert!(
+            !Arc::ptr_eq(&original.tls_turn, &after_ok.tls_turn)
+                && !Arc::ptr_eq(&original.tls_stun, &after_ok.tls_stun),
+            "both TLS role configs are rebuilt and swapped together"
+        );
+        assert_eq!(
+            after_ok.tls_stun.alpn_protocols,
+            vec![b"stun.nat-discovery".to_vec()]
+        );
         assert_eq!(setup.stats.snapshot().reload_ok, 1);
         assert_eq!(setup.stats.snapshot().reload_failed, 0);
 
@@ -10520,6 +11177,7 @@ mod tests {
             Arc::ptr_eq(&after_ok, &after_failure),
             "a rejected reload must not touch the live material"
         );
+        assert!(Arc::ptr_eq(&after_ok.tls_stun, &after_failure.tls_stun));
         let counts = setup.stats.snapshot();
         assert_eq!(counts.reload_failed, 1, "one failure, not one per attempt");
         assert_eq!(counts.reload_ok, 1);
@@ -10773,6 +11431,657 @@ mod tests {
             .expect("read STUN body");
         }
         frame
+    }
+
+    /// Client-side rustls connector with the self-signed-fixture verifier and
+    /// the given ALPN offer list (`[]` = no ALPN extension at all).
+    #[cfg(feature = "tls")]
+    fn tls_client_connector(alpn: &[&[u8]]) -> tokio_rustls::TlsConnector {
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let mut client_config =
+            tokio_rustls::rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .expect("default protocol versions")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert {
+                    provider: provider.clone(),
+                }))
+                .with_no_client_auth();
+        client_config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+        tokio_rustls::TlsConnector::from(Arc::new(client_config))
+    }
+
+    #[cfg(feature = "tls")]
+    async fn tls_connect(
+        local: SocketAddr,
+        alpn: &[&[u8]],
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let tcp = TcpStream::connect(local).await?;
+        let connector = tls_client_connector(alpn);
+        let server_name =
+            tokio_rustls::rustls::pki_types::ServerName::try_from("rstun-test-invalid").unwrap();
+        match tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "TLS connect timed out",
+            )),
+        }
+    }
+
+    /// Serve GET on the ops endpoint (`/healthz`, `/metrics`), with a bounded
+    /// response read so polling tests cannot hang on a stalled socket.
+    #[cfg(feature = "tls")]
+    async fn ops_http_get(address: SocketAddr, path: &str) -> std::io::Result<String> {
+        let mut stream = TcpStream::connect(address).await?;
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await?;
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut bytes))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "ops HTTP timed out")
+            })??;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[cfg(feature = "tls")]
+    fn metric_i64(text: &str, name: &str) -> Option<i64> {
+        text.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next() != Some(name) {
+                return None;
+            }
+            fields.next()?.parse().ok()
+        })
+    }
+
+    /// Serve standalone STUN over TLS on an ephemeral loopback port.
+    #[cfg(feature = "tls")]
+    async fn start_stun_tls_server(
+        loaded: LoadedMaterial,
+        context: Arc<ServerContext>,
+    ) -> (SocketAddr, Arc<ServerStats>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let slot: MaterialSlot = Arc::new(std::sync::RwLock::new(loaded.material));
+        let stats = Arc::new(ServerStats::default());
+        let software: Arc<str> = Arc::from(TEST_SOFTWARE);
+        let server_stats = stats.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve_stun_tls(listener, slot, context, software, stats).await;
+        });
+        (local, server_stats, server)
+    }
+
+    /// Serve standalone STUN over DTLS on an ephemeral loopback port.
+    #[cfg(feature = "dtls")]
+    async fn start_stun_dtls_server(
+        loaded: LoadedMaterial,
+        context: Arc<ServerContext>,
+    ) -> (SocketAddr, Arc<ServerStats>, tokio::task::JoinHandle<()>) {
+        let mut listen_config = webrtc_util::conn::conn_udp_listener::ListenConfig {
+            accept_filter: Some(Box::new(|packet: &[u8]| {
+                // ContentType::Handshake == 22, record header is 13 bytes
+                // (same filter as the server's DTLS listener).
+                let looks_like_handshake = packet.len() >= 13 && packet[0] == 22;
+                Box::pin(async move { looks_like_handshake })
+            })),
+            ..Default::default()
+        };
+        let listener = listen_config
+            .listen("127.0.0.1:0")
+            .await
+            .expect("STUN DTLS listener bind");
+        let local = webrtc_util::conn::Listener::addr(&listener)
+            .await
+            .expect("STUN DTLS listener addr");
+        let slot: MaterialSlot = Arc::new(std::sync::RwLock::new(loaded.material));
+        let stats = Arc::new(ServerStats::default());
+        let software: Arc<str> = Arc::from(TEST_SOFTWARE);
+        let server_stats = stats.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve_stun_dtls(listener, slot, context, software, stats).await;
+        });
+        (local, server_stats, server)
+    }
+
+    #[cfg(feature = "dtls")]
+    async fn connect_dtls_stun_client(
+        server: SocketAddr,
+    ) -> (Arc<dyn webrtc_util::conn::Conn + Send + Sync>, SocketAddr) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_address = socket.local_addr().unwrap();
+        socket.connect(server).await.unwrap();
+        let client_config = webrtc_dtls::config::Config {
+            insecure_skip_verify: true,
+            server_name: "rstun-test-invalid".to_string(),
+            ..Default::default()
+        };
+        let socket_conn: Arc<dyn webrtc_util::conn::Conn + Send + Sync> = Arc::new(socket);
+        let client = tokio::time::timeout(
+            Duration::from_secs(10),
+            webrtc_dtls::conn::DTLSConn::new(socket_conn, client_config, true, None),
+        )
+        .await
+        .expect("DTLS handshake timed out")
+        .expect("DTLS handshake");
+        (Arc::new(client), client_address)
+    }
+
+    #[cfg(feature = "dtls")]
+    async fn dtls_exchange(
+        client: &Arc<dyn webrtc_util::conn::Conn + Send + Sync>,
+        request: &[u8],
+    ) -> Vec<u8> {
+        client.send(request).await.expect("DTLS send");
+        let mut buffer = vec![0_u8; UDP_RECV_BUFFER];
+        let length = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buffer))
+            .await
+            .expect("timed out waiting for DTLS response")
+            .expect("DTLS recv");
+        buffer[..length].to_vec()
+    }
+
+    /// Standalone STUN over TLS without `--turn` or credentials: anonymous
+    /// Binding answers 200 + XOR-MAPPED-ADDRESS. ALPN `stun.nat-discovery` is
+    /// negotiated when offered, a client without ALPN still works, and an
+    /// offer that only names another role's protocol is refused.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn stun_over_tls_answers_binding_and_negotiates_alpn() {
+        let (dir, loaded) = ecdsa_test_material("stun-tls-binding", false);
+        let context = Arc::new(ServerContext::default());
+        let (local, stats, server) = start_stun_tls_server(loaded, context).await;
+
+        // With the STUN ALPN: negotiated and served.
+        let mut tls = tls_connect(local, &[b"stun.nat-discovery"])
+            .await
+            .expect("TLS connect with stun.nat-discovery");
+        assert_eq!(
+            tls.get_ref().1.alpn_protocol(),
+            Some(b"stun.nat-discovery".as_ref()),
+            "server must select stun.nat-discovery"
+        );
+        let client_address = tls.get_ref().0.local_addr().unwrap();
+        let transaction_id = [0xf1; 12];
+        tls.write_all(&binding_request(transaction_id))
+            .await
+            .expect("write Binding over STUN TLS");
+        let response = read_stream_frame(&mut tls).await;
+        assert_binding_success(&response, transaction_id, client_address);
+        assert!(attribute_types(&response).contains(&protocol::ATTR_SOFTWARE));
+        let _ = tls.shutdown().await;
+
+        // Without any ALPN extension: compatible (rustls leaves it unset).
+        let mut tls = tls_connect(local, &[])
+            .await
+            .expect("TLS connect without ALPN must succeed");
+        assert_eq!(tls.get_ref().1.alpn_protocol(), None);
+        let client_address = tls.get_ref().0.local_addr().unwrap();
+        let transaction_id = [0xf2; 12];
+        tls.write_all(&binding_request(transaction_id))
+            .await
+            .expect("write Binding over STUN TLS without ALPN");
+        let response = read_stream_frame(&mut tls).await;
+        assert_binding_success(&response, transaction_id, client_address);
+        let _ = tls.shutdown().await;
+
+        // Only the other role's ALPN: the handshake must fail, never
+        // silently negotiate a different role's protocol.
+        for offered in [b"stun.turn".as_slice(), b"h2".as_slice()] {
+            let result = tls_connect(local, &[offered]).await;
+            assert!(
+                result.is_err(),
+                "ALPN {:?} must be refused on the STUN listener",
+                String::from_utf8_lossy(offered)
+            );
+        }
+
+        // The refused handshakes did not take the listener down and did not
+        // count as answered requests; the two good bindings did.
+        assert_eq!(stats.counters(), (2, 2, 0));
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The STUN TLS listener reuses the whole Binding decision path:
+    /// authentication (401 challenge then signed 200), `--fingerprint` and
+    /// `--no-software-attribute` behave exactly like on plaintext transports.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn stun_over_tls_uses_the_shared_decision_path() {
+        let (dir, loaded) = ecdsa_test_material("stun-tls-auth", false);
+        let context = Arc::new(ServerContext {
+            auth: Some(long_term_auth(false)),
+            hide_software: true,
+            respond_fingerprint: true,
+            ..ServerContext::default()
+        });
+        let (local, _stats, server) = start_stun_tls_server(loaded, context).await;
+
+        let mut tls = tls_connect(local, &[b"stun.nat-discovery"])
+            .await
+            .expect("TLS connect");
+        let client_address = tls.get_ref().0.local_addr().unwrap();
+
+        let transaction_id = [0xf3; 12];
+        tls.write_all(&binding_request(transaction_id))
+            .await
+            .expect("write anonymous Binding");
+        let challenge = read_stream_frame(&mut tls).await;
+        let (code, types) = error_attribute_types(&challenge);
+        assert_eq!(code, 401);
+        for expected in [
+            protocol::ATTR_REALM,
+            protocol::ATTR_NONCE,
+            auth::ATTR_PASSWORD_ALGORITHMS,
+        ] {
+            assert!(types.contains(&expected));
+        }
+        assert_response_fingerprint(&challenge);
+
+        let nonce = nonce_of(&challenge);
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let signed = authenticated_request(
+            transaction_id,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+            ],
+            &identity,
+        );
+        tls.write_all(&signed).await.expect("write signed Binding");
+        let success = read_stream_frame(&mut tls).await;
+        assert_binding_success(&success, transaction_id, client_address);
+        assert!(
+            !attribute_types(&success).contains(&protocol::ATTR_SOFTWARE),
+            "--no-software-attribute must apply over TLS"
+        );
+        assert_response_fingerprint(&success);
+        assert!(auth::verify_integrity(
+            &success,
+            &identity.key,
+            auth::KeyAlgorithm::Md5
+        ));
+
+        let _ = tls.shutdown().await;
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// End-to-end startup with a standalone STUN secure listener and no
+    /// `--turn`: `/healthz` counts the new listener, and the shared secure
+    /// material/reloader setup accepts a STUN-only deployment.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn run_healthz_counts_standalone_stun_secure_listeners() {
+        let dir = material_dir("healthz-stun");
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        std::fs::write(&cert, TEST_ECDSA_CERT_PEM).unwrap();
+        std::fs::write(&key, TEST_ECDSA_KEY_PEM).unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let health_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        #[cfg(feature = "dtls")]
+        let (stun_dtls_listen, expected_listeners) =
+            (vec!["127.0.0.1:0".parse().unwrap()], 3_usize);
+        #[cfg(not(feature = "dtls"))]
+        let (stun_dtls_listen, expected_listeners) = (Vec::new(), 2_usize);
+
+        let args = Args {
+            listen: vec!["127.0.0.1:0".parse().unwrap()],
+            health_listen: Some(health_addr),
+            stun_tls_listen: vec!["127.0.0.1:0".parse().unwrap()],
+            stun_dtls_listen,
+            tls_cert: Some(cert),
+            tls_key: Some(key),
+            ..Args::default()
+        };
+        let task = tokio::spawn(run(args, Vec::new()));
+
+        let mut reply = None;
+        for _ in 0..100 {
+            if let Ok(response) = async {
+                let mut stream = TcpStream::connect(health_addr).await?;
+                stream
+                    .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await?;
+                let mut bytes = Vec::new();
+                tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut bytes))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "healthz timed out")
+                    })??;
+                std::io::Result::Ok(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            .await
+            {
+                reply = Some(response);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let reply = reply.expect("healthz did not become reachable");
+        assert!(
+            reply.contains(&format!("\"listeners\":{expected_listeners}")),
+            "listener count must include the STUN secure listeners: {reply}"
+        );
+
+        task.abort();
+        let _ = task.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Real `run` with only `--stun-tls-listen` (no `--turn`, no TURN secure
+    /// listener): `/metrics` exposes the STUN certificate families and never
+    /// the TURN ones, and the certificate reloader really starts (a polled
+    /// rotation changes both `reload_total{result="ok"}` and the expiry gauge).
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn run_stun_tls_only_exposes_stun_metrics_and_reloads_certificate() {
+        let dir = material_dir("stun-only-metrics");
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        std::fs::write(&cert, TEST_ECDSA_CERT_PEM).unwrap();
+        std::fs::write(&key, TEST_ECDSA_KEY_PEM).unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let health_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let args = Args {
+            listen: vec!["127.0.0.1:0".parse().unwrap()],
+            health_listen: Some(health_addr),
+            stun_tls_listen: vec!["127.0.0.1:0".parse().unwrap()],
+            tls_cert: Some(cert.clone()),
+            tls_key: Some(key.clone()),
+            tls_cert_poll: Some(1),
+            ..Args::default()
+        };
+        let task = tokio::spawn(run(args, Vec::new()));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let metrics = loop {
+            match ops_http_get(health_addr, "/metrics").await {
+                Ok(reply) => break reply,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("metrics endpoint did not become reachable: {error}"),
+            }
+        };
+        assert!(
+            metrics.contains("# TYPE rstun_stun_tls_reload_total counter"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("rstun_stun_tls_reload_total{result=\"ok\"} 0"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("rstun_stun_tls_reload_total{result=\"failed\"} 0"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("# TYPE rstun_stun_tls_cert_expires_seconds gauge"),
+            "{metrics}"
+        );
+        let initial_expiry = metric_i64(&metrics, "rstun_stun_tls_cert_expires_seconds")
+            .expect("STUN expiry gauge must be numeric");
+        assert!(
+            !metrics.contains("rstun_turn_tls_"),
+            "STUN-only start must not emit TURN certificate metrics: {metrics}"
+        );
+
+        // Rotate to the RSA fixture: a different certificate (different
+        // notAfter) and different file sizes, so the 1 s poller sees the
+        // (mtime, len) change and swaps the live material.
+        std::fs::write(&cert, TEST_RSA_CERT_PEM).unwrap();
+        std::fs::write(&key, TEST_RSA_KEY_PEM).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let (reloaded, expiry) = loop {
+            if let Ok(reply) = ops_http_get(health_addr, "/metrics").await {
+                let ok = reply.contains("rstun_stun_tls_reload_total{result=\"ok\"} 1");
+                let expiry = metric_i64(&reply, "rstun_stun_tls_cert_expires_seconds");
+                if ok && expiry.is_some_and(|value| value != initial_expiry) {
+                    break (reply, expiry.expect("expiry gauge"));
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("certificate poller did not apply the rotated pair in time");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            reloaded.contains("rstun_stun_tls_reload_total{result=\"failed\"} 0"),
+            "{reloaded}"
+        );
+        assert!(
+            !reloaded.contains("rstun_turn_tls_"),
+            "reload must keep TURN certificate metrics absent: {reloaded}"
+        );
+        assert!(
+            expiry != initial_expiry,
+            "the rotated certificate must change the expiry gauge: {expiry} vs {initial_expiry}"
+        );
+
+        task.abort();
+        let _ = task.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A TURN method on the standalone STUN TLS listener is just an
+    /// unsupported method on the Binding decision path (no TURN relay there).
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn stun_tls_listener_answers_turn_allocate_with_400() {
+        let (dir, loaded) = ecdsa_test_material("stun-tls-no-turn", false);
+        let context = Arc::new(ServerContext::default());
+        let (local, _stats, server) = start_stun_tls_server(loaded, context).await;
+
+        let mut tls = tls_connect(local, &[])
+            .await
+            .expect("TLS connect without ALPN");
+        let mut allocate = binding_request([0xf4; 12]);
+        allocate[0..2].copy_from_slice(&turn::ALLOCATE_METHOD.to_be_bytes());
+        tls.write_all(&allocate)
+            .await
+            .expect("write Allocate over STUN TLS");
+        let response = read_stream_frame(&mut tls).await;
+        let (code, _) = error_attribute_types(&response);
+        assert_eq!(
+            code, 400,
+            "no TURN on this listener → unsupported method 400"
+        );
+        assert_eq!(
+            protocol::message_class(u16::from_be_bytes([response[0], response[1]])),
+            MessageClass::ErrorResponse
+        );
+
+        let _ = tls.shutdown().await;
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The TURN TLS listener advertises `stun.turn`: that ALPN negotiates, no
+    /// ALPN stays compatible, and an offer naming only `stun.nat-discovery` is
+    /// refused (no cross-role negotiation).
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn turn_tls_listener_negotiates_stun_turn_alpn() {
+        let (dir, loaded) = ecdsa_test_material("turn-tls-alpn", false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let slot: MaterialSlot = Arc::new(std::sync::RwLock::new(loaded.material));
+        let context = Arc::new(ServerContext::default());
+        let turn = Arc::new(turn::Turn::new(turn::Config::default(), "rstun/test"));
+        let stats = Arc::new(ServerStats::default());
+        stats.set_turn(turn);
+        let software: Arc<str> = Arc::from(TEST_SOFTWARE);
+        let server = tokio::spawn(async move {
+            let _ = serve_turn_tls(listener, slot, context, software, stats).await;
+        });
+
+        let mut tls = tls_connect(local, &[b"stun.turn"])
+            .await
+            .expect("TLS connect with stun.turn");
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"stun.turn".as_ref()));
+        let _ = tls.shutdown().await;
+
+        let mut tls = tls_connect(local, &[])
+            .await
+            .expect("TLS connect without ALPN stays compatible");
+        assert_eq!(tls.get_ref().1.alpn_protocol(), None);
+        let _ = tls.shutdown().await;
+
+        let result = tls_connect(local, &[b"stun.nat-discovery"]).await;
+        assert!(
+            result.is_err(),
+            "stun.nat-discovery must not negotiate on the TURN listener"
+        );
+
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Standalone STUN over DTLS without `--turn`/credentials: anonymous
+    /// Binding 200 + XOR-MAPPED-ADDRESS; a TURN Allocate is an unsupported
+    /// method (400). DTLS negotiates no ALPN (webrtc-dtls 0.12 has no ALPN).
+    #[cfg(feature = "dtls")]
+    #[tokio::test]
+    async fn stun_over_dtls_answers_binding_without_turn() {
+        let (dir, loaded) = ecdsa_test_material("stun-dtls-binding", true);
+        let context = Arc::new(ServerContext::default());
+        let (local, stats, server) = start_stun_dtls_server(loaded, context).await;
+
+        let (client, client_address) = connect_dtls_stun_client(local).await;
+        let transaction_id = [0xf5; 12];
+        let response = dtls_exchange(&client, &binding_request(transaction_id)).await;
+        assert_binding_success(&response, transaction_id, client_address);
+        assert!(attribute_types(&response).contains(&protocol::ATTR_SOFTWARE));
+
+        let mut allocate = binding_request([0xf6; 12]);
+        allocate[0..2].copy_from_slice(&turn::ALLOCATE_METHOD.to_be_bytes());
+        let response = dtls_exchange(&client, &allocate).await;
+        let (code, _) = error_attribute_types(&response);
+        assert_eq!(code, 400, "no TURN on the STUN DTLS listener");
+        assert_eq!(
+            protocol::message_class(u16::from_be_bytes([response[0], response[1]])),
+            MessageClass::ErrorResponse
+        );
+
+        let _ = client.close().await;
+        assert_eq!(stats.counters(), (2, 2, 0));
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Standalone STUN over DTLS reuses the shared auth path: anonymous Binding
+    /// gets the 401 challenge, the long-term signed request gets 200.
+    #[cfg(feature = "dtls")]
+    #[tokio::test]
+    async fn stun_over_dtls_uses_the_stun_auth_path() {
+        let (dir, loaded) = ecdsa_test_material("stun-dtls-auth", true);
+        let context = Arc::new(with_auth(long_term_auth(false)));
+        let (local, _stats, server) = start_stun_dtls_server(loaded, context).await;
+
+        let (client, client_address) = connect_dtls_stun_client(local).await;
+        let transaction_id = [0xf7; 12];
+        let challenge = dtls_exchange(&client, &binding_request(transaction_id)).await;
+        let (code, types) = error_attribute_types(&challenge);
+        assert_eq!(code, 401);
+        for expected in [
+            protocol::ATTR_REALM,
+            protocol::ATTR_NONCE,
+            auth::ATTR_PASSWORD_ALGORITHMS,
+        ] {
+            assert!(types.contains(&expected));
+        }
+
+        let nonce = nonce_of(&challenge);
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let signed = authenticated_request(
+            transaction_id,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+            ],
+            &identity,
+        );
+        let success = dtls_exchange(&client, &signed).await;
+        assert_binding_success(&success, transaction_id, client_address);
+        assert!(attribute_types(&success).contains(&protocol::ATTR_MESSAGE_INTEGRITY));
+        assert!(auth::verify_integrity(
+            &success,
+            &identity.key,
+            auth::KeyAlgorithm::Md5
+        ));
+
+        let _ = client.close().await;
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Standalone STUN over DTLS reuses the shared admission rules: when the
+    /// in-flight slot is already held, the listener closes the new DTLS peer
+    /// without starting a handshake and counts the refusal.
+    #[cfg(feature = "dtls")]
+    #[tokio::test]
+    async fn stun_dtls_refuses_connections_when_inflight_is_full() {
+        let (dir, loaded) = ecdsa_test_material("stun-dtls-inflight", true);
+        let admission = limit::Admission::new(limit::Policy {
+            max_inflight: Some(1),
+            ..limit::Policy::default()
+        })
+        .unwrap();
+        let context = Arc::new(ServerContext {
+            admission: Some(admission.clone()),
+            ..ServerContext::default()
+        });
+        let (local, stats, server) = start_stun_dtls_server(loaded, context.clone()).await;
+
+        // Occupy the single in-flight slot; a handshake-looking datagram (DTLS
+        // record ContentType::Handshake == 22) then has to be refused before
+        // `DTLSConn::new` starts.
+        let _held = context
+            .acquire_inflight()
+            .expect("admission configured")
+            .expect("first permit");
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut handshake_like = [0_u8; 13];
+        handshake_like[0] = 22;
+        client.send_to(&handshake_like, local).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while admission.counters().inflight_dropped == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "in-flight refusal was not counted: {:?}",
+                admission.counters()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(stats.counters(), (0, 0, 1));
+        assert_eq!(stats.buckets(Transport::Udp).dropped, 1);
+
+        drop(_held);
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Binding over a real TLS connection to the `turns:` path: an anonymous

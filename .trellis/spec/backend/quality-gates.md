@@ -263,6 +263,12 @@
    `qa-scheduled.yml` 的 `fuzz` job `nightly` 放行；缺 PyYAML → exit 2。
    CI `workflows` job 与 release-preflight `workflows` 步骤配置正确（action SHA 全 40 位、
    准备 PyYAML、`continue-on-error: true`、Summary env/verdict/表格均含 `WORKFLOWS`）。
+9. **独立 STUN TLS/DTLS 与安全监听门禁**：`cargo test`（lean）与 `cargo test --all-features`
+   均全绿；`check-docs.sh --no-build` 覆盖新 flags（`--stun-tls-listen` / `--stun-dtls-listen`）
+   与条件指标（`rstun_stun_tls_reload_total` / `rstun_stun_tls_cert_expires_seconds` 登记在
+   `CONDITIONAL_METRICS`，不绕过门禁）；真实 TLS/DTLS 测试使用明确 ≥2s 超时且无固定短 sleep
+   （握手 5s/读取 5s），覆盖匿名/鉴权/ALPN/不匹配握手失败、TURN 方法 400、热载失败保留旧材料、
+   指标作用域四态与 `/healthz` listeners 计数；默认无新 flag 的字节/监听/指标/env 不变。
 
 ## 7. Wrong vs Correct
 

@@ -485,3 +485,24 @@ RFC 原文的 116 字节长凭证请求，`MESSAGE-INTEGRITY = f6702465…`，�
 **不可执行**。而且 coturn 的 STUN Binding 本身**不要求**鉴权（`--lt-cred-mech` 下裸 Binding
 仍回 200，实测），因此也无法用它当服务端 oracle。替代证据是上面三条：独立 Python 客户端、
 `stun-types` 的签/验双向、RFC 5769 §2.4 原文向量。
+
+## 15. 独立 STUN over TLS/DTLS 与 ALPN（`--stun-tls-listen` / `--stun-dtls-listen`）
+
+本轮不改 `rstun-interop.sh` 探针项（§1–§14 的子用例/断言计数不变）；新监听与 ALPN 的证据由
+`cargo test --all-features` 的真实客户端用例提供，不依赖外部工具：
+
+- TLS（`tokio-rustls`）：`stun_over_tls_answers_binding_and_negotiates_alpn`
+  （匿名 Binding 200 + `XOR-MAPPED-ADDRESS`；`stun.nat-discovery` 协商成功；无 ALPN 兼容；
+  仅 `stun.turn` / `h2` 握手失败且不影响监听）、`stun_over_tls_uses_the_shared_decision_path`
+  （401 → 签名 200、`--fingerprint`、`--no-software-attribute`）、
+  `stun_tls_listener_answers_turn_allocate_with_400`；TURN TLS 侧
+  `turn_tls_listener_negotiates_stun_turn_alpn` 验证 `stun.turn` 协商、无 ALPN 兼容、拒绝
+  `stun.nat-discovery`，既有 `binding_over_tls_uses_the_stun_auth_path` 无 ALPN 客户端保持通过。
+- DTLS（`webrtc-dtls`）：`stun_over_dtls_answers_binding_without_turn`（匿名 200、TURN Allocate
+  400）、`stun_over_dtls_uses_the_stun_auth_path`（401 → 200）、
+  `stun_dtls_refuses_connections_when_inflight_is_full`（在途槽位满时握手前拒绝并计数），以及既有
+  TURN DTLS Binding 回退测试；DTLS 不协商 ALPN（`webrtc-dtls 0.12` 无 ALPN 扩展 API，文档登记为
+  专用端口边界）。
+- 真实 `run` 集成：`run_stun_tls_only_exposes_stun_metrics_and_reloads_certificate` 只配置
+  `--stun-tls-listen` 时 `/metrics` 仅输出 `rstun_stun_tls_*`，且 `--tls-cert-poll` 轮换可观察到
+  `reload_total{result="ok"}` 与到期值变化。

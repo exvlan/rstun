@@ -19,7 +19,7 @@
 | `check_fingerprint(frame)` | `Absent / Valid / NotLast / Mismatch`；`NotLast` 与「值长度≠4」在**任何模式**下都 400 |
 | `append_fingerprint(frame)` | 为 STUN 响应追加末位 `FINGERPRINT`：先校验 `len>=HEADER_LEN`/前导位/cookie/body 4 字节对齐且等于头部 `Length`（否则原样返回，不“修复”畸形帧）；已以合法 `FINGERPRINT` 结尾时原样返回；再把头部 `Length` +8（已计入该属性），CRC 覆盖该属性之前全部字节、`XOR 0x5354554e`；非 STUN/长度溢出原样返回 |
 | FINGERPRINT 值 | `CRC32(头部 + 属性区，直到 FINGERPRINT 之前) XOR 0x5354554e`；**头部 Length 已包含该属性（8B），不重算** |
-| 响应 FINGERPRINT | 仅 `--fingerprint` 开启时由 `decide_guarded` finalize 追加到该决策路径的所有响应（Binding 200/300/400/401/420/438 及反射 400，以及不支持方法时该 method 自己的 400），恒为**最后属性**（在 `PADDING`/MI 之后）；`500` 与 TURN 响应不追加；默认关 |
+| 响应 FINGERPRINT | 仅 `--fingerprint` 开启时由 `decide_guarded` finalize 追加到该决策路径的所有响应（Binding 200/300/400/401/420/438 及反射 400，以及不支持方法时该 method 自己的 400），恒为**最后属性**（在 `PADDING`/MI 之后）；`500` 与 TURN 响应不追加；默认关。独立 STUN TLS/DTLS 与 TURN 安全监听的 Binding 回退同样经过该 finalize；TLS/DTLS 的 ALPN 选择不改变决策字节 |
 | PADDING 预留 | `binding_success_response_reserved(response, reserve)` 为之后追加的**单一**完整性属性（`MI` 24B 或 `MI-SHA256` 36B）+ 响应 `FINGERPRINT` 预留字节并 clamp `PADDING`；`decide` 成功路径按已认证 `Identity.integrity` 精确预留，`reflect_guard` 用 `Auth::response_integrity_overhead` 取保守上界（畸形/篡改 `PASSWORD-*` 实际 bid-down 400 不签名，可高估但不可低估）。默认 `reserve=0` 保持字节冻结 |
 | `server_error_for(&io::Error)` | `ConnectionRefused / NetworkUnreachable / AddrNotAvailable → None`；其余（含 `InvalidInput`/EINVAL）→ `500` |
 | `alternate_server_response` | `300 Try Alternate` + `ALTERNATE-SERVER`（`0 | family | port | address`）；IPv4 56B / IPv6 68B；严格模式再经 `seal_answer` 按单一完整性属性规则签名（legacy 无 `PASSWORD-*` → `MI`，显式合法协商 → `MI-SHA256`） |
@@ -44,6 +44,19 @@
 匿名 opt-in（`--alternate-server` + `--alternate-allow-anonymous`）：认证**之前**对所有同址族
 Binding 返回未签名 300，优先于认证与 420；目标是已知 RFC 偏离，默认关闭。两种模式都要求
 `ALTERNATE-SERVER` 与请求源 IP 同址族（不同族不发送 300，继续普通 Binding）。
+
+### 独立 STUN TLS/DTLS 与 ALPN（2026-12-20）
+
+- 独立监听 `--stun-tls-listen` / `--stun-dtls-listen` 只使用 `decide_guarded` 的 STUN Binding
+  决策路径（同一套 FINGERPRINT/`SOFTWARE`/300/401/438/420/400/500 规则），不调用 TURN
+  状态机；TURN 方法在无 `--turn` 或 `--turn` 开启时都按既有不支持方法路径回 `400`
+  （`<method> Error Response 400` 并受 `--fingerprint` finalize）。
+- TLS 上 `CHANGE-REQUEST`/`RESPONSE-PORT` 沿用 TCP 语义忽略并在原连接应答；DTLS 沿用
+  DTLS Binding 回退决策语义（UDP-only 重定向不在新监听扩展，`PADDING` 等通用属性照常）。
+- ALPN：独立 STUN TLS 通告 `stun.nat-discovery`，TURN TLS 通告 `stun.turn`；匹配协商、无 ALPN
+  兼容、仅不匹配握手失败。DTLS 不协商 ALPN（`webrtc-dtls 0.12` 限制，专用端口）。
+- `--fingerprint`/`--no-software-attribute`/`--mapped-address`/300/420 等组合在 TLS/DTLS 上
+  与明文路径一致；默认无新 flag 行为与字节不变。
 
 ## 4. Validation & Error Matrix
 
@@ -102,6 +115,10 @@ Binding 返回未签名 300，优先于认证与 420；目标是已知 RFC 偏�
     200/420/400/300 最多一个完整性属性。
 13. `--no-software-attribute`：默认字节不变；开启后 STUN Binding 200 无 `SOFTWARE`（含 40B alt
     探针），与 `--fingerprint`/`--mapped-address`/RFC 5780 组合；env 映射 `RSTUN_NO_SOFTWARE_ATTRIBUTE`。
+14. 独立 STUN TLS/DTLS 决策与 ALPN：TLS/DTLS 上匿名 200 + `XOR-MAPPED-ADDRESS`、鉴权 401→200、
+    `--fingerprint` 末位 + `--no-software-attribute`、TURN `Allocate` 400；TLS ALPN
+    `stun.nat-discovery` 协商/无 ALPN 兼容/不匹配失败；TURN TLS `stun.turn` 协商且拒绝
+    `stun.nat-discovery`；DTLS 不协商 ALPN（文档边界 + 真实连接测试）。
 
 ## 7. Wrong vs Correct
 

@@ -36,6 +36,8 @@
 | 畸形包（短于头部、magic cookie 错、长度不对齐、属性越界）                                            | 丢弃并计数，**不 panic、不打挂监听**                                                                                                                                                        |
 
 - UDP 与 TCP 都是同一套编解码；TCP 按 RFC 5389 §7.2.2 用头部长度分帧，单连接可流水多条请求。
+  独立 STUN over TLS（`--stun-tls-listen`）复用同样的流分帧，DTLS（`--stun-dtls-listen`）一
+  datagram 一条消息；见「独立 STUN over TLS / DTLS」。
 - **TCP 上 `CHANGE-REQUEST` 与 `RESPONSE-PORT` 都被忽略**（回包只能沿原连接返回；RFC 5780 §3.2 的过滤测试只定义在 UDP 上），但 RFC 5780 §3.1 的映射测试可以走 TCP：单实例 `--alt-listen` + `--tcp` 会绑定**四个 TCP listener**（两个 IP × 两个端口），TCP 响应里的 `RESPONSE-ORIGIN` / `OTHER-ADDRESS` 与实际监听地址一致、`OTHER-ADDRESS` 可达。`PADDING` 在 TCP 上照常回声。
 - **联邦例外（集群 `--alt-peer`）**：跨实例联邦只支持 **UDP** 行为发现；联邦成员的 TCP Binding
   **不返回** `RESPONSE-ORIGIN` / `OTHER-ADDRESS` / `MAPPED-ADDRESS`（仍然只做普通 RFC 5389 Binding），也不会新增联邦 TCP alt listener。单实例 `--alt-listen` 的四 TCP listener 行为不变。
@@ -66,6 +68,7 @@
 | **RFC 5780** | 全量（UDP + TCP 映射） | `MAPPED-ADDRESS` + `XOR-MAPPED-ADDRESS`、`CHANGE-REQUEST`（无 plan/非 plan socket 的 UDP 请求回 420）、`RESPONSE-ORIGIN` / `OTHER-ADDRESS`（单实例四 UDP + 四 TCP；`OTHER-ADDRESS` 可达）、`RESPONSE-PORT` / `PADDING`（§3.1 映射可走 TCP，§3.2 过滤测试仅 UDP；集群 `--alt-peer` 联邦仅 UDP、成员各自只绑一个 IP、联邦 TCP 不返回 5780 属性） |
 | **RFC 8489** | 鉴权扩展 | 短期 `MESSAGE-INTEGRITY-SHA256`（§9.1，响应只回与请求匹配的单一完整性属性）；长期 `MESSAGE-INTEGRITY-SHA256` / `PASSWORD-ALGORITHM(S)` 协商 / `USERHASH`（§14.4，32 字节，无 `USERNAME` 的长凭证）；长期响应按 §9.2.4 选择单一完整性属性（legacy → `MI`，显式协商 → `MI-SHA256`）；nonce cookie（`obMatJos2` + 24 位安全特性，勘误 6290 位序）与源 `IP:port`/广告算法列表绑定（§9.2/§18.1）；`PASSWORD-ALGORITHMS` bid-down 校验失败 → 400（§9.2.1/§9.2.4）；`PASSWORD-ALGORITHM` 缺省按 MD5 派生（coturn 兼容）；`MESSAGE-INTEGRITY` 后属性忽略（保留 MI-SHA256 / FINGERPRINT 例外，§9）。**未实现** 完整 RFC 8265 OpaqueString/PRECIS Unicode 规范化（按 UTF-8 字节原样使用，见「未实现（有意）」） |
 | **RFC 8445（ICE）** | 属性容忍 | `PRIORITY` / `USE-CANDIDATE` / `ICE-CONTROLLING` / `ICE-CONTROLLED` 不触发 420；**开鉴权后**无凭据的 ICE 探测会收到 401（见「鉴权」） |
+| **RFC 7443（ALPN）** | TLS 角色标识 | TURN TLS 通告 `stun.turn`；独立 STUN TLS 通告 `stun.nat-discovery`；匹配则协商、无 ALPN 兼容握手、仅不匹配则握手失败。DTLS 监听不协商 ALPN（`webrtc-dtls 0.12` 限制，专用端口） |
 
 ## 错误码矩阵
 
@@ -202,12 +205,62 @@ SOFTWARE、FINGERPRINT、ICE 簇、鉴权簇、420、`PADDING`、`RESPONSE-PORT`
 - UDP 的 `send_to` 失败会回 500；TCP 上「写失败」意味着连接已不可用（没有可回包的信道），
   只有**编码不变量**失败才会在同一条连接上回 500。
 
+## 独立 STUN over TLS / DTLS（`--stun-tls-listen` / `--stun-dtls-listen`）
+
+独立于 TURN 的 STUN 加密监听：**不需要 `--turn`，也不需要配置鉴权**（匿名 Binding 可用；配置了
+凭据时走下方同一套鉴权路径）。
+
+```bash
+# 独立 STUN over TLS（TCP 流分帧，ALPN stun.nat-discovery）
+rstun server --listen 0.0.0.0:3478 \
+  --stun-tls-listen 0.0.0.0:5349 --stun-dtls-listen 0.0.0.0:5349 \
+  --tls-cert /etc/rstun/cert.pem --tls-key /etc/rstun/key.pem
+```
+
+- **flags 与 feature**：`--stun-tls-listen <ADDR>` / `--stun-dtls-listen <ADDR>` 均可重复。分别需要
+  `tls` / `dtls` 构建 feature；lean（或 `tls` 构建给 DTLS flag）会**启动失败**并指出
+  `` `tls` ``/`` `dtls` `` feature 与 `--features tls,dtls`，绝不静默降级为明文。环境变量映射
+  `RSTUN_STUN_TLS_LISTEN` / `RSTUN_STUN_DTLS_LISTEN`（逗号分隔列表、CLI 优先、空值忽略、非法值启动失败）。
+- **材料与热加载**：四类安全监听（`--turn-tls-listen` / `--turn-dtls-listen` / `--stun-tls-listen` /
+  `--stun-dtls-listen`）共享 `--tls-cert` + `--tls-key` 成对材料与 `--tls-cert-poll`（无任一安全监听
+  时给 materials/poll 仍启动失败）。启动时解析失败/半对 → 启动失败（不降级明文）。`SIGHUP` 与
+  `--tls-cert-poll` 轮询对新监听同样生效：新连接用新材料、已建立会话保持旧材料；失败保留旧材料。
+  DTLS 的 PKCS#8 / ECDSA P-256 或 Ed25519 规则**仅当本次启动配置了任一 DTLS 监听**
+  （TURN 或 STUN）时应用；仅 TLS 监听仍接受 RSA。
+- **传输与分帧**：TLS 监听使用 STUN 流分帧（RFC 8489 §6.2.2/§7.2.2，4 字节前缀 + 头部长度）；
+  DTLS 监听使用 DTLS 1.2 datagram 分帧（**一个 datagram = 一个 STUN 消息**）。
+- **只做 STUN Binding 决策**：两条新监听都复用 `decide_guarded`：鉴权（短期/长期/401/438/bid-down）、
+  300 严格/匿名、FINGERPRINT 校验/输出、`SOFTWARE` 开关、`MAPPED-ADDRESS`、420/400/500 等与
+  现有 STUN 路径一致；请求计数沿用 `transport="tcp"`（TLS）与 `transport="udp"`（DTLS）口径。
+  不提供 TURN 中继方法（即使 `--turn` 开启，TURN 方法在这两个监听上也按既有「不支持方法」路径
+  回 `400`），TLS 上不解析 `ChannelData`，DTLS 上不提供 TURN/ChannelData。
+- **RFC 5780 边界**：UDP 专用的重定向行为不在新监听上扩展。TLS 上 `CHANGE-REQUEST` /
+  `RESPONSE-PORT` 沿用 TCP 语义被忽略并在原连接应答；DTLS 沿用既有 DTLS Binding 回退的决策语义
+  （不向其他 UDP socket 发响应），`PADDING` 等通用属性仍按既有规则处理。
+- **限速/在途/握手**：TLS 连接占用连接级 `--max-inflight` 槽位并在每帧检查速率桶（超限关闭连接）；
+  DTLS 会话占用一个 `--max-inflight` 槽位、每 datagram 检查速率桶；超限拒绝连接/关闭 DTLS 会话；
+  TLS/DTLS 握手均为 **5 秒**超时（失败只记 debug 日志，不新增高基数指标）。
+- **ALPN（RFC 7443）**：独立 STUN TLS 监听通告 `stun.nat-discovery`；TURN TLS 监听通告
+  `stun.turn`。客户端提供匹配 ALPN → 握手协商成功并选中对应标识；客户端**不提供 ALPN** → 保持
+  兼容并允许握手（普通 `openssl s_client` / 现有客户端）；客户端仅提供不匹配 ALPN → 握手因
+  `no_application_protocol` 失败（不会误协商成另一个角色的协议）。
+  **DTLS 不协商 ALPN**：当前 `webrtc-dtls 0.12` 不支持 ALPN 扩展协商；独立 STUN DTLS 与 TURN DTLS
+  监听保持专用端口（不按 ALPN 嗅探/复合同端口）；后续依赖升级支持后再补，不修改上游。
+- **集群边界**：`--stun-tls-listen` / `--stun-dtls-listen` 不加入 TURN 集群端口集合/ownership 校验
+  （`--cluster-listen` 等集群配置可与之共存，
+  但集群成员不需要声明它们；端口冲突由 bind 失败启动失败）。
+- **观测**：仅配置 STUN 安全监听时新增 `rstun_stun_tls_reload_total{result=ok|failed}` 与
+  `rstun_stun_tls_cert_expires_seconds`；`rstun_turn_tls_*` 仅在配置 TURN 安全监听时输出；
+  两者都配置时两族都出现且共享同一计数与到期值；默认无安全监听时不出现任何证书指标。
+- **默认行为不变**：不带新 flag 时监听集合、响应字节、指标族与 `RSTUN_*` 行为完全不变。
+
 ## 未实现（有意）
 
 TURN 侧能做的都已经做了（UDP/TCP/`turns:`/DTLS 中继、REST 临时凭据、带宽配额，见
 「[TURN](turn.md)」），**RFC 6062 TCP allocation 双向**也已支持（`--turn-tcp-relay`，默认关：
-出站 `Connect` + `ConnectionBind` 与被动 `ConnectionAttempt`）。真正缺的是下面这几项，且都是
-**刻意**不做：
+出站 `Connect` + `ConnectionBind` 与被动 `ConnectionAttempt`）。独立 STUN over TLS/DTLS 监听与
+ALPN 角色协商也已支持（见上一节；DTLS ALPN 扩展受 `webrtc-dtls 0.12` 上游限制暂不协商）。
+真正缺的是下面这几项，且都是**刻意**不做：
 
 - **ACME / OCSP stapling**：签发与续期交给宿主的 certbot/acme.sh 等工具；本进程不做 ACME。
   证书本身可热加载：原地覆盖 `--tls-cert`/`--tls-key` 后 `kill -HUP`（unix）或等文件轮询

@@ -256,13 +256,16 @@ for line in METRICS.splitlines():
 if not metric_names:
     fail("没有从 /metrics 读到任何指标名（服务没起来？）")
 
-# 只在一部分部署里出现的指标：本检查器起的实例是 `--turn` 但不带 `turns:`/DTLS，
-# 所以证书相关指标永远读不到。它们是**条件输出**（`--turn` + secure 监听），
-# 由单测 `tls_reload_metrics_appear_only_with_secure_material` 与
+# 只在一部分部署里出现的指标：本检查器起的实例是 `--turn` 但不带安全监听（`turns:`/DTLS 或
+# 独立 STUN TLS/DTLS），所以证书相关指标永远读不到。它们是**条件输出**（按监听角色
+# turn/stun 出现），由单测 `tls_reload_metrics_appear_only_with_secure_material` /
+# `stun_tls_reload_metrics_follow_the_configured_secure_scope` 与
 # `turn_metrics_appear_only_when_enabled` 覆盖门禁；这里只登记名字，不做真实抓取。
 CONDITIONAL_METRICS = {
     "rstun_turn_tls_reload_total",
     "rstun_turn_tls_cert_expires_seconds",
+    "rstun_stun_tls_reload_total",
+    "rstun_stun_tls_cert_expires_seconds",
 }
 
 # 文档里出现、但不是 Prometheus 指标名的 `rstun_*` 标识符（CI job 名、JSON 字段等）。

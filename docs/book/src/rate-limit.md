@@ -67,6 +67,13 @@ recv → 名单（deny 优先 → 直接拒；allow 命中 → 跳过每源桶�
 串行循环里一个 listener 最多只持有一个槽位，所以「串行 + 上限」等于没有上限，这正是
 `--max-inflight` 之前对 UDP 空转的原因。
 
+**安全监听（TLS/DTLS）的准入沿用同一套规则**：独立 STUN over TLS（`--stun-tls-listen`）与
+TURN TLS 一样，`accept` 时占用**连接级**在途槽位、每帧检查速率桶（超限直接关闭连接）；
+独立 STUN over DTLS（`--stun-dtls-listen`）与 TURN DTLS 一样，每个 DTLS 会话占用一个在途槽位、
+每 datagram 检查速率桶，`--max-inflight` 超限时拒绝连接/关闭 DTLS 会话；TLS/DTLS 握手 5 秒超时，
+握手失败不占请求计数。请求计数沿用 `transport="tcp"`（TLS）与 `transport="udp"`（DTLS）。
+见 [协议行为 · 独立 STUN TLS/DTLS](protocol.md#独立-stun-over-tls--dtls--stun-tls-listen----stun-dtls-listen)。
+
 ## 反射防护（核心）
 
 `RESPONSE-PORT`（把响应发到任意**目的端口**）和 `CHANGE-REQUEST`（把响应从**另一个源地址**发出，

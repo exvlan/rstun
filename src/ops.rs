@@ -527,41 +527,77 @@ impl OpsState {
             }
         }
 
-        // `turns:` / DTLS certificate reload (`--turn-tls-listen` /
-        // `--turn-dtls-listen`). Gated on the secure slot, not just `--turn`:
-        // without a secure listener these families must not appear at all.
+        // Certificate reload bookkeeping for the secure listeners. The two
+        // families share one set of counters/expiry values, but each is only
+        // emitted when its listener role is configured: `turns:`/DTLS →
+        // `rstun_turn_tls_*`, standalone STUN TLS/DTLS → `rstun_stun_tls_*`.
         #[cfg(feature = "tls")]
         if let Some(secure) = self.stats.secure() {
             let counts = secure.snapshot();
-            header(
-                &mut out,
-                "rstun_turn_tls_reload_total",
-                "TURN TLS/DTLS certificate reloads, by result \
-                 (ok = new material is live, failed = previous material kept).",
-                "counter",
-            );
-            for (result, value) in [("ok", counts.reload_ok), ("failed", counts.reload_failed)] {
-                sample(
+            if secure.turn_scope() {
+                header(
                     &mut out,
                     "rstun_turn_tls_reload_total",
-                    &[("result", result)],
-                    value,
+                    "TURN TLS/DTLS certificate reloads, by result \
+                     (ok = new material is live, failed = previous material kept).",
+                    "counter",
+                );
+                for (result, value) in [("ok", counts.reload_ok), ("failed", counts.reload_failed)]
+                {
+                    sample(
+                        &mut out,
+                        "rstun_turn_tls_reload_total",
+                        &[("result", result)],
+                        value,
+                    );
+                }
+
+                header(
+                    &mut out,
+                    "rstun_turn_tls_cert_expires_seconds",
+                    "Seconds until the current leaf certificate expires \
+                     (negative = expired, -1 = validity unreadable).",
+                    "gauge",
+                );
+                sample_i64(
+                    &mut out,
+                    "rstun_turn_tls_cert_expires_seconds",
+                    &[],
+                    counts.cert_expires_seconds,
                 );
             }
+            if secure.stun_scope() {
+                header(
+                    &mut out,
+                    "rstun_stun_tls_reload_total",
+                    "STUN TLS/DTLS certificate reloads, by result \
+                     (ok = new material is live, failed = previous material kept).",
+                    "counter",
+                );
+                for (result, value) in [("ok", counts.reload_ok), ("failed", counts.reload_failed)]
+                {
+                    sample(
+                        &mut out,
+                        "rstun_stun_tls_reload_total",
+                        &[("result", result)],
+                        value,
+                    );
+                }
 
-            header(
-                &mut out,
-                "rstun_turn_tls_cert_expires_seconds",
-                "Seconds until the current leaf certificate expires \
-                 (negative = expired, -1 = validity unreadable).",
-                "gauge",
-            );
-            sample_i64(
-                &mut out,
-                "rstun_turn_tls_cert_expires_seconds",
-                &[],
-                counts.cert_expires_seconds,
-            );
+                header(
+                    &mut out,
+                    "rstun_stun_tls_cert_expires_seconds",
+                    "Seconds until the current leaf certificate expires \
+                     (negative = expired, -1 = validity unreadable).",
+                    "gauge",
+                );
+                sample_i64(
+                    &mut out,
+                    "rstun_stun_tls_cert_expires_seconds",
+                    &[],
+                    counts.cert_expires_seconds,
+                );
+            }
         }
 
         header(
@@ -1121,6 +1157,8 @@ const ENV_FLAGS: &[(&str, EnvKind)] = &[
     ("allocation_lifetime", EnvKind::Value),
     ("turn_tls_listen", EnvKind::List),
     ("turn_dtls_listen", EnvKind::List),
+    ("stun_tls_listen", EnvKind::List),
+    ("stun_dtls_listen", EnvKind::List),
     ("tls_cert", EnvKind::Value),
     ("tls_key", EnvKind::Value),
     ("tls_cert_poll", EnvKind::Value),
@@ -1295,6 +1333,8 @@ fn overlay(args: &mut Args, from_env: &mut Args, matches: &ArgMatches) {
         allocation_lifetime,
         turn_tls_listen,
         turn_dtls_listen,
+        stun_tls_listen,
+        stun_dtls_listen,
         tls_cert,
         tls_key,
         tls_cert_poll,
@@ -1514,6 +1554,77 @@ mod tests {
     }
 
     #[test]
+    fn stun_secure_listeners_are_mapped_from_the_environment() {
+        let (args, applied) = with_env(
+            &[],
+            &[
+                ("RSTUN_STUN_TLS_LISTEN", "127.0.0.1:5349, 127.0.0.1:5443"),
+                ("RSTUN_STUN_DTLS_LISTEN", "127.0.0.1:5350"),
+            ],
+        );
+        assert_eq!(
+            applied.expect("env must parse"),
+            vec!["RSTUN_STUN_TLS_LISTEN", "RSTUN_STUN_DTLS_LISTEN"]
+        );
+        assert_eq!(
+            args.stun_tls_listen,
+            vec![
+                "127.0.0.1:5349".parse().unwrap(),
+                "127.0.0.1:5443".parse().unwrap()
+            ]
+        );
+        assert_eq!(
+            args.stun_dtls_listen,
+            vec!["127.0.0.1:5350".parse().unwrap()]
+        );
+
+        // Explicit CLI flags beat the environment (never merged).
+        let (args, applied) = with_env(
+            &[
+                "--stun-tls-listen",
+                "127.0.0.1:6000",
+                "--stun-dtls-listen",
+                "127.0.0.1:6001",
+            ],
+            &[
+                ("RSTUN_STUN_TLS_LISTEN", "127.0.0.1:5349"),
+                ("RSTUN_STUN_DTLS_LISTEN", "127.0.0.1:5350"),
+            ],
+        );
+        assert!(applied.expect("env must parse").is_empty());
+        assert_eq!(
+            args.stun_tls_listen,
+            vec!["127.0.0.1:6000".parse().unwrap()]
+        );
+        assert_eq!(
+            args.stun_dtls_listen,
+            vec!["127.0.0.1:6001".parse().unwrap()]
+        );
+
+        // Empty values behave as unset.
+        let (args, applied) = with_env(
+            &[],
+            &[
+                ("RSTUN_STUN_TLS_LISTEN", ""),
+                ("RSTUN_STUN_DTLS_LISTEN", ""),
+            ],
+        );
+        assert!(applied.expect("empty values are ignored").is_empty());
+        assert!(args.stun_tls_listen.is_empty());
+        assert!(args.stun_dtls_listen.is_empty());
+
+        // Invalid values fail startup and name the variable.
+        for (name, raw) in [
+            ("RSTUN_STUN_TLS_LISTEN", "not-an-address"),
+            ("RSTUN_STUN_DTLS_LISTEN", "127.0.0.1:99999"),
+        ] {
+            let (_args, applied) = with_env(&[], &[(name, raw)]);
+            let error = applied.expect_err("invalid value must fail the start");
+            assert!(error.starts_with(&format!("{name}:")), "{error}");
+        }
+    }
+
+    #[test]
     fn an_invalid_variable_fails_and_names_itself() {
         let (_args, applied) = with_env(&[], &[("RSTUN_ALT_PORT", "not-a-port")]);
         let error = applied.expect_err("invalid value must fail the start");
@@ -1704,15 +1815,19 @@ mod tests {
         let stats = Arc::new(ServerStats::default());
         let context = Arc::new(ServerContext::default());
         let state = OpsState::new(Vec::new(), stats.clone(), context);
-        assert!(
-            !state.metrics().contains("rstun_turn_tls_"),
-            "no secure listener → no certificate metrics"
-        );
+        for family in ["rstun_turn_tls_", "rstun_stun_tls_"] {
+            assert!(
+                !state.metrics().contains(family),
+                "no secure listener → no certificate metrics ({family})"
+            );
+        }
 
+        // Secure material with a TURN listener role: only the TURN families.
         let secure = Arc::new(crate::SecureStats::default());
         secure.count_reload_ok();
         secure.count_reload_failure();
         secure.set_not_after(Some(crate::unix_seconds_now() + 600));
+        secure.set_turn_scope();
         stats.set_secure(secure);
 
         let text = state.metrics();
@@ -1720,6 +1835,10 @@ mod tests {
         assert!(text.contains("rstun_turn_tls_reload_total{result=\"ok\"} 1"));
         assert!(text.contains("rstun_turn_tls_reload_total{result=\"failed\"} 1"));
         assert!(text.contains("# TYPE rstun_turn_tls_cert_expires_seconds gauge"));
+        assert!(
+            !text.contains("rstun_stun_tls_"),
+            "TURN-only scope must not emit the STUN certificate families"
+        );
         let line = text
             .lines()
             .find(|line| line.starts_with("rstun_turn_tls_cert_expires_seconds "))
@@ -1731,6 +1850,68 @@ mod tests {
             .parse()
             .expect("numeric gauge");
         assert!((595..=600).contains(&value), "expected ~600, got {value}");
+    }
+
+    /// The standalone STUN safe-listener scope emits its own two families; the
+    /// counters/expiry are the same values; when both roles are configured both
+    /// families appear with identical numbers.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn stun_tls_reload_metrics_follow_the_configured_secure_scope() {
+        let context = Arc::new(ServerContext::default());
+
+        // STUN only.
+        let stats = Arc::new(ServerStats::default());
+        let secure = Arc::new(crate::SecureStats::default());
+        secure.count_reload_ok();
+        secure.count_reload_failure();
+        secure.set_not_after(Some(crate::unix_seconds_now() + 600));
+        secure.set_stun_scope();
+        stats.set_secure(secure);
+        let state = OpsState::new(Vec::new(), stats, context.clone());
+        let text = state.metrics();
+        assert!(text.contains("# TYPE rstun_stun_tls_reload_total counter"));
+        assert!(text.contains("rstun_stun_tls_reload_total{result=\"ok\"} 1"));
+        assert!(text.contains("rstun_stun_tls_reload_total{result=\"failed\"} 1"));
+        assert!(text.contains("# TYPE rstun_stun_tls_cert_expires_seconds gauge"));
+        let value: i64 = text
+            .lines()
+            .find(|line| line.starts_with("rstun_stun_tls_cert_expires_seconds "))
+            .expect("STUN expiry gauge line")
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .expect("numeric gauge");
+        assert!((595..=600).contains(&value), "expected ~600, got {value}");
+        assert!(
+            !text.contains("rstun_turn_tls_"),
+            "STUN-only scope must not emit the TURN certificate families"
+        );
+
+        // Both roles configured: both families, same numbers.
+        let stats = Arc::new(ServerStats::default());
+        let secure = Arc::new(crate::SecureStats::default());
+        secure.count_reload_ok();
+        secure.count_reload_failure();
+        secure.set_not_after(Some(crate::unix_seconds_now() + 600));
+        secure.set_turn_scope();
+        secure.set_stun_scope();
+        stats.set_secure(secure);
+        let state = OpsState::new(Vec::new(), stats, context);
+        let text = state.metrics();
+        for family in [
+            "rstun_turn_tls_reload_total",
+            "rstun_stun_tls_reload_total",
+            "rstun_turn_tls_cert_expires_seconds",
+            "rstun_stun_tls_cert_expires_seconds",
+        ] {
+            assert!(text.contains(family), "both scopes → {family} must appear");
+        }
+        assert!(text.contains("rstun_turn_tls_reload_total{result=\"ok\"} 1"));
+        assert!(text.contains("rstun_stun_tls_reload_total{result=\"ok\"} 1"));
+        assert!(text.contains("rstun_turn_tls_reload_total{result=\"failed\"} 1"));
+        assert!(text.contains("rstun_stun_tls_reload_total{result=\"failed\"} 1"));
     }
 
     // -- HTTP --------------------------------------------------------------

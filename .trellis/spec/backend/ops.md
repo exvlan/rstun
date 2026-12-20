@@ -6,6 +6,8 @@
 ## 1. Scope / Trigger
 
 - 修改 `src/ops.rs`、`main.rs` 的启动/退出路径、`contrib/**`；
+- 修改 `src/main.rs` 的安全监听启动/材料与 ALPN 配置（`--stun-tls-listen` / `--stun-dtls-listen` /
+  `--turn-tls-listen` / `--turn-dtls-listen`、`SharedMaterial`、`SecureStats`）；
 - 新增指标、端点、环境变量、drain 行为；
 - 任何会改变「不配 `--health-listen` 时字节/监听」的改动。
 - 说明：`rfc8489-auth-compliance` 未新增任何 CLI flag/env/指标/端点（`--auth-*` 与
@@ -25,7 +27,7 @@
 **名额在排空结束后才释放**：一条连接（无论 200 还是 503）都占用名额至多 `HTTP_DRAIN_TIMEOUT`（200ms）；
 客户端读到响应即关时排空立刻 EOF、成本≈0。设很小的上限时，吞吐 ≈ `cap / 200ms`（默认 64 ≈ 290 次/秒）|
 | 绑定失败 | **启动失败（exit 1）**；只有运行期 listener panic/abort 才让 `/healthz` 变 503 |
-| env | 每个 flag 都有 `RSTUN_<FLAG>`；CLI 优先（按 `value_source`）；**空字符串视为未设置**；非法值启动失败并指明来源（含 `RSTUN_FINGERPRINT` / `RSTUN_NO_SOFTWARE_ATTRIBUTE`）|
+| env | 每个 flag 都有 `RSTUN_<FLAG>`；CLI 优先（按 `value_source`）；**空字符串视为未设置**；非法值启动失败并指明来源（含 `RSTUN_FINGERPRINT` / `RSTUN_NO_SOFTWARE_ATTRIBUTE` / `RSTUN_STUN_TLS_LISTEN` / `RSTUN_STUN_DTLS_LISTEN`）|
 
 ## 3. Contracts
 
@@ -54,12 +56,20 @@
   `rstun_turn_tcp_connections{state=pending|bound}`（RFC 6062）、
   `rstun_turn_bytes_dropped_total{direction}` —— 最后一项是 T2 带宽配额丢包）；未开启时
   **省略**（不输出恒 0，避免误读「开着但空闲」）。
-- 证书热载指标**只在真的配了 `turns:`/DTLS 监听时**输出：
-  `rstun_turn_tls_reload_total{result=ok|failed}`（counter）、
-  `rstun_turn_tls_cert_expires_seconds`（gauge，当前 leaf 的 `notAfter − now`；负值=已过期，
-  `-1`=不可解析）。`--turn` 开但没有 secure 监听时这两个族同样省略。
-- T2 的 TLS/DTLS 握手失败**只进退出日志**（`handshake_failed`），不新增指标：`/metrics` 的
+- 证书热载指标按监听角色输出（两族共享同一组 counts 与到期值）：
+  - 配置了 **TURN 安全监听**（`--turn-tls-listen`/`--turn-dtls-listen`）→
+    `rstun_turn_tls_reload_total{result=ok|failed}`（counter）、
+    `rstun_turn_tls_cert_expires_seconds`（gauge，当前 leaf 的 `notAfter − now`；负值=已过期，
+    `-1`=不可解析）；
+  - 配置了 **独立 STUN 安全监听**（`--stun-tls-listen`/`--stun-dtls-listen`）→
+    `rstun_stun_tls_reload_total{result=ok|failed}`（counter）、
+    `rstun_stun_tls_cert_expires_seconds`（gauge，同口径）；
+  - 两者都配置时两族都输出且数值相同；默认无安全监听（或 `--turn` 开但没有 secure 监听）时
+    这些族全部省略；无 STUN 安全监听时不得出现 `rstun_stun_tls_*`，反之亦然。
+- T2 的 TLS/DTLS 握手失败**只进退出日志**（`handshake_failed`）/debug 日志，不新增指标：`/metrics` 的
   标签集合保持固定。TLS/DTLS 连接的请求计数沿用 `transport="tcp"`/`"udp"`。
+- `/healthz` 的 `listeners` 计数包含所有已启动监听：普通 UDP/TCP、TURN TLS/DTLS、独立 STUN
+  TLS/DTLS（`--stun-tls-listen`/`--stun-dtls-listen`）以及可选 `--health-listen` 之外的监听任务。
 
 ### drain
 
@@ -117,9 +127,13 @@ SIGTERM → 标记 draining（/healthz 503 draining）
 5. `RSTUN_LISTEN` 生效且被 `--listen` 覆盖；空值视为未设置；非法值失败并指明来源。
    响应开关映射：`RSTUN_FINGERPRINT` / `RSTUN_NO_SOFTWARE_ATTRIBUTE` 的 `1|true|yes|on` 生效、
    falsy 视为未给、CLI 优先。
+   独立 STUN 安全监听列表：`RSTUN_STUN_TLS_LISTEN` / `RSTUN_STUN_DTLS_LISTEN` 逗号分隔、
+   CLI 优先、空值忽略、非法值启动失败并指明变量名。
 6. drain：在途完成、超时仍 exit 0、二次 SIGTERM 立即退出、sweeper 不拖慢退出。
 7. 不配 `--health-listen`：与旧二进制逐字节一致（≥3 组）。
 8. 清单：`docker compose config`、`helm lint`、k8s YAML 解析。
+9. 证书指标作用域：无 secure 两族都不出现；仅 TURN 只出 `rstun_turn_tls_*`；仅 STUN 只出
+   `rstun_stun_tls_*`；两者都配两族都出且同计数/到期值。`/healthz` listeners 计数包含新监听。
 
 ## 7. Wrong vs Correct
 

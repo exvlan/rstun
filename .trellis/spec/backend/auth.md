@@ -133,11 +133,15 @@
     `base64_encode` 与 RFC 4648 向量一致。
 15. MI 后属性：伪造 `USERNAME`/`REALM`/`NONCE`/`PASSWORD-ALGORITHM`/`PASSWORD-ALGORITHMS` 在 MI
     之后无效；缺有效前缀返回 400 而非 401 重试循环；合法前缀 + MI 后垃圾仍 200 并签名。
-16. Binding over TLS/DTLS：TLS/DTLS 监听只随 `--turn` + full 构建 + 长期凭据存在；其上非 TURN 帧
-    走 `decide_guarded` 的 Binding 鉴权路径。真实 TLS（`tokio-rustls`）与 DTLS（`webrtc-dtls`，
-    一次性 ECDSA P-256 夹具）连接测试覆盖：匿名 → 401（REALM/NONCE/PASSWORD-ALGORITHMS），
-    长期凭据签名 → 200 + `XOR-MAPPED-ADDRESS` + 可验签 MI。不提供独立 STUN-over-TLS/DTLS
-    listener/ALPN（定位项）。
+16. Binding over TLS/DTLS：TURN 安全监听（`--turn-tls-listen`/`--turn-dtls-listen`，仍随 `--turn`
+    + full 构建 + 长期凭据）以及独立 STUN 安全监听（`--stun-tls-listen`/`--stun-dtls-listen`，
+    不需要 `--turn`/凭据）上的非 TURN 帧/STUN Binding 都走 `decide_guarded` 的 Binding 鉴权路径。
+    真实 TLS（`tokio-rustls`）与 DTLS（`webrtc-dtls`，一次性 ECDSA P-256 夹具）连接测试覆盖：
+    匿名 → 401（REALM/NONCE/PASSWORD-ALGORITHMS，或匿名 200 当不配凭据），长期凭据签名 →
+    200 + `XOR-MAPPED-ADDRESS` + 可验签 MI；TLS ALPN `stun.nat-discovery`（STUN 监听）/
+    `stun.turn`（TURN 监听）只标识监听角色、不改变鉴权语义；DTLS 不协商 ALPN 也不影响其鉴权。
+    测试名：`binding_over_tls_uses_the_stun_auth_path`、`binding_over_dtls_uses_the_stun_auth_path`、
+    `stun_over_tls_uses_the_shared_decision_path`、`stun_over_dtls_uses_the_stun_auth_path`。
 17. `stun-types` 互操作：legacy SHA1 + 显式 SHA256 协商各一条，响应可被第三方 `validate_integrity` 验签。
 
 ## 7. Wrong vs Correct

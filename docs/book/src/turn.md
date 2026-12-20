@@ -33,14 +33,14 @@ rstun server \
 | 响应属性 | 成功响应带 `SOFTWARE`（RFC 8656 §14.10 SHOULD），401/438 挑战不带；`ChannelBind` 隐式创建的 permission 与 `CreatePermission` 共用同一个上限 |
 | 数据面 | `Send` 仅在 permission 覆盖 peer 时转发（否则静默丢弃）；relay 收到 peer 数据时，命中 channel → `ChannelData`，否则 → `Data` indication；`ChannelData` 不解析 STUN；**UDP 上声明长度大于实际报文的 `ChannelData` 静默丢弃**（不转发截断内容）；TCP 客户端写队列有界（64 帧，溢出丢 relayed 数据）|
 | 其它 transport | `REQUESTED-TRANSPORT=6`（TCP allocation / RFC 6062）：**默认 `442`**；加 `--turn-tcp-relay` 后走下面的「RFC 6062」小节（出站 `Connect` + `ConnectionBind` 与被动 `ConnectionAttempt`）；`EVEN-PORT`（含 R=1 reservation token）支持；`REQUESTED-ADDRESS-FAMILY`（0x0017，§18.6）已解析：与 relay 地址族一致 → 正常分配（relay 族跟随客户端：IPv4 客户端 + IPv4、IPv6 客户端 + IPv6）；请求的族本端提供不了（如 IPv4 客户端请求 `0x02`）或族值非 `0x01`/`0x02` → **`440 Address Family not Supported`**；长度 ≠ 4 → `400`；**保留 24 位忽略**（非零不报错）；`Refresh` 上族不匹配 → **`443 Peer Address Family Mismatch`**（§8.2 MUST）、匹配 → 正常续期、长度 ≠ 4 → `400`；`RESERVATION-TOKEN` 与 `EVEN-PORT`/RAF 互斥 → **`400`**（§7.2 步骤 5 先于步骤 7，异族 token 也是 400）；`ADDITIONAL-ADDRESS-FAMILY`（0x8000，comprehension-optional）未实现 → 忽略（因此步骤 6 的「RAF+AAF → 400」不生效）；`DONT-FRAGMENT`（0x001A，§18.9）在 **Linux/macOS/iOS** 上真支持（`Allocate` 置 DF、长度 ≠ 0 → `400`、`setsockopt` 失败 → `500`；`Send` 带它而置不上 DF → **丢弃该 indication**，§11.2），其它平台（Windows/FreeBSD 等）仍按未知 comprehension-required → `420`（§7.2 步骤 4 允许）|
-| TLS（`--turn-tls-listen`）| **仅 full 构建**（`tls` feature；lean 给出该 flag 会拒绝启动并说明）。在 TCP 分帧之上套 TLS 1.2/1.3（`tokio-rustls`，ring provider）。`--tls-cert`/`--tls-key` 在**启动时**解析：路径不可读、证书/私钥不配对、给了监听却没给材料 → **启动失败**（绝不降级明文）。**运行期可热加载**：`SIGHUP`（unix）或两条路径的 `(mtime,len)` 变化（`--tls-cert-poll` 轮询，默认 30s、`0` = 只认 `SIGHUP`，Windows 唯一路径）会用**同一套校验**重新解析，成功后整体替换 `ServerConfig` —— 新连接用新证书，**已建立会话持有旧证书**（TLS 无重协商）；失败保留旧材料、`reload_total{result="failed"}` +1、`warn` 日志。握手 5s 超时、失败计数（退出日志 `handshake_failed`），日志不含证书内容。TLS 与明文**不共用端口** |
-| DTLS（`--turn-dtls-listen`）| **仅 full 构建**（`dtls` feature，含 `tls`）。DTLS 1.2（`webrtc-dtls`，纯 Rust）。**一个 datagram = 一个 STUN/TURN 消息或一个 `ChannelData`**（与 UDP 同构，无 4 字节对齐）；5 元组的 client transport 记为 `Dtls`；握手在每客户端独立任务里做（5s 超时），不阻塞 accept。私钥必须是 **PKCS#8** 且算法为 **ECDSA P-256 / Ed25519**（`webrtc-dtls` 的限制，启动时明确报错）。与 TLS 共用同一份材料与同一个替换槽位：热加载一次对两侧**同时**生效，新会话用新证书、已建立会话保持旧证书（DTLS 无重协商/会话恢复）|
+| TLS（`--turn-tls-listen`）| **仅 full 构建**（`tls` feature；lean 给出该 flag 会拒绝启动并说明）。在 TCP 分帧之上套 TLS 1.2/1.3（`tokio-rustls`，ring provider），通告 ALPN **`stun.turn`**（RFC 7443；匹配则协商、无 ALPN 仍兼容握手、仅不匹配则握手失败）。`--tls-cert`/`--tls-key` 在**启动时**解析：路径不可读、证书/私钥不配对、给了监听却没给材料 → **启动失败**（绝不降级明文）。**运行期可热加载**：`SIGHUP`（unix）或两条路径的 `(mtime,len)` 变化（`--tls-cert-poll` 轮询，默认 30s、`0` = 只认 `SIGHUP`，Windows 唯一路径）会用**同一套校验**重新解析，成功后整体替换 `ServerConfig` —— 新连接用新证书，**已建立会话持有旧证书**（TLS 无重协商）；失败保留旧材料、`reload_total{result="failed"}` +1、`warn` 日志。握手 5s 超时、失败计数（退出日志 `handshake_failed`），日志不含证书内容。TLS 与明文**不共用端口**；与独立 STUN TLS（`--stun-tls-listen`，ALPN `stun.nat-discovery`）共享同一材料与热载槽位但各自持有按角色配置的 `ServerConfig` |
+| DTLS（`--turn-dtls-listen`）| **仅 full 构建**（`dtls` feature，含 `tls`）。DTLS 1.2（`webrtc-dtls`，纯 Rust）。**一个 datagram = 一个 STUN/TURN 消息或一个 `ChannelData`**（与 UDP 同构，无 4 字节对齐）；5 元组的 client transport 记为 `Dtls`；握手在每客户端独立任务里做（5s 超时），不阻塞 accept。私钥必须是 **PKCS#8** 且算法为 **ECDSA P-256 / Ed25519**（`webrtc-dtls` 的限制，启动时明确报错）。**不协商 ALPN**：`webrtc-dtls 0.12` 不支持 ALPN 扩展协商，独立 STUN DTLS 与 TURN DTLS 保持专用端口；后续依赖升级支持后再补（不改上游）。与 TLS 共用同一份材料与同一个替换槽位：热加载一次对两侧**同时**生效，新会话用新证书、已建立会话保持旧证书（DTLS 无重协商/会话恢复）|
 | REST 临时凭据（`--rest-secret`）| coturn `use-auth-secret` 兼容：`username = <expiry-unix>:<label>`、`password = base64(HMAC-SHA1(secret, username))`（**标准 base64**，带 `=` 填充）。过期 → `401`（不是 438：nonce 仍有效，换凭据而不是换 nonce）；HMAC 不匹配 → `401`。**与长期凭据并存时 REST 优先**（用户名能解出时间戳即走 REST，不再查用户表）；`<expiry>:<label>` 的 label 可含 `:`（按**第一个** `:` 切分，coturn 同）|
 | 带宽配额（`--turn-bandwidth`）| 每 allocation 两个令牌桶（client→peer / peer→client），容量 = 1 秒的字节数，默认 **1 MiB/s**、`0` = 不限。超限**丢该包并计数**，allocation 与通话不受影响；与端口/分配配额独立 |
 | 观测（T2 增量）| `rstun_turn_bytes_dropped_total{direction=in\|out}`（带宽丢包字节）；退出日志另有 `handshake_failed`。T2 不新增其它指标，握手失败不进 `/metrics` 以免改变标签集合 |
 | 防回环 | 拒绝：`unspecified` / `multicast` / 本进程**监听地址** / 该 allocation 自己的 relay / **loopback peer**（仅当请求到达的 socket 本身绑定在回环地址时放行，供本地开发与 `-y` 矩阵）→ `403`。`--listen 0.0.0.0` 或公网监听下回环 peer 一律拒绝（否则「peer=127.0.0.1:<监听端口>」漏检）。同一进程内**其它 allocation 的 relay 地址允许** —— `turnutils_uclient -y` / 同 NAT WebRTC 的正常路径。**已知盲区**：宿主自身公网 IP 无法在不引入接口枚举依赖的情况下判定 |
 | 回收 | allocation 过期 / `LIFETIME=0` → abort relay 读任务 → 关闭 socket → 端口归还池；测试断言过期后 `ss -lun` 在 relay 段内无监听 |
-| 观测 | `/metrics`：`rstun_turn_allocations`（gauge）、`rstun_turn_bytes_total{direction=in\|out}`、`rstun_turn_allocations_total{result=created\|expired}`、`rstun_turn_rejected_total{reason=quota\|ports\|family\|loopback\|df\|tcp_connect\|tcp_bind\|tcp_send\|tcp_buffer\|tcp_quota}`、`rstun_turn_tcp_connections{state=pending\|bound}`（gauge）；配了 `turns:`/DTLS 时另有 `rstun_turn_tls_reload_total{result=ok\|failed}` 与 `rstun_turn_tls_cert_expires_seconds`（当前 leaf 的 `notAfter − now`；负值 = 已过期，`-1` = 无法解析）。退出日志打印同一组数字。**未开 `--turn` 时这些指标不出现**；没配 TLS/DTLS 监听时两个证书指标也不出现；`tcp_*` 在没开 `--turn-tcp-relay` 时恒为 0 |
+| 观测 | `/metrics`：`rstun_turn_allocations`（gauge）、`rstun_turn_bytes_total{direction=in\|out}`、`rstun_turn_allocations_total{result=created\|expired}`、`rstun_turn_rejected_total{reason=quota\|ports\|family\|loopback\|df\|tcp_connect\|tcp_bind\|tcp_send\|tcp_buffer\|tcp_quota}`、`rstun_turn_tcp_connections{state=pending\|bound}`（gauge）；配了 TURN 安全监听（`--turn-tls-listen`/`--turn-dtls-listen`）时另有 `rstun_turn_tls_reload_total{result=ok\|failed}` 与 `rstun_turn_tls_cert_expires_seconds`（当前 leaf 的 `notAfter − now`；负值 = 已过期，`-1` = 无法解析）；独立 STUN 安全监听（`--stun-tls-listen`/`--stun-dtls-listen`）则是 `rstun_stun_tls_reload_total{result=ok\|failed}` 与 `rstun_stun_tls_cert_expires_seconds`（同一计数/到期值；两种角色都配时两族都输出，只有 STUN 安全监听时不出 `rstun_turn_tls_*`，反之亦然）。退出日志打印同一组数字。**未开 `--turn` 时 TURN 指标不出现**；没配对应安全监听时证书指标也不出现；`tcp_*` 在没开 `--turn-tcp-relay` 时恒为 0 |
 | **RFC 6062（`--turn-tcp-relay`，默认关）** | `Allocate(REQUESTED-TRANSPORT=6)` 只在 **TCP/TLS 控制连接**上成功（UDP/DTLS → `400`），带 `DONT-FRAGMENT`/`EVEN-PORT`/`RESERVATION-TOKEN` → `400`；成功响应带 TCP `XOR-RELAYED-ADDRESS` + `XOR-MAPPED-ADDRESS` + `LIFETIME` + `SOFTWARE`，**不带 `CONNECTION-ID`**。`Connect` 从 relay 地址出站连 peer（超时 ≥30s，失败 `447`），成功回 `200` + `CONNECTION-ID`，**不带 `SOFTWARE`**（对齐 coturn）；重复 peer `446`，无 allocation/非 TCP allocation `437`，无 peer 地址 `400`，禁用地址 `403`，每 allocation 超过 16 条数据连接 `508`。`ConnectionBind` 在**新连接**上（必须是首个未成功的 TURN 请求）用同一凭据绑定，之后该连接是**裸字节**（不再解析 STUN）；错/过期/重复 ID → `400` 后关闭（coturn 只发 RST，本实现更规范）。**被动模式（§5.3）**：peer 主动连入 relay → accept，**无 permission 立即关闭且不发通知**；有 permission → 控制连接收 `ConnectionAttempt` indication（`CONNECTION-ID` + `XOR-PEER-ADDRESS` + `SOFTWARE`，无 `MESSAGE-INTEGRITY`/`FINGERPRINT`），客户端在新连接上 `ConnectionBind(该 id)` 即绑定；入站连接与出站共用同一张 `CONNECTION-ID` 表、同一 16 条上限（超限关连接 + `tcp_quota`）与 30s 未 bind 回收。`ChannelBind` → `400`；`Send`/`ChannelData` 丢弃并计 `tcp_send`（`ConnectionAttempt` 送不出去时也计该项）。预绑定 peer 数据最多缓冲 64 KiB（超限关连接 + `tcp_buffer`）；`LIFETIME=0`/过期关闭全部数据连接并停掉 accept 任务（**控制连接保留**，coturn 会一起关，记为有意差异）。`--turn-bandwidth` 不作用于 TCP allocation 的裸字节流（逐包丢弃会破坏字节流），只计 `rstun_turn_bytes_total` |
 
 部署注意：
@@ -59,42 +59,60 @@ rstun server \
   不要求回到签发挑战的那台。REST 临时凭据是**无状态**的：同一 `--rest-secret` 的实例都能校验，
   适合水平扩展。
 - **`turns:`/DTLS 端口与证书**：TLS/DTLS 监听**不占** relay 端口段，也不与 `--listen` 共用端口
-  （RFC 8656 允许独立端口；共用需 ALPN/嗅探，本实现不做）。防火墙要同时放行 TLS 的 **TCP** 与
-  DTLS 的 **UDP**；常见失败是「只放了 TCP 5349，DTLS 握手超时」。
+  （RFC 8656 允许独立端口；同端口明文/TLS 或 STUN/TURN 复用的嗅探本实现不做；ALPN 只标识监听
+  角色，独立 STUN TLS 与 TURN TLS 仍各用专用端口）。防火墙要同时放行 TLS 的 **TCP** 与
+  DTLS 的 **UDP**；常见失败是「只放了 TCP 5349，DTLS 握手超时」。建议独立 STUN TLS 用 TCP 5349、
+  STUN DTLS 用 UDP 5349（与 `turns:`/TURN DTLS 同理，可按部署自选端口）。
 - **`turns:`/DTLS 上的 STUN Binding 回退**：这两个监听只随 `--turn` + full 构建（`tls`/`dtls`）
   + 长期凭据存在；其上收到的**非 TURN 帧**（如 Binding Request）按 STUN Binding 路径处理
   （`decide_guarded`），因此同样受长期凭据约束：匿名 Binding 得 `401` 挑战（REALM/NONCE/
   PASSWORD-ALGORITHMS），带长期凭据签名的 Binding 得 `200` + `XOR-MAPPED-ADDRESS` + 可验签的
   单一完整性属性（legacy `MESSAGE-INTEGRITY` / 显式协商 `MESSAGE-INTEGRITY-SHA256`）。单测 `binding_over_tls_uses_the_stun_auth_path`（`tls` feature）与
   `binding_over_dtls_uses_the_stun_auth_path`（`dtls` feature）用真实 TLS/DTLS 连接覆盖这条路径。
-  **边界**：本服务不提供独立的 STUN-over-TLS/DTLS listener、不支持 ALPN 嗅探、`--listen` 明文
-  端口不接受 TLS/DTLS；加密 STUN 仅作为 TURN 监听的附带回退存在（独立 listener/ALPN 仍为 P2/P3
-  定位项）。TURN 方法本身仍走 TURN 状态机，`--fingerprint` / `--no-software-attribute` 不改变
+  TURN 方法本身仍走 TURN 状态机，`--fingerprint` / `--no-software-attribute` 不改变
   TURN 响应（TURN 成功响应仍带 `SOFTWARE`）。
-  **证书热加载**：保持 `--tls-cert`/`--tls-key` 路径不变，在原地覆盖文件后
+- **独立 STUN over TLS/DTLS（`--stun-tls-listen` / `--stun-dtls-listen`）**：不依赖 `--turn`/凭据
+  的独立加密 STUN 监听；只做 STUN Binding 决策（复用 `decide_guarded`，含鉴权/401/438、300、
+  FINGERPRINT/SOFTWARE 开关、限速/在途/5s 握手超时），不提供 TURN/ChannelData。TLS 使用 STUN
+  流分帧，DTLS 一 datagram 一条消息；ALPN 为 `stun.nat-discovery`（TURN TLS 为 `stun.turn`），
+  无 ALPN 兼容、仅不匹配失败。DTLS 因 `webrtc-dtls 0.12` 不支持 ALPN 保持专用端口。
+  `--stun-tls-listen` / `--stun-dtls-listen` 不纳入 TURN 集群端口集合/ownership（可与 `--cluster-listen` 共存，端口冲突由 bind
+  失败启动失败）。也见 [协议行为 · 独立 STUN TLS/DTLS](protocol.md#独立-stun-over-tls--dtls--stun-tls-listen----stun-dtls-listen)。
+  **边界**：不支持 ALPN 嗅探/同端口复用（明文/TLS、STUN/TURN 均按端口显式角色）；`--listen`
+  明文端口不接受 TLS/DTLS；RFC 5780 UDP 专用重定向（`CHANGE-REQUEST`/`RESPONSE-PORT`）不在新
+  监听扩展（TLS 沿用 TCP 忽略语义、DTLS 沿用 DTLS Binding 回退语义；`PADDING` 等通用属性照常）。
+- **防火墙与端口建议**：独立 STUN TLS 推荐放行 **TCP 5349**（`--stun-tls-listen`），独立 STUN
+  DTLS 推荐放行 **UDP 5349**（`--stun-dtls-listen`），`turns:`/TURN DTLS 同理（TCP/UDP 5349 或
+  自选端口）；`--listen` 明文 UDP/TCP 仍按 3478 放行。常见失败是「只放了 TCP 5349」。
+- **证书热加载**：保持 `--tls-cert`/`--tls-key` 路径不变，在原地覆盖文件后
   `kill -HUP <pid>`（Linux/macOS）即可，**不用重启**；不想发信号或 Windows 上则依赖
   **文件轮询**（比对 `(mtime,len)`，最坏一个轮询间隔 + 一次握手生效）。轮询间隔用
   `--tls-cert-poll <秒>` 调（默认 **30**）；`--tls-cert-poll 0` = **关掉轮询、只认 `SIGHUP`**
   —— 只用信号轮换的部署（例如侧车写完两张文件再发信号）可以借此避免「先写 cert 后写 key」
   窗口里的一次 `reload_total{result="failed"}` 噪音。Windows 没有 `SIGHUP`，轮询是唯一触发，
-  所以在那里 `0` 会在启动时被**拒绝**。该 flag 与 `--tls-cert`/`--tls-key` 同组：给了它却
-  没有 `--turn-tls-listen`/`--turn-dtls-listen` → 启动失败（避免「设了但从不生效」）。
+  所以在那里 `0` 会在启动时被**拒绝**。该 flag 与 `--tls-cert`/`--tls-key` 同组，现在覆盖四类
+  安全监听（`--turn-tls-listen` / `--turn-dtls-listen` / `--stun-tls-listen` /
+  `--stun-dtls-listen`）：给了它却没有任何安全监听 → 启动失败（避免「设了但从不生效」）。
   校验规则与启动时**完全相同**：
-  不配对 / RSA 以外的 DTLS 限制 / 非 PKCS#8 / 截断 / 空文件都会被拒绝，**旧材料继续服务**，
-  `rstun_turn_tls_reload_total{result="failed"}` +1 并打 `warn` 日志（不含私钥）。
+  不配对 / DTLS 算法限制 / 非 PKCS#8 / 截断 / 空文件都会被拒绝，**旧材料继续服务**，
+  `reload_total{result="failed"}` +1 并打 `warn` 日志（不含私钥）；TURN 安全监听计
+  `rstun_turn_tls_*`，STUN 安全监听计 `rstun_stun_tls_*`（共享同一计数与到期值）。
   先写证书再写私钥的中间态会因 1s 重试被跳过。生效范围：**新连接/新 DTLS 会话**用新证书，
-  已建立的会话保持旧证书（TLS 1.2/1.3 与 DTLS 均无重协商）。本实现**未启用** TLS 会话恢复
+  已建立的会话保持旧证书（TLS 1.2/1.3 与 DTLS 均无重协商），对 TURN 与独立 STUN 监听一视同仁。
+  本实现**未启用** TLS 会话恢复
   （rustls 默认：无 `ServerSessionStorage`、不发 TLS 1.3 ticket），重载不改变这一点；若将来
   开启，整体替换 `ServerConfig` 才会清空 1.2 缓存与 1.3 ticket key。
   轮询只看 `(mtime,len)`：若覆盖时文件大小与 mtime 都没变（例如 `cp -p`/保留时间戳），轮询
   不会感知 —— 此时用 `kill -HUP <pid>` 强制重载。
-  到期时间看 `rstun_turn_tls_cert_expires_seconds`（秒，`openssl x509 -enddate` 同值）。
+  到期时间看 `rstun_turn_tls_cert_expires_seconds` / `rstun_stun_tls_cert_expires_seconds`
+  （秒，`openssl x509 -enddate` 同值）。
   **`SIGHUP` 是稳定接口**：用 `--tls-cert-poll 0` 的部署（写文件 + 主动发信号）完全依赖它；
   任何移除/改名/语义变化都按**破坏性变更**处理（CHANGELOG + 发版前通知）。
   没有 `--health-listen` 时**没有任何 `/metrics`**（TURN 指标族同样不可见），轮换的唯一证据是
-  日志行 `TURN TLS certificate reloaded cert=…` 加上「进程未重启」（`StartedAt`/`RestartCount`）；
+  日志行 `TLS certificate reloaded cert=…` 加上「进程未重启」（`StartedAt`/`RestartCount`）；
   要用指标核对或告警，请配 `--health-listen`（内网地址）。
-  DTLS 私钥必须是 PKCS#8（`openssl genpkey`），证书算法 ECDSA P-256 或 Ed25519；自签证书在浏览器
+  DTLS 私钥必须是 PKCS#8（`openssl genpkey`），证书算法 ECDSA P-256 或 Ed25519（仅当启动配置了
+  任一 DTLS 监听时检查）；自签证书在浏览器
   里需要手动信任（`chrome://flags` 或导入系统信任库），否则 `turns:` 会在 ICE 阶段直接失败。
 - **REST 时钟**：`username` 里的过期时间是**服务器本地时钟**（unix 秒）。过期判定严格
   （`now >= expiry` 即拒绝），部署前请确认 NTP：客户端与服务器的偏差会直接变成「凭据提前/延后失效」。

@@ -11,8 +11,11 @@
 
 独立 STUN/TURN 服务器：RFC 5389 Binding，加可选的 RFC 5780 NAT 行为发现，以及
 可选的 RFC 8656 中继（`--turn`，强制长期凭据；UDP / TCP / `turns:`(TLS) / DTLS）。
+也支持**独立 STUN over TLS/DTLS** 监听（`--stun-tls-listen` / `--stun-dtls-listen`，
+无需 `--turn` 或凭据；TLS 按 RFC 7443 通告 ALPN `stun.nat-discovery`，TURN TLS 通告
+`stun.turn`；无 ALPN 仍兼容握手；DTLS 不协商 ALPN）。
 一个 crate、一个二进制、一个镜像，`cargo install` 就能跑，不依赖任何宿主项目。
-两种构建：**lean**（默认，STUN + TURN UDP/TCP + REST + 带宽）与 **full**（再加 `turns:` 与 DTLS）。
+两种构建：**lean**（默认，STUN + TURN UDP/TCP + REST + 带宽）与 **full**（再加 `turns:`/独立 STUN over TLS 与 DTLS）。
 
 **范围声明（先读）**：本服务只做**小规模**的 STUN/TURN —— RFC 5389 Binding
 （+ 可选的 RFC 5780 NAT 行为发现）+ **可选的**鉴权（RFC 5389 §10 短期/长期凭据 +
@@ -87,18 +90,35 @@ cargo build --release --features full    # full：再加 turns:(TLS) 与 DTLS 1.
 `--features tls` / `--features dtls` 是细分开关（`dtls` 会带上 `tls`，两者共用证书解析）。
 两种构建的 `--version` 相同（一个 release 一个版本号），区分靠启动日志的
 `features="lean"` / `features="tls,dtls"` 字段。
-**不带 feature 时**给 `--turn-tls-listen` / `--turn-dtls-listen` 会明确拒绝启动：
+**不带 feature 时**给 `--turn-tls-listen` / `--turn-dtls-listen` / `--stun-tls-listen` /
+`--stun-dtls-listen` 会明确拒绝启动：
 
 ```
-ERROR rstun: invalid TURN configuration --turn-tls-listen / --tls-cert / --tls-key / --tls-cert-poll
-need a build with the `tls` feature (cargo build --features tls,dtls)
+ERROR rstun: invalid TLS configuration --stun-tls-listen / --turn-tls-listen / --tls-cert /
+--tls-key / --tls-cert-poll need a build with the `tls` feature (cargo build --features tls,dtls)
 ```
+
+独立 STUN over TLS/DTLS 不需要 `--turn` 或鉴权，也不需要打开 TURN；四类安全监听
+（TURN/STUN × TLS/DTLS）共享 `--tls-cert` + `--tls-key` 材料与 `--tls-cert-poll` 热加载：
+
+```bash
+# full 构建：独立 STUN over TLS（TCP 5349，ALPN stun.nat-discovery）与 DTLS（UDP 5349）
+rstun server --listen 0.0.0.0:3478 \
+  --stun-tls-listen 0.0.0.0:5349 --stun-dtls-listen 0.0.0.0:5349 \
+  --tls-cert /etc/rstun/cert.pem --tls-key /etc/rstun/key.pem
+```
+
+TLS 客户端带匹配 ALPN 时协商成功（STUN/TURN 分别 `stun.nat-discovery` / `stun.turn`），
+**不带 ALPN 仍兼容**（`openssl s_client` 直接可连），仅带不匹配 ALPN 时握手失败。
+DTLS 不协商 ALPN（`webrtc-dtls 0.12` 无该 API，保持专用端口）。独立 STUN 监听只处理
+STUN Binding 决策（无 TURN/ChannelData），并参与 `/healthz` 的 listener 计数。
 
 证书轮换**不用重启**：把 `--tls-cert`/`--tls-key` 原地覆盖成新文件，然后
 `kill -HUP <pid>`（Linux/macOS，新连接立即生效）。Windows 或不想发信号时，文件轮询会
 自动发现 `(mtime,len)` 变化（默认 30 秒一次，`--tls-cert-poll <秒>` 可调；`--tls-cert-poll 0`
 = 关掉轮询、只认 `SIGHUP`，Windows 上该值会被拒绝）。坏材料（不配对/RSA 非 DTLS/非 PKCS#8/
-截断）会被拒绝并保留旧证书，计数见 `rstun_turn_tls_reload_total{result="failed"}`。
+截断）会被拒绝并保留旧证书，TURN 安全监听计数见 `rstun_turn_tls_reload_total{result="failed"}`，
+STUN 安全监听计数见 `rstun_stun_tls_reload_total{result="failed"}`。
 
 安装（`cargo install` 装的是 **lean**；要 `turns:`/DTLS 请 `--features full`）：
 ```bash
@@ -266,8 +286,10 @@ curl -s http://127.0.0.1:9100/metrics | grep -E '^# TYPE|^rstun_requests_total'
 | `rstun_turn_allocations_total` | counter | `result=created/expired`；仅 `--turn` |
 | `rstun_turn_rejected_total` | counter | `reason=quota/ports/family/loopback/df/tcp_connect/tcp_bind/tcp_send/tcp_buffer/tcp_quota`；仅 `--turn` |
 | `rstun_turn_tcp_connections` | gauge | RFC 6062 数据连接数，`state=pending/bound`；仅 `--turn` |
-| `rstun_turn_tls_reload_total` | counter | `result=ok/failed`；仅配了 `turns:`/DTLS 监听 |
-| `rstun_turn_tls_cert_expires_seconds` | gauge | 当前 leaf 的 `notAfter − now`（秒；负=已过期，`-1`=不可解析）；仅配了 `turns:`/DTLS |
+| `rstun_turn_tls_reload_total` | counter | `result=ok/failed`；仅配了 TURN 安全监听（`--turn-tls-listen`/`--turn-dtls-listen`）|
+| `rstun_turn_tls_cert_expires_seconds` | gauge | 当前 leaf 的 `notAfter − now`（秒；负=已过期，`-1`=不可解析）；仅配了 TURN 安全监听 |
+| `rstun_stun_tls_reload_total` | counter | `result=ok/failed`；仅配了独立 STUN 安全监听（`--stun-tls-listen`/`--stun-dtls-listen`）；与 TURN 族共享同一计数 |
+| `rstun_stun_tls_cert_expires_seconds` | gauge | 当前 leaf 的 `notAfter − now`（秒；负=已过期，`-1`=不可解析）；仅配了 STUN 安全监听；与 TURN 族共享同一到期值 |
 | `rstun_ops_rejected_total` | counter | —（运维端点因 `--health-max-connections` 拒绝的连接）|
 | `rstun_build_info` | gauge = 1 | `version`（编译期常量）|
 | `rstun_start_time_seconds` / `rstun_uptime_seconds` | gauge | — |
@@ -283,7 +305,9 @@ curl -s http://127.0.0.1:9100/metrics | grep -E '^# TYPE|^rstun_requests_total'
   未变，见 `.trellis/spec/backend/abuse-guard.md` §4）。
 - **TURN 指标只在 `--turn` 时出现**：未开启时 `rstun_turn_*` 四条指标**不输出**
   （而不是恒为 0 —— 0 会被读成「TURN 开着但空闲」）；开启后与退出日志的
-  `rstun: TURN counters` 同源（同一组原子计数）。
+  `rstun: TURN counters` 同源（同一组原子计数）。证书指标按监听角色输出：配置了 TURN 安全监听
+  才有 `rstun_turn_tls_*`，配置了独立 STUN 安全监听才有 `rstun_stun_tls_*`（两者都配时两族都
+  输出同一计数/到期值；默认无安全监听时都不出现）。
 - 安全：端点只做 `GET`/`HEAD`、一个连接只答一个请求（无 keep-alive）、**整条连接 2 秒总时限**、
   请求头（含终止空行）上限 **8192 字节**、并发连接上限（`--health-max-connections`）、不读 body；
   响应里没有路径、配置值或证书信息。**默认示例都绑 127.0.0.1**，
@@ -301,6 +325,7 @@ RSTUN_LISTEN=0.0.0.0:3478 RSTUN_TCP=1 RSTUN_REALM=example.org \
 
 - 列表型用逗号：`RSTUN_LISTEN="10.0.0.5:3478,10.0.0.6:3478"`、`RSTUN_DENY="10.0.0.0/8,192.168.0.0/16"`。
   **列表不合并**：命令行给了 `--listen` 就以命令行为准，`RSTUN_LISTEN` 整条被忽略。
+  独立 STUN 安全监听同样映射：`RSTUN_STUN_TLS_LISTEN` / `RSTUN_STUN_DTLS_LISTEN`。
 - 开关型：`1/true/yes/on` 为开，`0/false/no/off`（含空串）为关。
 - **空字符串 = 未设置**：compose 里 `${RSTUN_REALM:-}` 这种写法会把变量留成空串，它不会被当成
   「显式空值」而启动失败（`--realm ""` 那种显式空值仍由 flag 校验拒绝）。
@@ -470,8 +495,9 @@ full = ["tls", "dtls"]
 
 - **lean 构建里没有 TLS/DTLS 代码**（`#[cfg(feature = ...)]`），也不链接那 5 个 crate 与
   它们带来的 ~159 个传递 crate（65 → 224）。`--turn-tls-listen` / `--turn-dtls-listen` /
-  `--tls-cert` / `--tls-key` / `--tls-cert-poll` **仍然出现在 `--help`**（帮助文本不随构建
-  变化），但给了就 **拒绝启动**并说明缺哪个 feature。
+  `--stun-tls-listen` / `--stun-dtls-listen` / `--tls-cert` / `--tls-key` / `--tls-cert-poll`
+  **仍然出现在 `--help`**（帮助文本不随构建
+  变化），但给了就 **拒绝启动**并说明缺哪个 feature（含 `--features tls,dtls` 提示）。
 - `--rest-secret` 与 `--turn-bandwidth` **不 gate**：它们与传输无关，lean 构建的
   UDP/TCP TURN 一样能用。
 - `webrtc-util` 是 `webrtc-dtls` 已有的同版本依赖，只是从传递依赖提升为直接依赖
@@ -493,8 +519,8 @@ full = ["tls", "dtls"]
 
 | 公告 | crate | 来源 | 处置 |
 | --- | --- | --- | --- |
-| `RUSTSEC-2026-0387`（常量时间实现存在时序差异）| `crypto-bigint 0.5.5` | `webrtc-dtls → p256/p384 → elliptic-curve 0.13` | **允许清单**（`.cargo/audit.toml`）：修复版本 `crypto-bigint >=0.7.6` 与 `elliptic-curve 0.13` 不兼容，只能等上游。默认 lean 构建**不含**该依赖；full 构建里只有显式启用 `--turn-dtls-listen` 才执行到该代码。每次发版前复查 |
-| `RUSTSEC-2026-0620`（AVX-512 后端的标量乘算术缺陷）| `curve25519-dalek 4.1.3` | `webrtc-dtls → x25519-dalek 2 → curve25519-dalek 4` | **允许清单**（`.cargo/audit.toml`）：公告写明 x-only 乘法不受影响；AVX-512 后端需 nightly + `avx512ifma`/`avx512vl`，本仓钉 stable 1.95；默认 lean 构建**不含**该依赖；full 构建里只有显式启用 `--turn-dtls-listen` 才可达；上游修复版 `>=5.1.0` 与 `x25519-dalek ^2` 不兼容。每次发版前复查 |
+| `RUSTSEC-2026-0387`（常量时间实现存在时序差异）| `crypto-bigint 0.5.5` | `webrtc-dtls → p256/p384 → elliptic-curve 0.13` | **允许清单**（`.cargo/audit.toml`）：修复版本 `crypto-bigint >=0.7.6` 与 `elliptic-curve 0.13` 不兼容，只能等上游。默认 lean 构建**不含**该依赖；full 构建里只有显式启用 `--turn-dtls-listen` 或 `--stun-dtls-listen` 才执行到该代码。每次发版前复查 |
+| `RUSTSEC-2026-0620`（AVX-512 后端的标量乘算术缺陷）| `curve25519-dalek 4.1.3` | `webrtc-dtls → x25519-dalek 2 → curve25519-dalek 4` | **允许清单**（`.cargo/audit.toml`）：公告写明 x-only 乘法不受影响；AVX-512 后端需 nightly + `avx512ifma`/`avx512vl`，本仓钉 stable 1.95；默认 lean 构建**不含**该依赖；full 构建里只有显式启用 `--turn-dtls-listen` 或 `--stun-dtls-listen` 才可达；上游修复版 `>=5.1.0` 与 `x25519-dalek ^2` 不兼容。每次发版前复查 |
 | `RUSTSEC-2025-0141`（unmaintained）| `bincode 1.3.3` | `webrtc-dtls` | 只用于 DTLS 内部握手状态序列化（warning） |
 | `RUSTSEC-2026-0441`（unmaintained）| `pin-utils 0.1.1` | `webrtc-dtls` 传递依赖 | 无运行期影响（warning） |
 | `RUSTSEC-2025-0134`（unmaintained）| `rustls-pemfile 2.2.0` | 本仓直接依赖（仅 `tls` feature） | 只做 PEM 解析；替代品尚不稳定（warning） |
@@ -526,10 +552,10 @@ OpenSSL/libssl-dev）。引入它们的原因：鉴权要 HMAC-SHA1、HMAC-SHA25
 ## 测试
 
 ```bash
-cargo test                        # lean（默认）：383 个单测
-cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：394 个
-# lean：3 crc32 + 38 protocol + 12 rfc5780 + 28 auth + 27 limit + 35 ops + 70 turn + 40 cluster + 5 cluster_config + 117 服务测试 + 8 interop
-# full：服务测试 117→127（+TLS/DTLS/证书用例；含 Binding over TLS/DTLS 回退测试、少 2 个 lean-only 拒绝用例）、ops 35→36（+1 个证书用例），共 394
+cargo test                        # lean（默认）：385 个单测
+cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：405 个
+# lean：3 crc32 + 38 protocol + 12 rfc5780 + 28 auth + 27 limit + 36 ops + 70 turn + 40 cluster + 5 cluster_config + 118 服务测试 + 8 interop
+# full：服务测试 118→136（+20 个 TLS/DTLS/材料用例，−2 个 lean-only 拒绝用例）+ ops 36→38（+2 个证书作用域用例），共 405
 ```
 
 覆盖：
@@ -608,6 +634,15 @@ cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验�
 - **Binding over TLS/DTLS（full）**：真实 `tokio-rustls` / `webrtc-dtls` 连接 -> `--turn` TLS/DTLS
   监听上的非 TURN Binding 帧落到 `decide_guarded`：匿名得到 401 挑战（REALM/NONCE/
   PASSWORD-ALGORITHMS），长期凭据签名得到 200 + `XOR-MAPPED-ADDRESS` + 可验签 `MESSAGE-INTEGRITY`。
+- **独立 STUN over TLS/DTLS 与 ALPN（full）**：新 flag/共享校验（无需 `--turn`、half cert/key、
+  无安全监听给 cert/poll、lean 拒绝含 feature 与 `--features tls,dtls`、TURN 专属仍要求 `--turn`、
+  `RSTUN_STUN_TLS_LISTEN`/`RSTUN_STUN_DTLS_LISTEN` 映射/CLI 优先/空值/非法值）；真实 TLS：
+  匿名 Binding 200 + `XOR-MAPPED-ADDRESS`、ALPN `stun.nat-discovery` 协商/无 ALPN 兼容/仅不匹配
+  失败、鉴权 401→签名 200、`--fingerprint`/`--no-software-attribute`、TURN Allocate 400；TURN TLS
+  以 `stun.turn` 协商且不误接受 `stun.nat-discovery`；真实 DTLS：匿名 Binding 200、401→200、
+  TURN 400、在途满时拒绝握手前计数；`SharedMaterial` 双角色配置一次热载 swap（失败保留旧材料、STUN 读 `tls_stun`）、
+  仅 `--stun-tls-listen` 真实 `run` 的 `/metrics` 只输出 STUN 证书族且轮询热载可观察、
+  设置作用域证书指标（STUN/TURN/两者/默认）与 `/healthz` listener 计数包含新监听。
 - **抗滥用（`limit`）**：令牌桶速率/突发边界、空闲超 TTL 重置、**时钟回退不多发令牌**、
   条目上限与「回收到最久未用」、64 分片分散、CIDR 最长前缀 + deny 赢平局 + IPv6 +
   v4-mapped 归一化、`--allow` 只跳过每源桶（全局限速/在途上限不跳过）、

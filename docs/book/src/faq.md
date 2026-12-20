@@ -38,22 +38,42 @@ CI、镜像、包管理器自检一律用 `rstun --version`。
 ## lean 与 full 怎么选？
 
 - **lean**（`cargo build`、`cargo install rstun`、brew、deb）：STUN + TURN(UDP/TCP) + REST + 带宽。
-- **full**（`--features full`、Release 的 `rstun-full-*`、镜像）：再加 `turns:`(TLS) 与 DTLS 1.2。
+- **full**（`--features full`、Release 的 `rstun-full-*`、镜像）：再加 `turns:`/独立 STUN over
+  TLS 与 DTLS 1.2。
 
 同一版本的两种构建 `--version` 相同，区分看启动日志的 `features="lean"` / `features="tls,dtls"`。
-lean 上给 `--turn-tls-listen` 会**明确拒绝启动**并提示 feature 名。
+lean 上给 `--turn-tls-listen`/`--stun-tls-listen` 会**明确拒绝启动**并提示 feature 名与
+`--features tls,dtls`；`dtls` feature 缺失时给任一 DTLS 监听同理。
 
 ## TLS/DTLS 用哪种证书？
 
-TLS（`--turn-tls-listen`）接受常规 RSA / ECDSA 证书；**DTLS 的私钥必须是 PKCS#8 且算法为
-ECDSA P-256 或 Ed25519**（`webrtc-dtls` 的限制）。只开 TLS 时 RSA 证书必须被接受
-（Let's Encrypt 的默认形态）。材料在**启动时**解析，坏证书/坏密钥对直接 exit 1，绝不降级明文。
+TLS（`--turn-tls-listen` / `--stun-tls-listen`）接受常规 RSA / ECDSA 证书；**DTLS 的私钥必须是
+PKCS#8 且算法为 ECDSA P-256 或 Ed25519**（`webrtc-dtls` 的限制），且该规则只在本次启动配置了
+**任一 DTLS 监听**（`--turn-dtls-listen` 或 `--stun-dtls-listen`）时才应用 —— 只开 TLS 时 RSA
+证书必须被接受（Let's Encrypt 的默认形态）。四类安全监听共享 `--tls-cert`/`--tls-key` 成对材料
+与 `--tls-cert-poll` 热加载；材料在**启动时**解析，坏证书/坏密钥对直接 exit 1，绝不降级明文。
 
 ## TURN 能通但中继数据收不到？
 
 relay 端口段要放行 **UDP 双向**（与 coturn 同理），并避开 `net.ipv4.ip_local_port_range`
-的重叠区间。TLS 要放行 TCP、DTLS 要放行 UDP —— 常见失败是「只放了 TCP 5349」。
-见 [TURN 部署注意](turn.md)。
+的重叠区间。TLS 要放行 TCP、DTLS 要放行 UDP —— 常见失败是「只放了 TCP 5349」。独立 STUN TLS
+建议放行 **TCP 5349**、独立 STUN DTLS 建议放行 **UDP 5349**（见 [TURN 部署注意](turn.md) 与
+[协议行为](protocol.md)）。
+
+## 独立 STUN over TLS/DTLS 怎么开？ALPN 怎么协商？
+
+```bash
+rstun server --listen 0.0.0.0:3478 \
+  --stun-tls-listen 0.0.0.0:5349 --stun-dtls-listen 0.0.0.0:5349 \
+  --tls-cert /etc/rstun/cert.pem --tls-key /etc/rstun/key.pem
+```
+
+不需要 `--turn` 或鉴权（配置凭据时同样走 401/438 鉴权）。TLS 监听通告 ALPN `stun.nat-discovery`
+（TURN TLS 是 `stun.turn`）：客户端提供匹配 ALPN 会协商成功，**不提供 ALPN 仍兼容**
+（`openssl s_client` 直接能连），仅提供不匹配 ALPN 时握手失败。**DTLS 不协商 ALPN**：
+`webrtc-dtls 0.12` 没有 ALPN 扩展 API，STUN DTLS 与 TURN DTLS 保持专用端口（不支持同端口嗅探）；
+后续依赖升级支持后再补。独立 STUN DTLS 仍可用 401/200 鉴权、匿名 Binding 与 `--fingerprint` /
+`--no-software-attribute`，只是不协商 ALPN。详见 [协议行为](protocol.md) 与 [TURN](turn.md)。
 
 ## `docker pull` 401？
 

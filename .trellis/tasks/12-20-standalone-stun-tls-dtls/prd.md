@@ -77,25 +77,25 @@ FINGERPRINT/SOFTWARE 开关与证书热加载；并按 RFC 7443 在 TLS 监听�
 
 ## Acceptance Criteria
 
-- [ ] `--stun-tls-listen` 与 `--stun-dtls-listen` 无需 `--turn`/鉴权即可启动并真实服务 Binding；
+- [x] `--stun-tls-listen` 与 `--stun-dtls-listen` 无需 `--turn`/鉴权即可启动并真实服务 Binding；
       lean 构建给任一 flag 启动失败并含对应 feature 与 `--features tls,dtls` 提示；half cert/key、
       无安全监听给 cert/key/`--tls-cert-poll` 均启动失败且文案指向四类监听；`--turn-tls-listen`/
       `--turn-dtls-listen` 仍要求 `--turn`；env `RSTUN_STUN_TLS_LISTEN`/`RSTUN_STUN_DTLS_LISTEN`
       映射/CLI 优先/空值/非法值测试通过。
-- [ ] 真实 TLS 连接测试：匿名 Binding 200 + `XOR-MAPPED-ADDRESS`（无 `--turn`）；ALPN 客户端
+- [x] 真实 TLS 连接测试：匿名 Binding 200 + `XOR-MAPPED-ADDRESS`（无 `--turn`）；ALPN 客户端
       `stun.nat-discovery` 协商成功，无 ALPN 兼容成功，仅不匹配 ALPN（如 `stun.turn`）握手失败；
       TURN TLS 监听以 `stun.turn` 协商成功且不误接受 `stun.nat-discovery`；带鉴权/`--fingerprint`/
       `--no-software-attribute` 的经 TLS Binding 行为与明文路径一致。
-- [ ] 真实 DTLS 连接测试：匿名 Binding 200 + `XOR-MAPPED-ADDRESS`；可选带长期/短期凭据走
+- [x] 真实 DTLS 连接测试：匿名 Binding 200 + `XOR-MAPPED-ADDRESS`；可选带长期/短期凭据走
       401/200；`--turn` 未开启时该监听不处理 TURN；DTLS 材料/握手超时/在途拒绝语义与现有
       安全监听一致；文档明确 DTLS 不协商 ALPN 的上游限制。
-- [ ] 证书热加载对新监听生效（SIGHUP/轮询触发、新材料用于新连接、失败保留旧材料），且只配置
+- [x] 证书热加载对新监听生效（SIGHUP/轮询触发、新材料用于新连接、失败保留旧材料），且只配置
       STUN 安全监听时 reloader/热载指标/到期指标正常出现；TURN 安全监听指标只在 TURN 安全监听时
       出现；`/healthz` listeners 计数包含新监听；默认无新 flag 时行为/字节/指标不变。
-- [ ] 文档/规格/README/check-docs 全绿并记录新 flags、env、ALPN 标识与限制、DTLS ALPN 边界、
+- [x] 文档/规格/README/check-docs 全绿并记录新 flags、env、ALPN 标识与限制、DTLS ALPN 边界、
       证书/材料/热载、端口/防火墙建议（TLS TCP 5349 建议、DTLS UDP 5349 建议）与既有差异；
       测试计数按实际同步。
-- [ ] 门禁全绿：`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、
+- [x] 门禁全绿：`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、
       `cargo test`、`cargo test --all-features`、`bash script/ci/check-docs.sh --no-build`、
       `git diff --check`；按需运行 `rstun-interop.sh probe/auth`、`rstun-abuse.sh --no-build`、
       TURN lab（`rstun-turn.sh --tls/--dtls` 相关项）确认无回归；冷复核通过后提交推送并归档。

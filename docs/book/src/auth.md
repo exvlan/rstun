@@ -140,3 +140,13 @@ TURN 复用同一套长期凭据，另有 `--rest-secret`（见 [TURN](turn.md)�
   请求得到**签名**的 300；未配置鉴权时启动失败（先于端口绑定校验）。显式
   `--alternate-allow-anonymous` 保留鉴权前匿名未签名 300 的旧行为（登记为与 RFC 5389 §15.6 /
   RFC 8489 §14.8 MUST 冲突的已知偏离）。
+- **安全监听上的 Binding（TLS/DTLS）**：鉴权逻辑与传输无关。独立 STUN 监听
+  （`--stun-tls-listen` / `--stun-dtls-listen`，不需要 `--turn` 或凭据）与 TURN 安全监听上的
+  Binding 回退都走 `decide_guarded`：配置凭据后同样经受 401 挑战 → 签名 200 / 438 / bid-down
+  400；不配凭据时匿名 Binding 直接 200。TLS/DTLS 的 ALPN（`stun.nat-discovery` / `stun.turn`）
+  只表示监听角色，**不改变**鉴权语义；DTLS 不协商 ALPN 也不影响其上的 Binding 鉴权。
+  `--fingerprint` / `--no-software-attribute` 组合在 TLS/DTLS 上同样生效（`decide_guarded` 统一
+  finalize）；TURN 成功响应仍不受 `--no-software-attribute`/`--fingerprint` 影响。
+  真实连接测试：`binding_over_tls_uses_the_stun_auth_path`、
+  `binding_over_dtls_uses_the_stun_auth_path`、`stun_over_tls_uses_the_shared_decision_path`、
+  `stun_over_dtls_uses_the_stun_auth_path`。
