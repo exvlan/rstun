@@ -23,7 +23,10 @@
 | PADDING 预留 | `binding_success_response_reserved(response, reserve)` 为之后追加的**单一**完整性属性（`MI` 24B 或 `MI-SHA256` 36B）+ 响应 `FINGERPRINT` 预留字节并 clamp `PADDING`；`decide` 成功路径按已认证 `Identity.integrity` 精确预留，`reflect_guard` 用 `Auth::response_integrity_overhead` 取保守上界（畸形/篡改 `PASSWORD-*` 实际 bid-down 400 不签名，可高估但不可低估）。默认 `reserve=0` 保持字节冻结 |
 | `server_error_for(&io::Error)` | `ConnectionRefused / NetworkUnreachable / AddrNotAvailable → None`；其余（含 `InvalidInput`/EINVAL）→ `500` |
 | `alternate_server_response` | `300 Try Alternate` + `ALTERNATE-SERVER`（`0 | family | port | address`）；IPv4 56B / IPv6 68B；严格模式再经 `seal_answer` 按单一完整性属性规则签名（legacy 无 `PASSWORD-*` → `MI`，显式合法协商 → `MI-SHA256`） |
-| 开关 | `--check-fingerprint`（默认关，校验请求）、`--fingerprint`（默认关，输出响应指纹）、`--fingerprint-action answer|drop`（`drop` 需前者）、`--no-software-attribute`（默认关，STUN 成功响应省略 SOFTWARE）、`--alternate-server <ip:port>`（默认严格，需鉴权）、`--alternate-allow-anonymous`（显式偏离，需前者） |
+| 开关 | `--check-fingerprint`（默认关，校验请求）、`--fingerprint`（默认关，输出响应指纹）、`--fingerprint-action answer|drop`（`drop` 需前者）、`--no-software-attribute`（默认关，STUN 成功响应省略 SOFTWARE）、`--alternate-server <ip:port>`（默认严格，需鉴权）、`--alternate-allow-anonymous`（显式偏离，需前者）、`--rfc3489-compat`（默认关，仅普通明文 UDP 接受 RFC 3489 经典无 cookie 请求；与鉴权/`--turn`/`--alternate-server` 互斥且先于绑定启动失败） |
+| RFC 3489 经典 API | `parse_classic` 校验同 `parse` 结构规则但不要求 magic cookie，`cookie`=bytes[4..8]、`transaction_id`=bytes[8..20]；`classic_binding_success_response` 只带 `MAPPED-ADDRESS` 且原样复制 request bytes[4..8] 与 bytes[8..20]；`classic_error_response` 构造经典 `<method> Error Response` + `ERROR-CODE`（+`UNKNOWN-ATTRIBUTES`）。默认 `parse` 仍对坏 cookie 返回 `BadCookie`，默认字节/行为不变 |
+| DTLS 无 cookie | `inspect_cookieless(bytes)` 仅识别结构合法（前导位/4 对齐/帧长/TLV 合法）且 cookie≠MAGIC_COOKIE 的 Request/Indication；DTLS 会话内 Request → 标准 header `500`（带 MAGIC_COOKIE + request bytes[8..20] + 请求 method，固定 40B），Indication 静默计数 ignored；`--rfc3489-compat` 不影响 DTLS |
+| 鉴权属性边界 | `USERNAME` < 509 UTF-8 字节；`REALM`/`NONCE`/`SOFTWARE`/reason phrase < 128 字符；运行期越界/非 UTF-8 按值错误 401（保留既有顺序）；启动配置 `--realm` <128 字符、CLI/`--auth-file` 用户名 <509 UTF-8 字节，违反启动失败；服务端生成文案由测试锁定 |
 
 ## 3. Contracts（判定顺序与响应）
 
@@ -38,8 +41,10 @@
 | `CHANGE-REQUEST` / `RESPONSE-PORT` | 正常 5780 行为（无 plan/非 plan UDP `CHANGE-REQUEST` → 420） | 同左 | 认证通过后 **300**（重定向优先）|
 | `MESSAGE-INTEGRITY` 之后的属性 | 按 RFC 忽略（仅 MI-SHA256/FINGERPRINT 例外）；不触发 420/400；伪造 `PASSWORD-ALGORITHM(S)` 无效 | 同左 | 同左（MI 后伪造凭据/未知属性不生效）|
 | 认证请求缺失/无效（长期）| 缺必填 400；nonce 无效 401；bid-down 失败 400；身份/MAC 401；过期+正确 MAC 438；任意签发响应单一完整性属性 | 同左 | 同左（300 单一属性：legacy MI / 显式 MI-SHA256）|
-| 非 Binding 方法 | 400 | 400 | 400 |
+| 非 Binding 方法 | 400（**已登记偏离**：RFC 5389 §7.3 / RFC 8489 §6.3 要求基础检查失败静默丢弃，本服务有意回 `<method> Error Response 400`，旧文档 §7.3.1 引用有误）| 400 | 400 |
 | 内部失败（编码/send）| 500（若可编码）| 500 | 500 |
+| RFC 3489 classic（仅 `--rfc3489-compat` + 普通明文 UDP 且 `parse` 返回 `BadCookie`）| 经典 Binding 成功（cookie 复制 + 仅 `MAPPED-ADDRESS`）/ 经典 420（RFC 5389 §12.2：`RESPONSE-ADDRESS` 0x0002 与 `CHANGE-REQUEST` 0x0003 均按未知必需属性合并，按存在判定、首见顺序去重）/ 经典非 Binding 400 / indication·response 静默；**不经过** `decide_guarded`/`finalize_decision`，不受 `--mapped-address`/`--fingerprint`/`--no-software-attribute`/RFC 5780 影响；畸形仍走原 ParseError 计数 | 同左（仍仅 UDP）| 同左（启动互斥，不会开启）|
+| DTLS 会话内无 cookie STUN Request | 标准 `500`（40B，MAGIC_COOKIE + 请求 bytes[8..20]，method 取自请求）；无 cookie Indication 静默丢弃；畸形走原错误计数；`--rfc3489-compat` 无效 | 同左 | 同左 |
 
 匿名 opt-in（`--alternate-server` + `--alternate-allow-anonymous`）：认证**之前**对所有同址族
 Binding 返回未签名 300，优先于认证与 420；目标是已知 RFC 偏离，默认关闭。两种模式都要求
@@ -119,6 +124,18 @@ Binding 返回未签名 300，优先于认证与 420；目标是已知 RFC 偏�
     `--fingerprint` 末位 + `--no-software-attribute`、TURN `Allocate` 400；TLS ALPN
     `stun.nat-discovery` 协商/无 ALPN 兼容/不匹配失败；TURN TLS `stun.turn` 协商且拒绝
     `stun.nat-discovery`；DTLS 不协商 ALPN（文档边界 + 真实连接测试）。
+15. RFC 3489 经典兼容：协议层 `parse_classic`/经典响应字节/未知属性编码；UDP 开启 `--rfc3489-compat`
+    后无 cookie Binding 200（复制 bytes[4..20]、仅 MAPPED-ADDRESS、无 XOR/SOFTWARE/FINGERPRINT，
+    与 `--mapped-address`/`--fingerprint` 不叠加）、经典 420（含 RFC 5389 §12.2 的
+    `CHANGE-REQUEST` 0x0003 与 `RESPONSE-ADDRESS` 0x0002，`CHANGE-REQUEST` 按属性存在判定且去重/
+    保持首见顺序）、非 Binding 400、indication 忽略、畸形计数、默认关闭丢弃、`--mapped-address`
+    单独不接纳、`--tcp` 时 TCP 不接纳；启动互斥鉴权/`--turn`/`--alternate-server` 先于绑定。
+16. DTLS 无 cookie：`inspect_cookieless` 单测；独立 STUN DTLS 与 TURN DTLS 真实会话内无 cookie
+    Request 回标准 40B `500`（cookie/transaction id/method 匹配）、无 cookie Indication 无响应、
+    正常带 cookie 请求与鉴权/TURN 路径不回归；`--rfc3489-compat` 不改变 DTLS 结果。
+17. 鉴权属性边界：`USERNAME` 508/509 字节与非 UTF-8、`REALM`/`NONCE` 127/128 字符与非 UTF-8
+    的 401/启动失败；`USERHASH`+legacy MD5 200/MI、显式 MD5 401、MI-SHA256 16/24/28 字节 401；
+    服务端 `SOFTWARE`/reason phrase <128 字符。
 
 ## 7. Wrong vs Correct
 

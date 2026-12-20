@@ -207,9 +207,19 @@ struct Args {
     tcp: bool,
 
     /// also emit the legacy MAPPED-ADDRESS (0x0001) next to XOR-MAPPED-ADDRESS,
-    /// for RFC 3489-era clients; off by default (response bytes stay unchanged)
+    /// for RFC 3489-era clients; off by default (response bytes stay unchanged).
+    /// This only adds an attribute to a modern response; it does not accept
+    /// RFC 3489 clients without a magic cookie (see --rfc3489-compat)
     #[arg(long)]
     mapped_address: bool,
+
+    /// accept RFC 3489 classic (no magic cookie) Binding requests over plain
+    /// UDP; off by default. Answers only MAPPED-ADDRESS, copying the request's
+    /// 4-byte cookie field and 16-byte transaction id. Unauthenticated basic
+    /// STUN only: cannot be combined with authentication, --turn or
+    /// --alternate-server. UDP only (never TCP/TLS/DTLS)
+    #[arg(long)]
+    rfc3489_compat: bool,
 
     /// omit SOFTWARE from STUN Binding success responses (coturn
     /// --no-software-attribute); off by default (response bytes stay
@@ -844,6 +854,9 @@ struct ServerContext {
     udp: Vec<(SocketAddr, Arc<UdpSocket>)>,
     /// `--mapped-address`: also emit the pre-XOR `MAPPED-ADDRESS`.
     mapped_address: bool,
+    /// `--rfc3489-compat`: accept classic no-magic-cookie Binding over plain
+    /// UDP and answer with a classic frame (only `MAPPED-ADDRESS`).
+    rfc3489_compat: bool,
     /// `--no-software-attribute`: omit `SOFTWARE` from STUN Binding success
     /// responses (TURN responses keep their own `SOFTWARE`).
     hide_software: bool,
@@ -1266,6 +1279,37 @@ fn alternate_target(peer: IpAddr, server: SocketAddr) -> Option<SocketAddr> {
     (server.is_ipv4() == peer.is_ipv4()).then_some(server)
 }
 
+/// Validate `--rfc3489-compat`: the classic RFC 3489 path is an unauthenticated
+/// basic STUN capability on plain UDP only, so it must never be combined with
+/// authentication, TURN or a redirect — otherwise a classic request could
+/// bypass a configured auth path or a safe listener expectation.
+fn validate_rfc3489_compat(args: &Args, auth_configured: bool) -> Result<(), String> {
+    if !args.rfc3489_compat {
+        return Ok(());
+    }
+    let auth_flags = args.auth_user.is_some()
+        || args.auth_pass.is_some()
+        || args.auth_file.is_some()
+        || args.realm.is_some()
+        || args.auth_secret.is_some()
+        || args.nonce_lifetime.is_some()
+        || args.auth_require_sha256
+        || args.rest_secret.is_some();
+    if auth_configured
+        || auth_flags
+        || args.turn
+        || alternate_server(args).is_some()
+        || args.alternate_allow_anonymous
+    {
+        return Err(
+            "--rfc3489-compat is only for unauthenticated basic STUN over UDP: it cannot be \
+             combined with authentication / --turn / --alternate-server"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Validate the `--alternate-server` / `--alternate-allow-anonymous` pair.
 ///
 /// Strict mode (the default) sends 300 only to an authenticated request, so it
@@ -1304,10 +1348,18 @@ fn build_auth(args: &Args) -> Result<Option<auth::Auth>, String> {
         None => Vec::new(),
     };
     match (&args.auth_user, &args.auth_pass) {
-        (Some(username), Some(password)) => users.push(auth::User {
-            username: username.clone(),
-            password: password.clone(),
-        }),
+        (Some(username), Some(password)) => {
+            if username.len() >= auth::USERNAME_MAX_BYTES {
+                return Err(format!(
+                    "--auth-user user name must be fewer than {} UTF-8 bytes (RFC 8489 §14.3)",
+                    auth::USERNAME_MAX_BYTES
+                ));
+            }
+            users.push(auth::User {
+                username: username.clone(),
+                password: password.clone(),
+            });
+        }
         (Some(_), None) => return Err("--auth-user needs --auth-pass".to_string()),
         (None, Some(_)) => return Err("--auth-pass needs --auth-user".to_string()),
         (None, None) => {}
@@ -1325,6 +1377,12 @@ fn build_auth(args: &Args) -> Result<Option<auth::Auth>, String> {
         (Some(realm), Some(secret)) => {
             if realm.is_empty() {
                 return Err("--realm must not be empty".to_string());
+            }
+            if realm.chars().count() >= auth::TEXT_MAX_CHARS {
+                return Err(format!(
+                    "--realm must be fewer than {} characters (RFC 8489 §14.9)",
+                    auth::TEXT_MAX_CHARS
+                ));
             }
             if secret.is_empty() {
                 return Err("--auth-secret must not be empty".to_string());
@@ -1934,6 +1992,10 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         tracing::error!(%message, "rstun: invalid alternate-server configuration");
         return ExitCode::FAILURE;
     }
+    if let Err(message) = validate_rfc3489_compat(&args, auth.is_some()) {
+        tracing::error!(%message, "rstun: invalid RFC 3489 compatibility configuration");
+        return ExitCode::FAILURE;
+    }
     // Secure-listener configuration is validated before any socket is bound:
     // a lean build, an incomplete cert/key pair or a poll interval without a
     // secure listener is a refused start, never a silent plaintext fallback.
@@ -2043,6 +2105,7 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         federation: OnceLock::new(),
         udp: udp.clone(),
         mapped_address: args.mapped_address,
+        rfc3489_compat: args.rfc3489_compat,
         hide_software: args.no_software_attribute,
         respond_fingerprint: args.fingerprint,
         admission: admission.clone(),
@@ -2317,6 +2380,9 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
     }
     if args.mapped_address {
         tracing::info!("rstun: legacy MAPPED-ADDRESS enabled (--mapped-address)");
+    }
+    if args.rfc3489_compat {
+        tracing::info!("rstun: RFC 3489 classic Binding compatibility enabled (--rfc3489-compat)");
     }
     if let Some(action) = fingerprint {
         tracing::info!(
@@ -2716,8 +2782,11 @@ fn decide(
         return Ok(Decision::Ignore("not a request"));
     }
     if protocol::message_method(message.msg_type) != BINDING_METHOD {
-        // RFC 5389 §7.3.1: a server that only implements Binding answers other
-        // methods with 400 rather than leaving the client to time out.
+        // RFC 5389 §7.3 / RFC 8489 §6.3 require an unsupported method to fail
+        // the basic check silently. This server intentionally answers with
+        // `<method> Error Response 400` for observability and TURN /
+        // `--fingerprint` consistency (registered deviation; see
+        // docs/book/src/protocol.md).
         tracing::debug!(
             %peer,
             transaction_id = %message.transaction_id,
@@ -3021,6 +3090,86 @@ fn response_route(
         context.addresses(local, from)
     };
     (from, to, addresses)
+}
+
+/// Decide one **RFC 3489 classic** datagram (`--rfc3489-compat`, plain UDP).
+///
+/// Only reached when the normal parser rejected the frame with `BadCookie`.
+/// The response is a classic frame (cookie field copied verbatim, only
+/// `MAPPED-ADDRESS` on success) and is deliberately **not** passed through
+/// `finalize_decision`: `--fingerprint` / `--mapped-address` /
+/// `--no-software-attribute` / RFC 5780 shape the modern path only.
+fn decide_classic(datagram: &[u8], peer: SocketAddr) -> Result<Decision, protocol::ParseError> {
+    let message = protocol::parse_classic(datagram)?;
+    if protocol::message_class(message.msg_type) != MessageClass::Request {
+        return Ok(Decision::Ignore("not a request"));
+    }
+    let method = protocol::message_method(message.msg_type);
+    if method != BINDING_METHOD {
+        tracing::debug!(
+            %peer,
+            transaction_id = %message.transaction_id,
+            method,
+            "rstun: classic unsupported method"
+        );
+        return Ok(Decision::Respond(protocol::classic_error_response(
+            message.cookie,
+            &message.transaction_id,
+            method,
+            protocol::ERROR_BAD_REQUEST,
+            "Bad Request",
+            &[],
+        )));
+    }
+    // RFC 5389 §12.2: to interoperate with RFC 3489 clients, the server MUST
+    // treat RESPONSE-ADDRESS (0x0002) and CHANGE-REQUEST (0x0003) as unknown
+    // comprehension-required attributes. RESPONSE-ADDRESS is already missing
+    // from the modern known table, but CHANGE-REQUEST is known there for
+    // RFC 5780, so merge it back by presence alone (not via `change_request()`,
+    // which also requires a well-formed value). First-seen order is kept and a
+    // repeated type is listed once.
+    let base_unknown = protocol::unknown_attributes(message.body);
+    let has_change_request = protocol::attributes(message.body)
+        .any(|attribute| attribute.attr_type == protocol::ATTR_CHANGE_REQUEST);
+    let unknown = if has_change_request {
+        let mut merged = Vec::new();
+        for attribute in protocol::attributes(message.body) {
+            let attr_type = attribute.attr_type;
+            if (attr_type == protocol::ATTR_CHANGE_REQUEST || base_unknown.contains(&attr_type))
+                && !merged.contains(&attr_type)
+            {
+                merged.push(attr_type);
+            }
+        }
+        merged
+    } else {
+        base_unknown
+    };
+    if !unknown.is_empty() {
+        tracing::debug!(
+            %peer,
+            transaction_id = %message.transaction_id,
+            ?unknown,
+            "rstun: classic unknown comprehension-required attributes"
+        );
+        return Ok(Decision::Respond(protocol::classic_error_response(
+            message.cookie,
+            &message.transaction_id,
+            BINDING_METHOD,
+            protocol::ERROR_UNKNOWN_ATTRIBUTE,
+            "Unknown Attribute",
+            &unknown,
+        )));
+    }
+    tracing::debug!(
+        source = %peer,
+        mapped = %peer,
+        transaction_id = %message.transaction_id,
+        "rstun: classic RFC 3489 binding request"
+    );
+    Ok(Decision::Respond(
+        protocol::classic_binding_success_response(message.cookie, &message.transaction_id, peer),
+    ))
 }
 
 /// [`decide`], with the abuse guard's reflection check and the optional
@@ -3547,15 +3696,38 @@ async fn respond_to_datagram(
     };
     let decision = match turn_decision {
         Some(decision) => decision,
-        None => decide_guarded(
-            datagram,
-            peer,
-            local,
-            Transport::Udp,
-            context,
-            software,
-            stats,
-        ),
+        None => {
+            if context.rfc3489_compat {
+                // RFC 3489 classic compatibility is opt-in and plain-UDP only:
+                // only a frame the modern parser rejects specifically with
+                // `BadCookie` takes the classic branch. Everything else keeps
+                // the exact default path (including its ParseError for
+                // malformed frames).
+                match protocol::parse(datagram) {
+                    Ok(_) => decide_guarded(
+                        datagram,
+                        peer,
+                        local,
+                        Transport::Udp,
+                        context,
+                        software,
+                        stats,
+                    ),
+                    Err(protocol::ParseError::BadCookie) => decide_classic(datagram, peer),
+                    Err(error) => Err(error),
+                }
+            } else {
+                decide_guarded(
+                    datagram,
+                    peer,
+                    local,
+                    Transport::Udp,
+                    context,
+                    software,
+                    stats,
+                )
+            }
+        }
     };
     match decision {
         Ok(Decision::Respond(response)) => {
@@ -5325,6 +5497,42 @@ async fn serve_turn_dtls_connection(
         }
         stats.count_received(Transport::Udp);
         let datagram = &buffer[..length];
+        // RFC 8489 §11: over an established DTLS session, a request without the
+        // magic cookie is answered with `500 Server Error` (modern header, with
+        // magic cookie and the request's post-cookie transaction id); an
+        // indication is silently discarded. `--rfc3489-compat` never applies to
+        // DTLS, so this branch is independent of it.
+        match protocol::inspect_cookieless(datagram) {
+            Some(protocol::CookielessMessage::Request {
+                method,
+                transaction_id,
+            }) => {
+                tracing::debug!(
+                    %peer,
+                    method,
+                    transaction_id = %transaction_id,
+                    "rstun: cookieless DTLS STUN request → 500"
+                );
+                let response = protocol::error_response(
+                    &transaction_id,
+                    method,
+                    protocol::ERROR_SERVER_ERROR,
+                    "Server Error",
+                );
+                if sender.try_send(response).is_err() {
+                    stats.count_dropped(Transport::Udp);
+                } else {
+                    stats.count_answered(Transport::Udp);
+                }
+                continue;
+            }
+            Some(protocol::CookielessMessage::Indication) => {
+                stats.count_ignored(Transport::Udp);
+                tracing::debug!(%peer, "rstun: ignored cookieless DTLS STUN indication");
+                continue;
+            }
+            None => {}
+        }
         let decision = match turn
             .handle_stream(
                 datagram,
@@ -5536,6 +5744,42 @@ async fn serve_stun_dtls_connection(
         }
         stats.count_received(Transport::Udp);
         let datagram = &buffer[..length];
+        // RFC 8489 §11 (standalone STUN DTLS): cookieless request → 500,
+        // cookieless indication → silent discard. `--rfc3489-compat` never
+        // applies here; a frame with the correct cookie stays on the normal
+        // decision path.
+        match protocol::inspect_cookieless(datagram) {
+            Some(protocol::CookielessMessage::Request {
+                method,
+                transaction_id,
+            }) => {
+                tracing::debug!(
+                    %peer,
+                    method,
+                    transaction_id = %transaction_id,
+                    "rstun: cookieless DTLS STUN request → 500"
+                );
+                let response = protocol::error_response(
+                    &transaction_id,
+                    method,
+                    protocol::ERROR_SERVER_ERROR,
+                    "Server Error",
+                );
+                if let Err(error) = conn.send(&response).await {
+                    stats.count_dropped(Transport::Udp);
+                    tracing::debug!(%peer, %error, "rstun: STUN DTLS 500 send failed");
+                } else {
+                    stats.count_answered(Transport::Udp);
+                }
+                continue;
+            }
+            Some(protocol::CookielessMessage::Indication) => {
+                stats.count_ignored(Transport::Udp);
+                tracing::debug!(%peer, "rstun: ignored cookieless DTLS STUN indication");
+                continue;
+            }
+            None => {}
+        }
         let decision = decide_guarded(
             datagram,
             peer,
@@ -5693,6 +5937,28 @@ mod tests {
         bytes
     }
 
+    /// An RFC 3489 classic request: bytes 4..8 are the arbitrary cookie field
+    /// and bytes 8..20 the rest of the 128-bit transaction id; the magic cookie
+    /// is deliberately **not** written.
+    fn classic_binding_request(cookie: [u8; 4], transaction_tail: [u8; 12]) -> Vec<u8> {
+        classic_frame(0x0001, cookie, transaction_tail, &[])
+    }
+
+    fn classic_frame(
+        msg_type: u16,
+        cookie: [u8; 4],
+        transaction_tail: [u8; 12],
+        attributes: &[u8],
+    ) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(HEADER_LEN + attributes.len());
+        bytes.extend_from_slice(&msg_type.to_be_bytes());
+        bytes.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&cookie);
+        bytes.extend_from_slice(&transaction_tail);
+        bytes.extend_from_slice(attributes);
+        bytes
+    }
+
     /// `binding_request` plus a 4-byte `CHANGE-REQUEST` (RFC 5780 §7.2).
     fn change_request(transaction_id: [u8; 12], flags: u32) -> Vec<u8> {
         let mut bytes = binding_request(transaction_id);
@@ -5747,25 +6013,24 @@ mod tests {
     }
 
     async fn udp_server() -> (Arc<UdpSocket>, SocketAddr, Arc<ServerStats>) {
+        udp_server_with(ServerContext::default()).await
+    }
+
+    /// Real UDP listener wired to the caller's context (the socket table is
+    /// filled in so `CHANGE-REQUEST`/fallbacks see the bound address).
+    async fn udp_server_with(
+        mut context: ServerContext,
+    ) -> (Arc<UdpSocket>, SocketAddr, Arc<ServerStats>) {
         let socket = Arc::new(udp_socket("127.0.0.1:0".parse().unwrap()).unwrap());
         let address = socket.local_addr().unwrap();
         let stats = Arc::new(ServerStats::default());
         // Only the socket we serve on: the "single address" deployment shape.
         // `CHANGE-REQUEST` can only pick from this table (nothing else to pick),
         // while `RESPONSE-PORT` needs no table at all — it names a destination.
-        let context = Arc::new(ServerContext {
-            federation: Default::default(),
-            plan: None,
-            udp: vec![(address, socket.clone())],
-            mapped_address: false,
-            hide_software: false,
-            respond_fingerprint: false,
-            admission: None,
-            fingerprint: None,
-            alternate_server: None,
-            alternate_allow_anonymous: false,
-            auth: None,
-        });
+        context.federation = Default::default();
+        context.plan = None;
+        context.udp = vec![(address, socket.clone())];
+        let context = Arc::new(context);
         tokio::spawn(serve_udp(
             socket.clone(),
             context,
@@ -5806,6 +6071,7 @@ mod tests {
             })
             .collect(),
             mapped_address: false,
+            rfc3489_compat: false,
             hide_software: false,
             respond_fingerprint: false,
             auth: None,
@@ -5857,6 +6123,7 @@ mod tests {
                 plan: Some(plan),
                 udp: sockets.clone(),
                 mapped_address: false,
+                rfc3489_compat: false,
                 hide_software: false,
                 respond_fingerprint: false,
                 admission: None,
@@ -5981,6 +6248,7 @@ mod tests {
             plan: None,
             udp: Vec::new(),
             mapped_address: false,
+            rfc3489_compat: false,
             hide_software: false,
             respond_fingerprint: false,
             admission: None,
@@ -6301,6 +6569,7 @@ mod tests {
             plan: Some(plan),
             udp: bound.udp.clone(),
             mapped_address: false,
+            rfc3489_compat: false,
             hide_software: false,
             respond_fingerprint: false,
             admission: None,
@@ -7388,6 +7657,7 @@ mod tests {
                 plan: None,
                 udp: Vec::new(),
                 mapped_address,
+                rfc3489_compat: false,
                 hide_software: false,
                 respond_fingerprint: false,
                 admission: None,
@@ -7436,6 +7706,311 @@ mod tests {
         // 除了插入的这个属性，其余字节不变（Message Length 除外）。
         assert_eq!(&mapped[8..HEADER_LEN + 12], &plain[8..HEADER_LEN + 12]);
         assert_eq!(&mapped[HEADER_LEN + 24..], &plain[HEADER_LEN + 12..]);
+    }
+
+    // ----- RFC 3489 classic compatibility (--rfc3489-compat) -----
+
+    #[tokio::test]
+    async fn rfc3489_compat_answers_classic_binding_with_only_mapped_address() {
+        let context = ServerContext {
+            rfc3489_compat: true,
+            mapped_address: true,
+            hide_software: true,
+            respond_fingerprint: true,
+            ..ServerContext::default()
+        };
+        let (_server, server_address, stats) = udp_server_with(context).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_address = client.local_addr().unwrap();
+        let cookie = [0x12, 0x34, 0x56, 0x78];
+        let tail = [0x9a; 12];
+        let request = classic_binding_request(cookie, tail);
+
+        let (response, from) = udp_exchange(&client, server_address, &request).await;
+        assert_eq!(from, server_address);
+        assert_eq!(
+            u16::from_be_bytes([response[0], response[1]]),
+            protocol::BINDING_SUCCESS_RESPONSE
+        );
+        assert_eq!(&response[4..8], &cookie);
+        assert_eq!(&response[8..20], &tail);
+        let message = protocol::parse_classic(&response).expect("classic response");
+        let attributes: Vec<_> = protocol::attributes(message.body).collect();
+        assert_eq!(
+            attributes.len(),
+            1,
+            "classic success must carry only MAPPED-ADDRESS"
+        );
+        assert_eq!(attributes[0].attr_type, protocol::ATTR_MAPPED_ADDRESS);
+        assert_eq!(
+            protocol::decode_address_value(attributes[0].value),
+            Some(client_address)
+        );
+        for forbidden in [
+            protocol::ATTR_XOR_MAPPED_ADDRESS,
+            protocol::ATTR_SOFTWARE,
+            protocol::ATTR_FINGERPRINT,
+            protocol::ATTR_RESPONSE_ORIGIN,
+            protocol::ATTR_OTHER_ADDRESS,
+        ] {
+            assert!(
+                attributes
+                    .iter()
+                    .all(|attribute| attribute.attr_type != forbidden),
+                "classic response must not carry 0x{forbidden:04x}"
+            );
+        }
+        assert_eq!(stats.counters(), (1, 1, 0));
+
+        // The modern path keeps honouring the modern switches (--fingerprint
+        // appends FINGERPRINT, --mapped-address adds MAPPED-ADDRESS,
+        // --no-software-attribute omits SOFTWARE).
+        let modern_tid = [0x66; 12];
+        let (modern, _) = udp_exchange(&client, server_address, &binding_request(modern_tid)).await;
+        let types = attribute_types(&modern);
+        assert!(types.contains(&protocol::ATTR_XOR_MAPPED_ADDRESS));
+        assert!(types.contains(&protocol::ATTR_MAPPED_ADDRESS));
+        assert!(types.contains(&protocol::ATTR_FINGERPRINT));
+        assert!(!types.contains(&protocol::ATTR_SOFTWARE));
+        assert_eq!(stats.counters(), (2, 2, 0));
+    }
+
+    #[tokio::test]
+    async fn rfc3489_compat_unknown_attribute_returns_classic_420() {
+        let context = ServerContext {
+            rfc3489_compat: true,
+            respond_fingerprint: true,
+            ..ServerContext::default()
+        };
+        let (_server, server_address, stats) = udp_server_with(context).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut attributes = Vec::new();
+        protocol::push_attribute(&mut attributes, 0x0033, &[1, 2, 3, 4]);
+        let cookie = [0x0a, 0x0b, 0x0c, 0x0d];
+        let tail = [0x11; 12];
+        let request = classic_frame(0x0001, cookie, tail, &attributes);
+
+        let (response, _) = udp_exchange(&client, server_address, &request).await;
+        assert_eq!(&response[4..20], &request[4..20]);
+        let message = protocol::parse_classic(&response).unwrap();
+        assert_eq!(
+            message.msg_type,
+            protocol::message_type(0x0001, MessageClass::ErrorResponse)
+        );
+        let attrs: Vec<_> = protocol::attributes(message.body).collect();
+        assert_eq!(attrs.len(), 2, "ERROR-CODE + UNKNOWN-ATTRIBUTES only");
+        assert_eq!(attrs[0].attr_type, protocol::ATTR_ERROR_CODE);
+        let code = u16::from(attrs[0].value[2]) * 100 + u16::from(attrs[0].value[3]);
+        assert_eq!(code, 420);
+        assert_eq!(attrs[1].attr_type, protocol::ATTR_UNKNOWN_ATTRIBUTES);
+        assert_eq!(attrs[1].value, &[0x00, 0x33]);
+        assert_eq!(stats.counters(), (1, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn rfc3489_compat_treats_change_request_and_response_address_as_unknown() {
+        let context = ServerContext {
+            rfc3489_compat: true,
+            ..ServerContext::default()
+        };
+        let (_server, server_address, stats) = udp_server_with(context).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cookie = [0x0e, 0x0f, 0x10, 0x11];
+
+        async fn classic_420_unknowns(
+            client: &UdpSocket,
+            server_address: SocketAddr,
+            request: &[u8],
+        ) -> Vec<u8> {
+            let (response, _) = udp_exchange(client, server_address, request).await;
+            assert_eq!(&response[4..20], &request[4..20]);
+            let message = protocol::parse_classic(&response).unwrap();
+            assert_eq!(
+                message.msg_type,
+                protocol::message_type(0x0001, MessageClass::ErrorResponse)
+            );
+            let attrs: Vec<_> = protocol::attributes(message.body).collect();
+            assert_eq!(attrs[0].attr_type, protocol::ATTR_ERROR_CODE);
+            assert_eq!(
+                u16::from(attrs[0].value[2]) * 100 + u16::from(attrs[0].value[3]),
+                420
+            );
+            assert_eq!(attrs[1].attr_type, protocol::ATTR_UNKNOWN_ATTRIBUTES);
+            attrs[1].value.to_vec()
+        }
+
+        // CHANGE-REQUEST is known to the modern parser (RFC 5780) but RFC 5389
+        // §12.2 requires classic clients to be answered with 420.
+        let mut change = Vec::new();
+        protocol::push_attribute(&mut change, protocol::ATTR_CHANGE_REQUEST, &[0, 0, 0, 2]);
+        let request = classic_frame(0x0001, cookie, [0x21; 12], &change);
+        assert_eq!(
+            classic_420_unknowns(&client, server_address, &request).await,
+            [0x00, 0x03]
+        );
+
+        // Presence alone is enough even when the value is too short for
+        // `change_request()`, and a duplicate stays listed once.
+        let mut malformed = Vec::new();
+        protocol::push_attribute(&mut malformed, protocol::ATTR_CHANGE_REQUEST, &[]);
+        protocol::push_attribute(&mut malformed, protocol::ATTR_CHANGE_REQUEST, &[0, 0, 0, 2]);
+        let request = classic_frame(0x0001, cookie, [0x22; 12], &malformed);
+        assert_eq!(
+            classic_420_unknowns(&client, server_address, &request).await,
+            [0x00, 0x03]
+        );
+
+        // RESPONSE-ADDRESS (0x0002) was removed by RFC 5389 §12.2 and is also
+        // reported as unknown.
+        let mut response_address = Vec::new();
+        protocol::push_attribute(
+            &mut response_address,
+            0x0002,
+            &[0, 1, 0x13, 0x88, 192, 0, 2, 1],
+        );
+        let request = classic_frame(0x0001, cookie, [0x23; 12], &response_address);
+        assert_eq!(
+            classic_420_unknowns(&client, server_address, &request).await,
+            [0x00, 0x02]
+        );
+
+        // Merging keeps first-seen order and does not repeat types.
+        let mut combined = Vec::new();
+        protocol::push_attribute(&mut combined, protocol::ATTR_CHANGE_REQUEST, &[0, 0, 0, 2]);
+        protocol::push_attribute(&mut combined, 0x0033, &[1, 2, 3, 4]);
+        protocol::push_attribute(&mut combined, protocol::ATTR_CHANGE_REQUEST, &[]);
+        protocol::push_attribute(&mut combined, 0x0002, &[]);
+        let request = classic_frame(0x0001, cookie, [0x24; 12], &combined);
+        assert_eq!(
+            classic_420_unknowns(&client, server_address, &request).await,
+            [0x00, 0x03, 0x00, 0x33, 0x00, 0x02]
+        );
+        assert_eq!(stats.counters(), (4, 4, 0));
+    }
+
+    #[tokio::test]
+    async fn rfc3489_compat_non_binding_is_400_and_indication_is_ignored() {
+        let context = ServerContext {
+            rfc3489_compat: true,
+            ..ServerContext::default()
+        };
+        let (_server, server_address, stats) = udp_server_with(context).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cookie = [0x21, 0x22, 0x23, 0x24];
+        let tail = [0x31; 12];
+
+        // Allocate (method 0x0003) without cookie → classic 400 preserving method.
+        let allocate = classic_frame(
+            protocol::message_type(0x0003, MessageClass::Request),
+            cookie,
+            tail,
+            &[],
+        );
+        let (response, _) = udp_exchange(&client, server_address, &allocate).await;
+        assert_eq!(&response[4..20], &allocate[4..20]);
+        let message = protocol::parse_classic(&response).unwrap();
+        assert_eq!(
+            message.msg_type,
+            protocol::message_type(0x0003, MessageClass::ErrorResponse)
+        );
+        let attrs: Vec<_> = protocol::attributes(message.body).collect();
+        assert_eq!(attrs[0].attr_type, protocol::ATTR_ERROR_CODE);
+        assert_eq!(
+            u16::from(attrs[0].value[2]) * 100 + u16::from(attrs[0].value[3]),
+            400
+        );
+
+        // Classic indication (0x0011) and a malformed classic frame produce no
+        // response; a following modern request can still be answered (so it is
+        // the next frame received, not any stray answer).
+        client
+            .send_to(
+                &classic_frame(0x0011, cookie, [0x32; 12], &[]),
+                server_address,
+            )
+            .await
+            .unwrap();
+        let mut malformed = classic_binding_request(cookie, [0x33; 12]);
+        malformed[2..4].copy_from_slice(&6_u16.to_be_bytes());
+        client.send_to(&malformed, server_address).await.unwrap();
+
+        let modern_tid = [0x34; 12];
+        let (modern, _) = udp_exchange(&client, server_address, &binding_request(modern_tid)).await;
+        assert_binding_success(&modern, modern_tid, client.local_addr().unwrap());
+
+        let buckets = stats.buckets(Transport::Udp);
+        assert_eq!(buckets.ok, 2, "classic 400 + modern 200");
+        assert_eq!(buckets.ignored, 1, "classic indication is ignored");
+        assert_eq!(buckets.error, 1, "malformed classic frame is an error");
+        assert_eq!(stats.counters(), (4, 2, 1));
+    }
+
+    #[tokio::test]
+    async fn rfc3489_compat_off_or_mapped_address_alone_still_drops_cookieless() {
+        for context in [
+            ServerContext::default(),
+            ServerContext {
+                mapped_address: true,
+                fingerprint: Some(FingerprintAction::Answer),
+                ..ServerContext::default()
+            },
+        ] {
+            let (_server, server_address, stats) = udp_server_with(context).await;
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client
+                .send_to(
+                    &classic_binding_request([0xaa; 4], [0xbb; 12]),
+                    server_address,
+                )
+                .await
+                .unwrap();
+            let answered = drain(&client, Duration::from_millis(150)).await;
+            assert_eq!(answered, 0, "without --rfc3489-compat the frame is dropped");
+            let buckets = stats.buckets(Transport::Udp);
+            assert_eq!(buckets.error, 1);
+            assert_eq!(stats.counters(), (1, 0, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn rfc3489_compat_does_not_apply_to_tcp() {
+        let listener = tcp_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_address = listener.local_addr().unwrap();
+        let stats = Arc::new(ServerStats::default());
+        let context = Arc::new(ServerContext {
+            rfc3489_compat: true,
+            ..ServerContext::default()
+        });
+        tokio::spawn(serve_tcp(
+            listener,
+            context,
+            Arc::from(TEST_SOFTWARE),
+            stats.clone(),
+        ));
+
+        let mut stream = TcpStream::connect(server_address).await.unwrap();
+        stream
+            .write_all(&classic_binding_request(
+                [0x01, 0x02, 0x03, 0x04],
+                [0x55; 12],
+            ))
+            .await
+            .unwrap();
+        let mut buffer = [0_u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer))
+            .await
+            .expect("TCP close timed out");
+        match read {
+            Ok(0) => {}
+            Ok(n) => panic!("TCP must not answer a classic frame, got {n} bytes"),
+            Err(error) => panic!("unexpected TCP read error: {error}"),
+        }
+        let buckets = stats.buckets(Transport::Tcp);
+        assert_eq!(
+            buckets.error, 1,
+            "bad cookie over TCP is a malformed header"
+        );
+        assert_eq!(buckets.ok, 0);
     }
 
     #[tokio::test]
@@ -7833,6 +8408,7 @@ mod tests {
             )),
             udp: Vec::new(),
             mapped_address: false,
+            rfc3489_compat: false,
             hide_software: false,
             respond_fingerprint: false,
             admission: Some(limit::Admission::new(policy).expect("policy must build")),
@@ -8418,6 +8994,7 @@ mod tests {
             plan: None,
             udp: vec![(address, socket.clone())],
             mapped_address: false,
+            rfc3489_compat: false,
             hide_software: false,
             respond_fingerprint: false,
             admission: Some(admission.clone()),
@@ -8495,6 +9072,7 @@ mod tests {
             plan: None,
             udp: vec![(address, socket.clone())],
             mapped_address: false,
+            rfc3489_compat: false,
             hide_software: false,
             respond_fingerprint: false,
             admission: Some(admission.clone()),
@@ -8556,6 +9134,7 @@ mod tests {
             plan: None,
             udp: vec![(address, socket.clone())],
             mapped_address: false,
+            rfc3489_compat: false,
             hide_software: false,
             respond_fingerprint: false,
             admission: Some(
@@ -9784,6 +10363,297 @@ mod tests {
         );
         // Without --alternate-server the default path is untouched.
         assert_eq!(validate_alternate(&Args::default(), false), Ok(()));
+    }
+
+    #[test]
+    fn rfc3489_compat_startup_validation_allows_only_unauthenticated_basic_stun() {
+        let compat = Args {
+            rfc3489_compat: true,
+            ..Args::default()
+        };
+        assert_eq!(validate_rfc3489_compat(&compat, false), Ok(()));
+        // The flag is off by default: no validation effect on other starts.
+        assert_eq!(validate_rfc3489_compat(&Args::default(), true), Ok(()));
+
+        // Modern non-auth switches may coexist.
+        let modern = Args {
+            rfc3489_compat: true,
+            tcp: true,
+            mapped_address: true,
+            no_software_attribute: true,
+            fingerprint: true,
+            check_fingerprint: true,
+            rate_limit: Some(10),
+            reflect_ratio: Some(1.5),
+            ..Args::default()
+        };
+        assert_eq!(validate_rfc3489_compat(&modern, false), Ok(()));
+
+        // Every auth / TURN / redirect combination is refused with a clear reason.
+        let server: SocketAddr = "192.0.2.9:3478".parse().unwrap();
+        let cases: [(&str, Args); 7] = [
+            (
+                "authentication",
+                Args {
+                    rfc3489_compat: true,
+                    auth_user: Some("user".into()),
+                    auth_pass: Some("pass".into()),
+                    ..Args::default()
+                },
+            ),
+            (
+                "authentication",
+                Args {
+                    rfc3489_compat: true,
+                    realm: Some("example.org".into()),
+                    auth_secret: Some("secret".into()),
+                    auth_user: Some("user".into()),
+                    auth_pass: Some("pass".into()),
+                    ..Args::default()
+                },
+            ),
+            (
+                "authentication",
+                Args {
+                    rfc3489_compat: true,
+                    auth_file: Some(PathBuf::from("/tmp/users")),
+                    ..Args::default()
+                },
+            ),
+            (
+                "--turn",
+                Args {
+                    rfc3489_compat: true,
+                    turn: true,
+                    ..Args::default()
+                },
+            ),
+            (
+                "--alternate-server",
+                Args {
+                    rfc3489_compat: true,
+                    alternate_server: vec![server],
+                    alternate_allow_anonymous: true,
+                    ..Args::default()
+                },
+            ),
+            (
+                "--alternate-server",
+                Args {
+                    rfc3489_compat: true,
+                    alternate_server: vec![server],
+                    ..Args::default()
+                },
+            ),
+            (
+                "--alternate-server",
+                Args {
+                    rfc3489_compat: true,
+                    alternate_allow_anonymous: true,
+                    ..Args::default()
+                },
+            ),
+        ];
+        for (needle, args) in cases {
+            let error = validate_rfc3489_compat(&args, args.auth_user.is_some())
+                .expect_err("combination must refuse to start");
+            assert!(error.contains("--rfc3489-compat"), "{error}");
+            assert!(error.contains(needle), "{needle}: {error}");
+            assert!(
+                error.contains(
+                    "cannot be combined with authentication / --turn / --alternate-server"
+                ),
+                "{error}"
+            );
+        }
+        // `auth_configured` alone (built Auth) is enough even if every raw auth
+        // flag was somehow absent from `Args`.
+        assert!(validate_rfc3489_compat(&compat, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn rfc3489_compat_validation_runs_before_binding() {
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = occupied.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(LogBuffer(captured.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let args = Args {
+            listen: vec![address],
+            rfc3489_compat: true,
+            auth_user: Some("user".into()),
+            auth_pass: Some("pass".into()),
+            ..Args::default()
+        };
+        let guard = tracing::subscriber::set_default(subscriber);
+        let code = run(args, Vec::new()).await;
+        drop(guard);
+        assert_eq!(code, ExitCode::FAILURE);
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("invalid RFC 3489 compatibility configuration"),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("--rfc3489-compat is only for unauthenticated basic STUN over UDP"),
+            "{logs}"
+        );
+        assert!(!logs.contains("failed to bind"), "{logs}");
+    }
+
+    #[test]
+    fn rfc3489_compat_alone_starts_and_logs_the_enabled_mode() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(LogBuffer(captured.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let args = Args {
+            listen: vec!["127.0.0.1:0".parse().unwrap()],
+            rfc3489_compat: true,
+            ..Args::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let started = rt.block_on(async {
+            let task = tokio::spawn(run(args, Vec::new()));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut started = false;
+            loop {
+                let log = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+                if log.contains("RFC 3489 classic Binding compatibility enabled (--rfc3489-compat)")
+                {
+                    started = true;
+                    break;
+                }
+                if task.is_finished() || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            task.abort();
+            let _ = task.await;
+            started
+        });
+        drop(guard);
+        assert!(started, "the enabled-mode startup log was not emitted");
+    }
+
+    #[test]
+    fn auth_configuration_enforces_realm_and_username_length_bounds() {
+        // --realm: 127 characters is accepted, 128 is rejected (not truncated).
+        let realm_ok = "r".repeat(auth::TEXT_MAX_CHARS - 1);
+        let args = Args {
+            realm: Some(realm_ok),
+            auth_secret: Some("secret".into()),
+            auth_user: Some("user".into()),
+            auth_pass: Some("pass".into()),
+            ..Args::default()
+        };
+        assert!(build_auth(&args).is_ok());
+
+        let realm_too_long = "r".repeat(auth::TEXT_MAX_CHARS);
+        let args = Args {
+            realm: Some(realm_too_long),
+            auth_secret: Some("secret".into()),
+            auth_user: Some("user".into()),
+            auth_pass: Some("pass".into()),
+            ..Args::default()
+        };
+        let error = build_auth(&args).unwrap_err();
+        assert!(
+            error.contains("--realm must be fewer than 128 characters"),
+            "{error}"
+        );
+
+        // --auth-user: 508 bytes accepted, 509 rejected.
+        let user_ok = "u".repeat(auth::USERNAME_MAX_BYTES - 1);
+        let args = Args {
+            auth_user: Some(user_ok),
+            auth_pass: Some("pass".into()),
+            ..Args::default()
+        };
+        assert!(build_auth(&args).is_ok());
+
+        let user_too_long = "u".repeat(auth::USERNAME_MAX_BYTES);
+        let args = Args {
+            auth_user: Some(user_too_long),
+            auth_pass: Some("pass".into()),
+            ..Args::default()
+        };
+        let error = build_auth(&args).unwrap_err();
+        assert!(
+            error.contains("--auth-user user name must be fewer than 509"),
+            "{error}"
+        );
+
+        // --auth-file: same boundary through `build_auth` (path:line reported).
+        let path = std::env::temp_dir().join(format!(
+            "rstun-auth-boundary-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let user_ok = "u".repeat(auth::USERNAME_MAX_BYTES - 1);
+        std::fs::write(&path, format!("{user_ok}:pass\n")).unwrap();
+        let args = Args {
+            auth_file: Some(path.clone()),
+            ..Args::default()
+        };
+        assert!(build_auth(&args).is_ok());
+
+        let user_too_long = "u".repeat(auth::USERNAME_MAX_BYTES);
+        std::fs::write(&path, format!("{user_too_long}:pass\n")).unwrap();
+        let args = Args {
+            auth_file: Some(path.clone()),
+            ..Args::default()
+        };
+        let error = build_auth(&args).unwrap_err();
+        assert!(error.contains("509"), "{error}");
+        assert!(error.contains(":1:"), "{error}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn server_generated_software_and_reason_phrases_stay_under_128_characters() {
+        let software = format!("rstun/{BUILD_VERSION}");
+        assert!(
+            software.chars().count() < auth::TEXT_MAX_CHARS,
+            "SOFTWARE too long: {software}"
+        );
+        for reason in [
+            "Bad Request",
+            "Unknown Attribute",
+            "Try Alternate",
+            "Unauthorized",
+            "Stale Nonce",
+            "Server Error",
+            // Every reason phrase emitted by the TURN dispatcher.
+            "Unsupported Transport Protocol",
+            "Wrong Credentials",
+            "Allocation Mismatch",
+            "Allocation Quota Reached",
+            "Address Family not Supported",
+            "Insufficient Capacity",
+            "Peer Address Family Mismatch",
+            "Connection Already Exists",
+            "Connection Timeout or Failure",
+            "Forbidden",
+        ] {
+            assert!(
+                reason.chars().count() < auth::TEXT_MAX_CHARS,
+                "reason phrase too long: {reason}"
+            );
+        }
     }
 
     struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -11716,6 +12586,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// `--rfc3489-compat` is plain-UDP only: a cookieless frame over the
+    /// standalone STUN TLS listener is still a bad magic cookie (counted as an
+    /// error and the connection closed), never a classic response.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn rfc3489_compat_does_not_apply_to_stun_tls() {
+        let (dir, loaded) = ecdsa_test_material("stun-tls-rfc3489", false);
+        let context = Arc::new(ServerContext {
+            rfc3489_compat: true,
+            ..ServerContext::default()
+        });
+        let (local, stats, server) = start_stun_tls_server(loaded, context).await;
+
+        let mut tls = tls_connect(local, &[])
+            .await
+            .expect("TLS connect without ALPN");
+        tls.write_all(&classic_binding_request([1, 2, 3, 4], [0x55; 12]))
+            .await
+            .expect("write classic frame over STUN TLS");
+        let mut buffer = [0_u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut buffer))
+            .await
+            .expect("STUN TLS close timed out");
+        match read {
+            Ok(0) => {}
+            Ok(n) => panic!("TLS must not answer a classic frame, got {n} bytes"),
+            Err(_) => {}
+        }
+        let buckets = stats.buckets(Transport::Tcp);
+        assert_eq!(buckets.ok, 0);
+        assert_eq!(buckets.error, 1, "bad cookie over TLS is an error");
+
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// End-to-end startup with a standalone STUN secure listener and no
     /// `--turn`: `/healthz` counts the new listener, and the shared secure
     /// material/reloader setup accepts a STUN-only deployment.
@@ -12036,6 +12943,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// RFC 8489 §11: over a standalone STUN DTLS session, a cookieless request
+    /// gets `500 Server Error` (standard header + magic cookie + post-cookie
+    /// transaction id + request method), a cookieless indication is ignored, a
+    /// malformed frame stays on the error path, and a normal Cookie request is
+    /// unchanged. `--rfc3489-compat` must never turn DTLS into classic mode.
+    #[cfg(feature = "dtls")]
+    #[tokio::test]
+    async fn stun_dtls_cookieless_request_gets_500_and_ignores_indication() {
+        let (dir, loaded) = ecdsa_test_material("stun-dtls-cookieless", true);
+        let context = Arc::new(ServerContext {
+            rfc3489_compat: true,
+            ..ServerContext::default()
+        });
+        let (local, stats, server) = start_stun_dtls_server(loaded, context).await;
+        let (client, client_address) = connect_dtls_stun_client(local).await;
+        let cookie = [0xde, 0xad, 0xbe, 0xef];
+
+        // Binding request without magic cookie → standard 500 Server Error.
+        let tail = [0x42; 12];
+        let request = classic_binding_request(cookie, tail);
+        let response = dtls_exchange(&client, &request).await;
+        assert_eq!(response.len(), 40, "500 Server Error is a fixed 40 bytes");
+        assert_eq!(&response[4..8], &protocol::MAGIC_COOKIE.to_be_bytes());
+        assert_eq!(&response[8..20], &tail);
+        assert_eq!(
+            u16::from_be_bytes([response[0], response[1]]),
+            protocol::message_type(0x0001, MessageClass::ErrorResponse)
+        );
+        assert_eq!(error_attribute_types(&response).0, 500);
+
+        // Allocate method without cookie → 500 preserving the method (not a
+        // classic 400/420, and not a TURN Allocate).
+        let allocate_type = protocol::message_type(0x0003, MessageClass::Request);
+        let allocate = classic_frame(allocate_type, cookie, [0x43; 12], &[]);
+        let response = dtls_exchange(&client, &allocate).await;
+        assert_eq!(&response[4..8], &protocol::MAGIC_COOKIE.to_be_bytes());
+        assert_eq!(&response[8..20], &[0x43; 12]);
+        assert_eq!(
+            u16::from_be_bytes([response[0], response[1]]),
+            protocol::message_type(0x0003, MessageClass::ErrorResponse)
+        );
+        assert_eq!(error_attribute_types(&response).0, 500);
+
+        // Cookieless indication → no response; malformed cookieless → dropped.
+        // Send both, then a normal Cookie request: its 200 is the next frame
+        // received if (and only if) the first two produced no reply.
+        client
+            .send(&classic_frame(0x0011, cookie, [0x44; 12], &[]))
+            .await
+            .expect("DTLS send indication");
+        let mut malformed = classic_binding_request(cookie, [0x45; 12]);
+        malformed[2..4].copy_from_slice(&6_u16.to_be_bytes());
+        client.send(&malformed).await.expect("DTLS send malformed");
+
+        let transaction_id = [0x46; 12];
+        let modern = dtls_exchange(&client, &binding_request(transaction_id)).await;
+        assert_binding_success(&modern, transaction_id, client_address);
+        assert!(attribute_types(&modern).contains(&protocol::ATTR_SOFTWARE));
+
+        let _ = client.close().await;
+        let buckets = stats.buckets(Transport::Udp);
+        assert_eq!(buckets.ok, 3, "two 500s + the normal 200");
+        assert_eq!(buckets.ignored, 1, "cookieless indication is ignored");
+        assert_eq!(buckets.error, 1, "malformed cookieless frame is an error");
+        assert_eq!(stats.counters(), (5, 3, 1));
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Standalone STUN over DTLS reuses the shared admission rules: when the
     /// in-flight slot is already held, the listener closes the new DTLS peer
     /// without starting a handshake and counts the refusal.
@@ -12282,6 +13259,135 @@ mod tests {
         ));
 
         let _ = client.close().await;
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// RFC 8489 §11 on the TURN DTLS listener: a cookieless request is answered
+    /// with `500 Server Error` before TURN dispatch (method preserved), a
+    /// cookieless indication is ignored, and normal Cookie Binding / TURN
+    /// Allocate requests still reach their usual auth path (401 challenge).
+    #[cfg(feature = "dtls")]
+    #[tokio::test]
+    async fn turn_dtls_cookieless_request_gets_500_and_normal_path_is_unchanged() {
+        let (dir, loaded) = ecdsa_test_material("turn-dtls-cookieless", true);
+        let material_slot: MaterialSlot = Arc::new(std::sync::RwLock::new(loaded.material));
+        let mut listen_config = webrtc_util::conn::conn_udp_listener::ListenConfig {
+            accept_filter: Some(Box::new(|packet: &[u8]| {
+                let looks_like_handshake = packet.len() >= 13 && packet[0] == 22;
+                Box::pin(async move { looks_like_handshake })
+            })),
+            ..Default::default()
+        };
+        let listener = listen_config
+            .listen("127.0.0.1:0")
+            .await
+            .expect("DTLS listener bind");
+        let server_address = webrtc_util::conn::Listener::addr(&listener)
+            .await
+            .expect("DTLS listener addr");
+        // `--rfc3489-compat` must not turn TURN DTLS into classic mode: the
+        // cookieless request still gets the standard 500 below.
+        let context = Arc::new(ServerContext {
+            rfc3489_compat: true,
+            ..with_auth(long_term_auth(false))
+        });
+        let turn = Arc::new(turn::Turn::new(turn::Config::default(), "rstun/test"));
+        let stats = Arc::new(ServerStats::default());
+        stats.set_turn(turn.clone());
+        let software: Arc<str> = Arc::from(TEST_SOFTWARE);
+        let server = {
+            let context = context.clone();
+            let stats = stats.clone();
+            let software = software.clone();
+            let material_slot = material_slot.clone();
+            tokio::spawn(async move {
+                let _ = serve_turn_dtls(listener, material_slot, context, software, stats).await;
+            })
+        };
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(server_address).await.unwrap();
+        let client_config = webrtc_dtls::config::Config {
+            insecure_skip_verify: true,
+            server_name: "rstun-test-invalid".to_string(),
+            ..Default::default()
+        };
+        let socket_conn: Arc<dyn webrtc_util::conn::Conn + Send + Sync> = Arc::new(socket);
+        let client = tokio::time::timeout(
+            Duration::from_secs(10),
+            webrtc_dtls::conn::DTLSConn::new(socket_conn, client_config, true, None),
+        )
+        .await
+        .expect("DTLS handshake timed out")
+        .expect("DTLS handshake");
+
+        use webrtc_util::conn::Conn as _;
+        let exchange = |request: Vec<u8>| {
+            let client = &client;
+            async move {
+                client.send(&request).await.expect("DTLS send");
+                let mut buffer = vec![0_u8; 2048];
+                let length = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buffer))
+                    .await
+                    .expect("timed out waiting for a DTLS response")
+                    .expect("DTLS recv");
+                buffer[..length].to_vec()
+            }
+        };
+
+        let cookie = [0x11, 0x22, 0x33, 0x44];
+        let tail = [0x51; 12];
+        let response = exchange(classic_binding_request(cookie, tail)).await;
+        assert_eq!(response.len(), 40);
+        assert_eq!(&response[4..8], &protocol::MAGIC_COOKIE.to_be_bytes());
+        assert_eq!(&response[8..20], &tail);
+        assert_eq!(
+            u16::from_be_bytes([response[0], response[1]]),
+            protocol::message_type(0x0001, MessageClass::ErrorResponse)
+        );
+        assert_eq!(error_attribute_types(&response).0, 500);
+
+        let allocate_type = protocol::message_type(turn::ALLOCATE_METHOD, MessageClass::Request);
+        let allocate = classic_frame(allocate_type, cookie, [0x52; 12], &[]);
+        let response = exchange(allocate).await;
+        assert_eq!(&response[4..8], &protocol::MAGIC_COOKIE.to_be_bytes());
+        assert_eq!(&response[8..20], &[0x52; 12]);
+        assert_eq!(
+            u16::from_be_bytes([response[0], response[1]]),
+            protocol::message_type(turn::ALLOCATE_METHOD, MessageClass::ErrorResponse)
+        );
+        assert_eq!(error_attribute_types(&response).0, 500);
+
+        // Cookieless indication → ignored (send now, read the response to the
+        // next modern frame: that modern response is read first only if the
+        // indication stayed silent).
+        client
+            .send(&classic_frame(0x0011, cookie, [0x53; 12], &[]))
+            .await
+            .expect("DTLS send indication");
+
+        // Normal Cookie Binding request still takes the shared auth path → 401.
+        let binding_tid = [0x54; 12];
+        let response = exchange(binding_request(binding_tid)).await;
+        let (code, types) = error_attribute_types(&response);
+        assert_eq!(code, 401);
+        assert!(types.contains(&auth::ATTR_PASSWORD_ALGORITHMS));
+
+        // Normal Cookie TURN Allocate still reaches the TURN dispatcher → 401.
+        let mut modern_allocate = binding_request([0x55; 12]);
+        modern_allocate[0..2].copy_from_slice(&turn::ALLOCATE_METHOD.to_be_bytes());
+        let response = exchange(modern_allocate).await;
+        let (code, _) = error_attribute_types(&response);
+        assert_eq!(code, 401);
+
+        let _ = client.close().await;
+        let buckets = stats.buckets(Transport::Udp);
+        assert_eq!(buckets.ok, 4, "two 500s + Binding 401 + Allocate 401");
+        assert_eq!(buckets.ignored, 1, "cookieless indication is ignored");
+        assert_eq!(buckets.error, 0);
+        assert_eq!(stats.counters(), (5, 4, 0));
         server.abort();
         let _ = server.await;
         let _ = std::fs::remove_dir_all(dir);
@@ -14029,6 +15135,7 @@ mod tests {
                 federation: OnceLock::new(),
                 udp: vec![(primary_addr, primary_socket), (alt_addr, alt_socket)],
                 mapped_address: false,
+                rfc3489_compat: false,
                 hide_software: false,
                 respond_fingerprint: false,
                 admission: None,

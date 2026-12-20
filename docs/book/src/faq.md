@@ -12,6 +12,19 @@ bash script/ci/rstun-smoke.sh <ip>:3478 --tcp
 云主机 EIP 是 1:1 NAT（要绑网卡上的私网地址）、或者该 EIP 的 UDP 回程被云侧丢弃
 （见 [RFC 5780 的「回程可用」](nat-discovery.md#部署前先确认回程可用)）。
 
+## 老客户端（RFC 3489）不带 magic cookie，收不到响应？
+
+`--mapped-address` **不接受**这类客户端：它只让现代 Binding 响应额外带 `MAPPED-ADDRESS`，
+无 magic cookie 请求仍按 `BadCookie` 丢弃。需要兼容老客户端请显式开启 `--rfc3489-compat`
+（仅普通明文 UDP；只回经典 `MAPPED-ADDRESS` 成功响应，不能与鉴权 / `--turn` /
+`--alternate-server` 组合）。详见 [协议行为 · RFC 3489 经典客户端兼容](protocol.md)。
+
+## DTLS 会话里收到无 magic cookie 的 STUN 请求会怎样？
+
+按 RFC 8489 §11 回标准 `500 Server Error`（带 magic cookie 与请求 transaction id，固定 40
+字节；method 取自请求）。无 cookie 的 indication 静默丢弃。独立 STUN DTLS 与 TURN DTLS 行为
+一致；`--rfc3489-compat` 不适用于 DTLS，TCP/TLS 上无 cookie 请求也不按 RFC 3489 处理。
+
 ## 开了 `--realm` 之后 ICE 探测全挂了？
 
 **预期行为**：开鉴权后无凭据的 ICE 连通性检查会收到 401。注意 **coturn 默认不这样**：

@@ -18,7 +18,9 @@
 | 短期 key | `password` 的 UTF-8 字节（原样使用；RFC 8265 OpaqueString 由客户端/部署方保证，本实现不做规范化）|
 | 长期 MD5 key | `MD5(username:realm:password)` |
 | 长期 SHA256 key | `SHA256(username:realm:password)` |
-| `USERHASH` | **32 字节** = `SHA256(username:realm)`（§14.4；16 字节必须被拒）|
+| `USERHASH` | **32 字节** = `SHA256(username:realm)`（§14.4；16 字节必须被拒）；legacy MD5 分支可认证，显式 MD5 KDF + USERHASH 仍 401（§9.2.4）|
+| 属性长度/UTF-8 边界 | `username_max_bytes=509`（`len < 509 && UTF-8`），`text_max_chars=128`（`chars < 128 && UTF-8`）用于 `USERNAME`/`REALM`/`NONCE`；运行期越界/非 UTF-8 → 401 保留既有顺序；启动配置 `--realm` 非空且 <128 字符、`--auth-user`/`--auth-file` 用户名 <509 UTF-8 字节否则失败；服务端 `SOFTWARE`/reason 固定值测试锁定 <128 字符 |
+| MI-SHA256 长度 | 本服务不声明允许截断，只接受完整 **32 字节**（16/24/28 字节一律 401）|
 | 请求完整性校验 | 有 `MESSAGE-INTEGRITY-SHA256` 就按 HMAC-SHA256 校验（同时带 MI 也只验 MI-SHA256）；否则按 `MESSAGE-INTEGRITY`（HMAC-SHA1）。短期与长期一致 |
 | 响应完整性属性 | **恰好一个**：短期 = 请求含 `MI-SHA256` ? `MI-SHA256` : `MI`；长期 legacy（请求无 `PASSWORD-ALGORITHMS` 且无 `PASSWORD-ALGORITHM`）→ `MI`；长期显式协商 → `MI-SHA256`。MAC 使用本次认证选定的 key（显式 MD5 KDF 时响应是 MD5 key 上的 HMAC-SHA256）。响应不带 `USERNAME` |
 | 请求/响应开销 | `Auth::response_integrity_overhead(&Message)` 按响应选择规则返回 **估算上界** 0/24/36，供 `reflect_guard` 使用；`decide` 成功路径按已认证 `Identity.integrity` 精确预留与封签。畸形/被篡改 `PASSWORD-*` 请求实际走 bid-down 400（不签名），此时估算可高于实发但不会低估 |
@@ -73,6 +75,11 @@
 | 请求同时带 MI 与 MI-SHA256 | 只验 MI-SHA256；响应只回一个属性（短与长期按各自规则）|
 | 16 字节 USERHASH | 401（`find_user` 拒绝）|
 | 显式 MD5 + USERHASH | 401 |
+| `USERHASH` + legacy MD5 分支（无 `PASSWORD-*`） | **200**，响应 `MESSAGE-INTEGRITY`（key=MD5）|
+| `USERNAME` ≥509 UTF-8 字节或非 UTF-8 / `REALM`·`NONCE` ≥128 字符或非 UTF-8 | 401（值错误，按既有顺序）|
+| 配置 `--realm` ≥128 字符 / CLI 或 `--auth-file` 用户名 ≥509 UTF-8 字节 | 启动失败并明确报错，不截断 |
+| `MESSAGE-INTEGRITY-SHA256` 值长度 16/24/28 字节 | 401（只接受完整 32 字节）|
+| `--rfc3489-compat` 与任何鉴权配置组合 | 启动失败（先于绑定；经典路径不存在绕过鉴权）|
 | nonce 换 secret / 篡改 / 错 IP / 错源端口 / 篡改 cookie·安全特性·列表 / 旧 22 字符 | 401 |
 | nonce 配置变化（如 `--auth-require-sha256` 改变广告列表）而 secret 未换 | 旧 nonce 变 Invalid → 401 新挑战（不是卡在 400）|
 | 401/438 | **必须计入限速桶**；未开限速时启动打印告警；不签名 |
@@ -128,12 +135,16 @@
     （顺序 `MI(-SHA256) [PADDING] FINGERPRINT`）。
 11. `--auth-require-sha256`：legacy MD5 → 401、显式 SHA256 → 200。
 12. `PADDING` + 鉴权：MI 在 PADDING 之前、PADDING 仍最后；响应预留单属性 24/36。
-13. 不配凭据：17 请求 × 4 配置与旧二进制逐字节一致（68 组）。
-14. REST：有效 200 / 过期 401 / 错 secret 401 / 无冒号名走用户表 / 同名用户 REST 优先；
+13. 边界与兼容：`USERNAME` 508/509 字节与非 UTF-8、`REALM`/`NONCE` 127/128 字符与非 UTF-8；
+    启动 `--realm`/`--auth-user`/`--auth-file` 边界（508/509、127/128）；`USERHASH`+legacy MD5
+    200/MI；显式 MD5 401；MI-SHA256 16/24/28 字节 401；服务端 `SOFTWARE`/reason <128 字符；
+    `--rfc3489-compat` 与鉴权组合启动失败。
+14. 不配凭据：17 请求 × 4 配置与旧二进制逐字节一致（68 组）。
+15. REST：有效 200 / 过期 401 / 错 secret 401 / 无冒号名走用户表 / 同名用户 REST 优先；
     `base64_encode` 与 RFC 4648 向量一致。
-15. MI 后属性：伪造 `USERNAME`/`REALM`/`NONCE`/`PASSWORD-ALGORITHM`/`PASSWORD-ALGORITHMS` 在 MI
+16. MI 后属性：伪造 `USERNAME`/`REALM`/`NONCE`/`PASSWORD-ALGORITHM`/`PASSWORD-ALGORITHMS` 在 MI
     之后无效；缺有效前缀返回 400 而非 401 重试循环；合法前缀 + MI 后垃圾仍 200 并签名。
-16. Binding over TLS/DTLS：TURN 安全监听（`--turn-tls-listen`/`--turn-dtls-listen`，仍随 `--turn`
+17. Binding over TLS/DTLS：TURN 安全监听（`--turn-tls-listen`/`--turn-dtls-listen`，仍随 `--turn`
     + full 构建 + 长期凭据）以及独立 STUN 安全监听（`--stun-tls-listen`/`--stun-dtls-listen`，
     不需要 `--turn`/凭据）上的非 TURN 帧/STUN Binding 都走 `decide_guarded` 的 Binding 鉴权路径。
     真实 TLS（`tokio-rustls`）与 DTLS（`webrtc-dtls`，一次性 ECDSA P-256 夹具）连接测试覆盖：
@@ -142,7 +153,7 @@
     `stun.turn`（TURN 监听）只标识监听角色、不改变鉴权语义；DTLS 不协商 ALPN 也不影响其鉴权。
     测试名：`binding_over_tls_uses_the_stun_auth_path`、`binding_over_dtls_uses_the_stun_auth_path`、
     `stun_over_tls_uses_the_shared_decision_path`、`stun_over_dtls_uses_the_stun_auth_path`。
-17. `stun-types` 互操作：legacy SHA1 + 显式 SHA256 协商各一条，响应可被第三方 `validate_integrity` 验签。
+18. `stun-types` 互操作：legacy SHA1 + 显式 SHA256 协商各一条，响应可被第三方 `validate_integrity` 验签。
 
 ## 7. Wrong vs Correct
 

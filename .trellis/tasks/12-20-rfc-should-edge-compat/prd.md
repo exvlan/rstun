@@ -90,22 +90,22 @@ P1/P2/RFC 8489/安全监听语义完全不变**；不新增运行期依赖。
 
 ## Acceptance Criteria
 
-- [ ] `--rfc3489-compat` / `RSTUN_RFC3489_COMPAT` 映射/CLI 优先/空值/非法值测试通过；默认关闭时
+- [x] `--rfc3489-compat` / `RSTUN_RFC3489_COMPAT` 映射/CLI 优先/空值/非法值测试通过；默认关闭时
       无 cookie/错 cookie 请求仍被丢弃且既有 `BadCookie`/字节冻结测试不变。
-- [ ] 真实 UDP 测试覆盖：开启 `--rfc3489-compat` 后无 cookie Binding 请求得到经典成功响应
+- [x] 真实 UDP 测试覆盖：开启 `--rfc3489-compat` 后无 cookie Binding 请求得到经典成功响应
       （响应字节 4..20 与请求相同、含且仅含 `MAPPED-ADDRESS`、无 `XOR-MAPPED-ADDRESS`/
       `SOFTWARE`/`FINGERPRINT`）；未知必需属性回经典 420；非 Binding 回 400；indication 忽略；
       带鉴权/`--turn`/`--alternate-server` 时启动失败；`--mapped-address` 单独不接纳经典请求；
       TCP/TLS/DTLS 不按经典兼容处理。
-- [ ] DTLS 测试覆盖独立 STUN DTLS 与 TURN DTLS：同一 DTLS 连接内发送无 cookie request 收到
+- [x] DTLS 测试覆盖独立 STUN DTLS 与 TURN DTLS：同一 DTLS 连接内发送无 cookie request 收到
       标准 `500 Server Error`（带 magic cookie/对应 method/transaction id），无 cookie indication
       无响应，正常 Cookie 请求/鉴权/TURN 语义未回归；畸形包仍丢弃计数。
-- [ ] 长度/UTF-8 边界：启动期拒绝 `--realm` ≥128 字符、用户名 ≥509 字节（CLI 与 auth-file）；
+- [x] 长度/UTF-8 边界：启动期拒绝 `--realm` ≥128 字符、用户名 ≥509 字节（CLI 与 auth-file）；
       认证请求中边界值 508/509、127/128 字符与非 UTF-8 分别按合法/401（或配置拒绝）处理；
       `SOFTWARE`/reason 文案 <128 字符；`USERHASH`+legacy MD5、`USERHASH`+显式 MD5、
       MI-SHA256 16/24/28 字节测试通过。
-- [ ] 文档/规格/README/check-docs 全绿并准确记录新 flag/env、经典响应、DTLS 500、属性边界、
+- [x] 文档/规格/README/check-docs 全绿并准确记录新 flag/env、经典响应、DTLS 500、属性边界、
       非 Binding 400 的已登记偏离、SOFTWARE 可配置口径、未实现边界；测试计数按实际同步。
-- [ ] 门禁全绿：`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、
+- [x] 门禁全绿：`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、
       `cargo test`、`cargo test --all-features`、`bash script/ci/check-docs.sh --no-build`、
       `git diff --check`；相关 interop/abuse/TURN lab 回归通过；独立冷复核通过后提交推送并归档。

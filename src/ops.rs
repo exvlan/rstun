@@ -1123,6 +1123,7 @@ const ENV_FLAGS: &[(&str, EnvKind)] = &[
     ("alt_peer", EnvKind::Value),
     ("tcp", EnvKind::Switch),
     ("mapped_address", EnvKind::Switch),
+    ("rfc3489_compat", EnvKind::Switch),
     ("no_software_attribute", EnvKind::Switch),
     ("check_fingerprint", EnvKind::Switch),
     ("fingerprint_action", EnvKind::Value),
@@ -1299,6 +1300,7 @@ fn overlay(args: &mut Args, from_env: &mut Args, matches: &ArgMatches) {
         alt_port,
         tcp,
         mapped_address,
+        rfc3489_compat,
         no_software_attribute,
         check_fingerprint,
         fingerprint_action,
@@ -1702,6 +1704,32 @@ mod tests {
         assert!(applied.expect("env must parse").is_empty());
         assert!(!args.fingerprint);
         assert!(!args.no_software_attribute);
+    }
+
+    #[test]
+    fn rfc3489_compat_is_mapped_from_the_environment() {
+        let (args, applied) = with_env(&[], &[("RSTUN_RFC3489_COMPAT", "1")]);
+        assert_eq!(
+            applied.expect("env must parse"),
+            vec!["RSTUN_RFC3489_COMPAT"]
+        );
+        assert!(args.rfc3489_compat);
+
+        // The CLI flag wins over the environment variable.
+        let (args, applied) = with_env(&["--rfc3489-compat"], &[("RSTUN_RFC3489_COMPAT", "0")]);
+        assert!(applied.expect("env must parse").is_empty());
+        assert!(args.rfc3489_compat);
+
+        // Empty and falsy/unknown switch values behave as "not given" (the
+        // same switch rules every RSTUN_* boolean follows).
+        for raw in ["", "0", "false", "off", "maybe"] {
+            let (args, applied) = with_env(&[], &[("RSTUN_RFC3489_COMPAT", raw)]);
+            assert!(
+                applied.expect("falsy switch values are ignored").is_empty(),
+                "RSTUN_RFC3489_COMPAT={raw:?}"
+            );
+            assert!(!args.rfc3489_compat, "RSTUN_RFC3489_COMPAT={raw:?}");
+        }
     }
 
     #[test]

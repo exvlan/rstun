@@ -346,6 +346,122 @@ pub fn parse(bytes: &[u8]) -> Result<Message<'_>, ParseError> {
     })
 }
 
+/// A structurally validated **RFC 3489 classic** message (`--rfc3489-compat`).
+///
+/// The classic header has the same first four bytes (type + length) and the
+/// same 20-byte size, but bytes 4..20 are a 128-bit transaction id instead of
+/// a magic cookie plus a 96-bit id. This struct keeps the two halves separate so
+/// a classic response can copy the first four bytes verbatim into the same
+/// position (RFC 5389 §12.2) and echo the remaining twelve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClassicMessage<'a> {
+    /// Bytes 4..8 — a cookie in modern STUN, part of the transaction id in
+    /// RFC 3489. Copied verbatim into a classic response.
+    pub cookie: [u8; 4],
+    /// Bytes 8..20 — the second half of the classic transaction id.
+    pub transaction_id: TransactionId,
+    pub msg_type: u16,
+    /// Attributes, already validated: walking them cannot run past the end.
+    pub body: &'a [u8],
+}
+
+/// Parse an RFC 3489 classic message: the same structural rules as [`parse`]
+/// (leading bits, 4-byte-aligned length, frame inside the input, valid TLV
+/// attribute bounds) **without** requiring the RFC 5389 magic cookie.
+///
+/// Only opt-in callers (`--rfc3489-compat` on plain UDP) use this; [`parse`]
+/// remains strict and still rejects a wrong cookie with [`ParseError::BadCookie`].
+pub fn parse_classic(bytes: &[u8]) -> Result<ClassicMessage<'_>, ParseError> {
+    if bytes.len() < HEADER_LEN {
+        return Err(ParseError::Truncated {
+            have: bytes.len(),
+            need: HEADER_LEN,
+        });
+    }
+    if bytes[0] & 0xC0 != 0 {
+        return Err(ParseError::NotStun);
+    }
+    let length = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+    if !length.is_multiple_of(4) {
+        return Err(ParseError::UnalignedLength(length));
+    }
+    let frame_len = HEADER_LEN + length;
+    if bytes.len() < frame_len {
+        return Err(ParseError::Truncated {
+            have: bytes.len(),
+            need: frame_len,
+        });
+    }
+    let body = &bytes[HEADER_LEN..frame_len];
+    validate_attributes(body)?;
+
+    let cookie = [bytes[4], bytes[5], bytes[6], bytes[7]];
+    let mut transaction_id = [0_u8; 12];
+    transaction_id.copy_from_slice(&bytes[8..HEADER_LEN]);
+    Ok(ClassicMessage {
+        cookie,
+        transaction_id: TransactionId(transaction_id),
+        msg_type: u16::from_be_bytes([bytes[0], bytes[1]]),
+        body,
+    })
+}
+
+/// What [`inspect_cookieless`] recognized in a STUN-shaped datagram that does
+/// not carry the RFC 5389 magic cookie (RFC 8489 §11, DTLS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookielessMessage {
+    /// A structurally valid request: answer with `500 Server Error` using
+    /// `method` and the request's post-cookie 12-byte transaction id.
+    Request {
+        method: u16,
+        transaction_id: TransactionId,
+    },
+    /// A structurally valid indication: silently discard (never answer).
+    Indication,
+}
+
+/// Recognize a structurally valid STUN message whose magic-cookie field is
+/// **not** the RFC 5389 magic cookie (RFC 8489 §11: over DTLS, a server must
+/// reject such a request with `500 Server Error`).
+///
+/// Only request/indication classes are recognized; responses and unknown
+/// classes return `None` (nothing to do). A message carrying the correct cookie
+/// also returns `None` so the normal parser handles it; malformed headers,
+/// unaligned/overrunning lengths and bad attribute TLV bounds return `None` so
+/// the existing error/drop paths are unchanged.
+pub fn inspect_cookieless(bytes: &[u8]) -> Option<CookielessMessage> {
+    if bytes.len() < HEADER_LEN || bytes[0] & 0xC0 != 0 {
+        return None;
+    }
+    let cookie = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if cookie == MAGIC_COOKIE {
+        return None;
+    }
+    let length = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+    if !length.is_multiple_of(4) {
+        return None;
+    }
+    let frame_len = HEADER_LEN + length;
+    if bytes.len() < frame_len {
+        return None;
+    }
+    validate_attributes(&bytes[HEADER_LEN..frame_len]).ok()?;
+
+    let msg_type = u16::from_be_bytes([bytes[0], bytes[1]]);
+    match message_class(msg_type) {
+        MessageClass::Request => {
+            let mut transaction_id = [0_u8; 12];
+            transaction_id.copy_from_slice(&bytes[8..HEADER_LEN]);
+            Some(CookielessMessage::Request {
+                method: message_method(msg_type),
+                transaction_id: TransactionId(transaction_id),
+            })
+        }
+        MessageClass::Indication => Some(CookielessMessage::Indication),
+        MessageClass::SuccessResponse | MessageClass::ErrorResponse => None,
+    }
+}
+
 /// Walk the attribute list of a message body, rejecting any overrun.
 fn validate_attributes(body: &[u8]) -> Result<(), ParseError> {
     let mut offset = 0;
@@ -793,6 +909,58 @@ pub fn error_response_with(
     )
 }
 
+/// Serialize a classic RFC 3489 `Binding Success Response` (`--rfc3489-compat`).
+///
+/// The header copies the request's 4-byte cookie field verbatim and echoes the
+/// second half of its 128-bit transaction id, together reproducing the classic
+/// `bytes 4..20` transaction id. The body carries **only** `MAPPED-ADDRESS`
+/// (the pre-XOR address form): no `XOR-MAPPED-ADDRESS`, `SOFTWARE`, `FINGERPRINT`
+/// or RFC 5780 attributes — modern compatibility switches do not apply to the
+/// classic path.
+pub fn classic_binding_success_response(
+    cookie: [u8; 4],
+    transaction_id: &TransactionId,
+    peer: SocketAddr,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(16);
+    push_attribute(&mut body, ATTR_MAPPED_ADDRESS, &address_value(peer));
+    encode_classic_message(BINDING_SUCCESS_RESPONSE, cookie, transaction_id, &body)
+}
+
+/// Serialize a classic RFC 3489 error response for `method` with an
+/// `ERROR-CODE` attribute and, when non-empty, `UNKNOWN-ATTRIBUTES` (`420`).
+///
+/// Header cookie / transaction-id handling matches
+/// [`classic_binding_success_response`]. Reuses the modern `ERROR-CODE` and
+/// TLV encoding, but writes the classic cookie field instead of the magic
+/// cookie; it never goes through [`crate::auth::seal`] or the response
+/// `FINGERPRINT` finalizer.
+pub fn classic_error_response(
+    cookie: [u8; 4],
+    transaction_id: &TransactionId,
+    method: u16,
+    code: u16,
+    reason: &str,
+    unknown: &[u16],
+) -> Vec<u8> {
+    let mut value = Vec::with_capacity(unknown.len() * 2);
+    for attr_type in unknown {
+        value.extend_from_slice(&attr_type.to_be_bytes());
+    }
+
+    let mut body = Vec::with_capacity(12 + value.len() + 3);
+    push_attribute(&mut body, ATTR_ERROR_CODE, &error_code_value(code, reason));
+    if !value.is_empty() {
+        push_attribute(&mut body, ATTR_UNKNOWN_ATTRIBUTES, &value);
+    }
+    encode_classic_message(
+        message_type(method, MessageClass::ErrorResponse),
+        cookie,
+        transaction_id,
+        &body,
+    )
+}
+
 /// `<ERROR-CODE>` value: 2 reserved bytes, class digit, number digit, reason.
 ///
 /// RFC 5389 §15.6 keeps the class/number split so a client can match on the
@@ -1050,6 +1218,24 @@ pub(crate) fn encode_message(
     bytes.extend_from_slice(&msg_type.to_be_bytes());
     bytes.extend_from_slice(&(body.len() as u16).to_be_bytes());
     bytes.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+    bytes.extend_from_slice(transaction_id.as_bytes());
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// Encode a classic RFC 3489 frame: the 4-byte `cookie` field sits where the
+/// magic cookie would be in modern STUN.
+fn encode_classic_message(
+    msg_type: u16,
+    cookie: [u8; 4],
+    transaction_id: &TransactionId,
+    body: &[u8],
+) -> Vec<u8> {
+    debug_assert!(body.len().is_multiple_of(4), "body must be padded");
+    let mut bytes = Vec::with_capacity(HEADER_LEN + body.len());
+    bytes.extend_from_slice(&msg_type.to_be_bytes());
+    bytes.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    bytes.extend_from_slice(&cookie);
     bytes.extend_from_slice(transaction_id.as_bytes());
     bytes.extend_from_slice(body);
     bytes
@@ -2645,5 +2831,227 @@ mod tests {
         assert_eq!(response_port(&response_port_attribute(&[0x0d])), None);
         assert_eq!(response_port(&response_port_attribute(&[])), None);
         assert_eq!(response_port(&[]), None);
+    }
+
+    fn classic_frame(
+        msg_type: u16,
+        cookie: [u8; 4],
+        transaction_tail: [u8; 12],
+        attributes: &[u8],
+    ) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(HEADER_LEN + attributes.len());
+        bytes.extend_from_slice(&msg_type.to_be_bytes());
+        bytes.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&cookie);
+        bytes.extend_from_slice(&transaction_tail);
+        bytes.extend_from_slice(attributes);
+        bytes
+    }
+
+    #[test]
+    fn parse_classic_keeps_the_cookie_and_transaction_id_and_parse_still_rejects_it() {
+        let request = classic_frame(
+            BINDING_REQUEST,
+            [0xde, 0xad, 0xbe, 0xef],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            &[],
+        );
+        let classic = parse_classic(&request).unwrap();
+        assert_eq!(classic.msg_type, BINDING_REQUEST);
+        assert_eq!(classic.cookie, [0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            classic.transaction_id.as_bytes(),
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
+        assert!(classic.body.is_empty());
+        // The default parser must remain strict.
+        assert_eq!(parse(&request), Err(ParseError::BadCookie));
+        assert_eq!(peek_frame_len(&request), Err(ParseError::BadCookie));
+
+        // A classic frame may carry valid attributes too.
+        let mut attributes = Vec::new();
+        push_attribute(&mut attributes, ATTR_PADDING, &[0_u8; 4]);
+        let with_attr = classic_frame(BINDING_REQUEST, [0; 4], [0xaa; 12], &attributes);
+        let classic = parse_classic(&with_attr).unwrap();
+        assert_eq!(padding_len(classic.body), Some(4));
+    }
+
+    #[test]
+    fn parse_classic_rejects_structural_errors() {
+        let mut truncated = classic_frame(BINDING_REQUEST, [0; 4], [0; 12], &[]);
+        truncated.truncate(HEADER_LEN - 1);
+        assert!(matches!(
+            parse_classic(&truncated),
+            Err(ParseError::Truncated { .. })
+        ));
+
+        let mut leading = classic_frame(BINDING_REQUEST, [0; 4], [0; 12], &[]);
+        leading[0] |= 0x80;
+        assert_eq!(parse_classic(&leading), Err(ParseError::NotStun));
+
+        let mut unaligned = classic_frame(BINDING_REQUEST, [0; 4], [0; 12], &[]);
+        unaligned[2..4].copy_from_slice(&6_u16.to_be_bytes());
+        assert_eq!(
+            parse_classic(&unaligned),
+            Err(ParseError::UnalignedLength(6))
+        );
+
+        let mut short_body = classic_frame(BINDING_REQUEST, [0; 4], [0; 12], &[]);
+        short_body[2..4].copy_from_slice(&8_u16.to_be_bytes());
+        assert!(matches!(
+            parse_classic(&short_body),
+            Err(ParseError::Truncated { .. })
+        ));
+
+        // Attribute value runs past the end of the body.
+        let bad_attr = classic_frame(
+            BINDING_REQUEST,
+            [0; 4],
+            [0; 12],
+            &[0x00, 0x26, 0x00, 0x08, 0, 0, 0, 0],
+        );
+        assert!(matches!(
+            parse_classic(&bad_attr),
+            Err(ParseError::AttributeOverrun { .. })
+        ));
+    }
+
+    #[test]
+    fn classic_success_response_copies_cookie_and_only_emits_mapped_address() {
+        let cookie = [0x12, 0x34, 0x56, 0x78];
+        let tail = [0x9a_u8; 12];
+        let transaction_id = TransactionId(tail);
+        let peer: SocketAddr = "198.51.100.9:4242".parse().unwrap();
+        let response = classic_binding_success_response(cookie, &transaction_id, peer);
+
+        assert_eq!(
+            u16::from_be_bytes([response[0], response[1]]),
+            BINDING_SUCCESS_RESPONSE
+        );
+        let length = usize::from(u16::from_be_bytes([response[2], response[3]]));
+        assert_eq!(response.len(), HEADER_LEN + length);
+        assert_eq!(
+            length, 12,
+            "MAPPED-ADDRESS IPv4 is 8 value + 4 header bytes"
+        );
+        assert_eq!(&response[4..8], &cookie);
+        assert_eq!(&response[8..20], &tail);
+
+        let classic = parse_classic(&response).unwrap();
+        let attrs: Vec<_> = attributes(classic.body).collect();
+        assert_eq!(attrs.len(), 1, "only MAPPED-ADDRESS may be emitted");
+        assert_eq!(attrs[0].attr_type, ATTR_MAPPED_ADDRESS);
+        assert_eq!(decode_address_value(attrs[0].value), Some(peer));
+    }
+
+    #[test]
+    fn classic_error_response_encodes_error_code_and_unknown_attributes() {
+        let cookie = [0xab, 0xcd, 0xef, 0x01];
+        let tail = [0x77; 12];
+        let transaction_id = TransactionId(tail);
+
+        let response = classic_error_response(
+            cookie,
+            &transaction_id,
+            BINDING_REQUEST,
+            ERROR_UNKNOWN_ATTRIBUTE,
+            "Unknown Attribute",
+            &[0x0014, 0x0003],
+        );
+        assert_eq!(&response[4..8], &cookie);
+        assert_eq!(&response[8..20], &tail);
+        let classic = parse_classic(&response).unwrap();
+        assert_eq!(
+            classic.msg_type,
+            message_type(BINDING_REQUEST, MessageClass::ErrorResponse)
+        );
+        let attrs: Vec<_> = attributes(classic.body).collect();
+        assert_eq!(attrs[0].attr_type, ATTR_ERROR_CODE);
+        assert_eq!(
+            u16::from(attrs[0].value[2]) * 100 + u16::from(attrs[0].value[3]),
+            420
+        );
+        assert_eq!(attrs[1].attr_type, ATTR_UNKNOWN_ATTRIBUTES);
+        assert_eq!(attrs[1].value, &[0x00, 0x14, 0x00, 0x03]);
+
+        // Without unknown attributes (400 path) only ERROR-CODE is written and
+        // the error type keeps the request's method (Allocate 0x0003).
+        let bad = classic_error_response(
+            cookie,
+            &transaction_id,
+            0x0003,
+            ERROR_BAD_REQUEST,
+            "Bad Request",
+            &[],
+        );
+        let classic = parse_classic(&bad).unwrap();
+        assert_eq!(
+            classic.msg_type,
+            message_type(0x0003, MessageClass::ErrorResponse)
+        );
+        let attrs: Vec<_> = attributes(classic.body).collect();
+        assert_eq!(attrs.len(), 1);
+        assert_eq!(attrs[0].attr_type, ATTR_ERROR_CODE);
+        assert_eq!(
+            u16::from(attrs[0].value[2]) * 100 + u16::from(attrs[0].value[3]),
+            400
+        );
+    }
+
+    #[test]
+    fn inspect_cookieless_recognizes_requests_and_indications_only() {
+        let mut request = classic_frame(BINDING_REQUEST, [0; 4], [0x42; 12], &[]);
+        assert_eq!(
+            inspect_cookieless(&request),
+            Some(CookielessMessage::Request {
+                method: 0x0001,
+                transaction_id: TransactionId([0x42; 12]),
+            })
+        );
+
+        // Allocate request method 0x0003, no cookie.
+        request[0..2].copy_from_slice(&0x0003_u16.to_be_bytes());
+        assert_eq!(
+            inspect_cookieless(&request),
+            Some(CookielessMessage::Request {
+                method: 0x0003,
+                transaction_id: TransactionId([0x42; 12]),
+            })
+        );
+
+        // Indication (Binding indication = 0x0011).
+        let indication = classic_frame(0x0011, [0; 4], [0x43; 12], &[]);
+        assert_eq!(
+            inspect_cookieless(&indication),
+            Some(CookielessMessage::Indication)
+        );
+
+        // A correct magic cookie means "normal parser", never cookieless.
+        let modern = binding_request([0x44; 12], &[]);
+        assert_eq!(inspect_cookieless(&modern), None);
+
+        // Response classes are not answered.
+        let response = classic_frame(BINDING_SUCCESS_RESPONSE, [0; 4], [0; 12], &[]);
+        assert_eq!(inspect_cookieless(&response), None);
+
+        // Malformed / non-STUN shapes stay on the existing error path.
+        let short = [0_u8; HEADER_LEN - 1];
+        assert_eq!(inspect_cookieless(&short), None);
+        let mut leading = request.clone();
+        leading[0] |= 0x80;
+        assert_eq!(inspect_cookieless(&leading), None);
+        let mut unaligned = request.clone();
+        unaligned[2..4].copy_from_slice(&6_u16.to_be_bytes());
+        assert_eq!(inspect_cookieless(&unaligned), None);
+        let mut overrun = request.clone();
+        overrun[2..4].copy_from_slice(&8_u16.to_be_bytes());
+        assert_eq!(inspect_cookieless(&overrun), None);
+        let bad_attr = classic_frame(
+            BINDING_REQUEST,
+            [0; 4],
+            [0; 12],
+            &[0x00, 0x26, 0x00, 0x08, 0, 0, 0, 0],
+        );
+        assert_eq!(inspect_cookieless(&bad_attr), None);
     }
 }

@@ -66,7 +66,15 @@ Options:
 
       --mapped-address
           also emit the legacy MAPPED-ADDRESS (0x0001) next to XOR-MAPPED-ADDRESS, for RFC 3489-era
-          clients; off by default (response bytes stay unchanged)
+          clients; off by default (response bytes stay unchanged). This only adds an attribute to a
+          modern response; it does not accept RFC 3489 clients without a magic cookie (see
+          --rfc3489-compat)
+
+      --rfc3489-compat
+          accept RFC 3489 classic (no magic cookie) Binding requests over plain UDP; off by default.
+          Answers only MAPPED-ADDRESS, copying the request's 4-byte cookie field and 16-byte
+          transaction id. Unauthenticated basic STUN only: cannot be combined with authentication,
+          --turn or --alternate-server. UDP only (never TCP/TLS/DTLS)
 
       --no-software-attribute
           omit SOFTWARE from STUN Binding success responses (coturn --no-software-attribute); off by
@@ -277,6 +285,7 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
 ```
 
 - 裸 `rstun`（无子命令）**打印帮助并以退出码 2 结束**：不给参数属于用法错误，
@@ -289,9 +298,20 @@ Options:
   40 字节不追加，TURN 响应不变）与 `--no-software-attribute`（省略 STUN Binding 成功响应的
   `SOFTWARE`，TURN 成功响应仍带）；两者默认关闭，响应字节与旧版逐字节一致。
   `--fingerprint` 的反射防护估算包含 +8 字节（见[抗滥用](rate-limit.md)）。
+- **RFC 3489 经典客户端兼容** `--rfc3489-compat`（默认关闭；env `RSTUN_RFC3489_COMPAT`）：
+  开启后仅在**普通明文 UDP 监听**上接受无 magic cookie 的结构合法 RFC 3489 Binding 请求，
+  经典成功响应把请求 `bytes[4..8]` 原样复制到响应同位置并回显 `bytes[8..20]`，且**只带
+  `MAPPED-ADDRESS`**（不输出 `XOR-MAPPED-ADDRESS`/`SOFTWARE`/`FINGERPRINT`/RFC 5780 属性，
+  `--mapped-address`/`--fingerprint`/`--no-software-attribute` 只作用于现代路径）。经典未知必需
+  属性回经典 `420` + `UNKNOWN-ATTRIBUTES`，非 Binding 回经典 `<method> Error Response 400`，
+  indication/response 静默丢弃。它只提供**未认证基础 STUN**：与任何鉴权配置、`--turn` 或
+  `--alternate-server`（含 `--alternate-allow-anonymous`）组合会**启动失败**；TCP/TLS/DTLS 上
+  无 cookie 请求不按 RFC 3489 处理（见[协议行为](protocol.md)）。`--mapped-address` 本身只是让
+  现代响应多带旧属性，**不接受** RFC 3489 客户端。
 - 新开关同样可用环境变量配置：`--alternate-allow-anonymous` ⇔
   `RSTUN_ALTERNATE_ALLOW_ANONYMOUS`、`--fingerprint` ⇔ `RSTUN_FINGERPRINT`、
-  `--no-software-attribute` ⇔ `RSTUN_NO_SOFTWARE_ATTRIBUTE`。`--alternate-server` 默认严格模式
+  `--no-software-attribute` ⇔ `RSTUN_NO_SOFTWARE_ATTRIBUTE`、
+  `--rfc3489-compat` ⇔ `RSTUN_RFC3489_COMPAT`。`--alternate-server` 默认严格模式
   要求已配置任一鉴权方式（长期 `--realm` + `--auth-secret` + 用户，或短期
   `--auth-user`/`--auth-pass`），匿名回退需显式 `--alternate-allow-anonymous`
   （见 [协议行为](protocol.md) 与 [鉴权](auth.md)）。
@@ -311,3 +331,10 @@ Options:
   则握手失败。DTLS 监听（独立 STUN 与 TURN）因 `webrtc-dtls 0.12` 不支持 ALPN 扩展协商而保持
   专用端口、不协商 ALPN（见 [TURN](turn.md) 与 [FAQ](faq.md)）。
   `--stun-tls-listen` / `--stun-dtls-listen` 不参与 TURN 集群端口集合/ownership 校验。
+- **鉴权属性长度边界**：`--realm` 必须非空且少于 128 字符；`--auth-user` / `--auth-file` 的
+  用户名必须少于 509 UTF-8 字节（违反启动失败，不静默截断）；运行期认证属性值超限/非 UTF-8 按
+  值错误 `401`（见[鉴权](auth.md)）。
+- **DTLS 无 cookie 请求**（RFC 8489 §11）：独立 STUN DTLS 与 TURN DTLS 在已建立会话内收到无
+  magic cookie 的结构合法 STUN **请求**回标准 `500 Server Error`（带 magic cookie 与请求后
+  12 字节 transaction id、method 取自请求），无 cookie indication 静默丢弃；`--rfc3489-compat`
+  绝不作用于 DTLS（见[协议行为](protocol.md)）。

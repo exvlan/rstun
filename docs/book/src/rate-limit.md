@@ -74,6 +74,10 @@ TURN TLS 一样，`accept` 时占用**连接级**在途槽位、每帧检查速�
 握手失败不占请求计数。请求计数沿用 `transport="tcp"`（TLS）与 `transport="udp"`（DTLS）。
 见 [协议行为 · 独立 STUN TLS/DTLS](protocol.md#独立-stun-over-tls--dtls--stun-tls-listen----stun-dtls-listen)。
 
+**`--rfc3489-compat` 经典 UDP 路径**同样位于既有 UDP 准入/限速/在途计数之内：经典请求的
+`received` / `answered` / `ignored` / `dropped` / `error` 计数沿用同一套口径；默认关闭时行为
+与计数不变。
+
 ## 反射防护（核心）
 
 `RESPONSE-PORT`（把响应发到任意**目的端口**）和 `CHANGE-REQUEST`（把响应从**另一个源地址**发出，

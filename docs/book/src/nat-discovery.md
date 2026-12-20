@@ -35,6 +35,11 @@ rstun server \
   `CHANGE-REQUEST` 时按 RFC 5780 §6 回 **`420` + `UNKNOWN-ATTRIBUTES` 列出 `CHANGE-REQUEST`
   （0x0003）**（该 socket 无法换源；TCP 上仍忽略并沿原连接回 200）。`--alt-listen` 存在时
   **必须至少有一个 IPv4 `--listen`**：`--listen-v6` 不计入 primary 选择（`change-ip` 是 v4 语义）。
+- **与 `--mapped-address` / `--rfc3489-compat` 的区别**：RFC 5780 路径的成功响应无论
+  `--mapped-address` 与否都同时带 `MAPPED-ADDRESS` + `XOR-MAPPED-ADDRESS`；`--mapped-address`
+  只是给普通现代响应补旧属性，**不接受**无 magic cookie 的 RFC 3489 客户端。
+  `--rfc3489-compat` 的经典响应**不**输出 RFC 5780 属性（`RESPONSE-ORIGIN` / `OTHER-ADDRESS` /
+  `PADDING` 等）且与 `--alternate-server` 互斥，不参与集群联邦。
 
 > **为什么 wildcard 必须拒绝（不是「实现限制」而是「必然错答」）**：绑 `0.0.0.0` 时本机所有
 > 地址共用一个 socket，回包源地址由内核按默认路由 / 策略路由**替我们挑**（通常是主 IP）。

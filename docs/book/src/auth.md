@@ -54,10 +54,16 @@ TURN 复用同一套长期凭据，另有 `--rest-secret`（见 [TURN](turn.md)�
   - `--auth-require-sha256` 只广告 SHA256：legacy MD5 客户端仍被策略拒绝（401）；显式协商必须
     选 SHA256 才进入完整性校验（显式 MD5 因不在广告列表而 400）。
 - **检查顺序（RFC 8489 §9.2.4）**：缺失必备属性（无 `USERNAME` 且无 `USERHASH`、缺 `REALM`、
-  缺 `NONCE`）→ **400**；nonce 结构/签名无效（含 cookie/安全特性/算法列表/端口不匹配）→
-  **401**；bid-down 失败 → **400**；`REALM` 不符 → **401**；身份属性无效（未知用户、
-  `USERHASH` 长度≠32、`--auth-require-sha256` 拒绝 MD5）→ **401**；完整性 MAC 不符 → **401**；
-  nonce 是本服务签发但已过期 → **438**（带新 nonce）。**过期但 MAC 不符按 RFC 先回 401**。
+  缺 `NONCE`）→ **400**；nonce 结构/签名无效或非 UTF-8/超长 → **401**；bid-down 失败 →
+  **400**；`REALM` 不符/无效 → **401**；身份属性无效（未知用户、`USERNAME` ≥509 UTF-8 字节或
+  非 UTF-8、`USERHASH` 长度≠32、`--auth-require-sha256` 拒绝 MD5）→ **401**；完整性 MAC 不符 →
+  **401**；nonce 是本服务签发但已过期 → **438**（带新 nonce）。**过期但 MAC 不符按 RFC 先回
+  401**。
+- **属性长度/UTF-8 边界（RFC 8489 §14）**：`USERNAME` 必须**少于 509 UTF-8 字节**；`REALM` /
+  `NONCE`（以及服务端发出的 `SOFTWARE` / reason phrase）必须**少于 128 字符**。运行期越界或
+  非 UTF-8 按**值错误**处理（`401`，保留上述顺序）；启动配置 `--realm` 非空且 <128 字符、
+  `--auth-user` / `--auth-file` 用户名 <509 UTF-8 字节，违反则**启动失败**不截断。
+  `SOFTWARE` / reason phrase 的固定值由测试锁定 <128 字符。
 - **缺失 ≠ 无效**：请求缺 `REALM` / `NONCE` / 身份属性（`USERNAME` 与 `USERHASH` 都没有）→
   **400**；属性齐全但值不对（realm 不符、用户不存在、`USERHASH` 不是 32 字节、MAC 不匹配、
   nonce 无效）→ **401**。长期请求完全没有 `MESSAGE-INTEGRITY(-SHA256)` → 401 挑战。
@@ -65,7 +71,10 @@ TURN 复用同一套长期凭据，另有 `--rest-secret`（见 [TURN](turn.md)�
   依赖）；`USERNAME` 与 `USERHASH` 的比对同样走它（避免用户名存在性时序探测）。
 - `USERHASH`（§14.4）可替代 `USERNAME`，此时请求里**没有**明文用户名。值必须是**完整**的
   `SHA256(username:realm)`（**32 字节**）；16 字节的截断值不是 `USERHASH`，按值无效回 401。
-  显式协商 MD5 KDF 与 `USERHASH` 同用也会被拒（401）。
+  **legacy MD5 分支下 `USERHASH` 可认证**（key = MD5(username:realm:password)，向服务端
+  已知用户逐个常量时间比对哈希）；**显式协商 MD5 KDF + `USERHASH` 仍被拒（401）**（RFC 8489
+  §9.2.4 不允许该组合）。`MESSAGE-INTEGRITY-SHA256` 只接受完整 **32 字节**，未声明截断协商，
+  16/24/28 字节一律 401。
 - **nonce 无状态 + RFC 8489 nonce cookie**：`NONCE` 值固定 **35 个字符**：
   - 13 字符 nonce cookie = `obMatJos2` + 4 字符标准 base64 的 24 位安全特性值。按已核实勘误
     6290（bit0 为最低位、bit23 为最高位），`Password algorithms = bit0`、
@@ -140,6 +149,9 @@ TURN 复用同一套长期凭据，另有 `--rest-secret`（见 [TURN](turn.md)�
   请求得到**签名**的 300；未配置鉴权时启动失败（先于端口绑定校验）。显式
   `--alternate-allow-anonymous` 保留鉴权前匿名未签名 300 的旧行为（登记为与 RFC 5389 §15.6 /
   RFC 8489 §14.8 MUST 冲突的已知偏离）。
+- **`--rfc3489-compat` 与鉴权互斥**：经典 RFC 3489 UDP 兼容只提供未认证基础 STUN，与任何鉴权
+  配置（含 `--realm` / `--auth-user` / `--auth-pass` / `--auth-file`）组合会在绑定前启动失败；
+  不会出现绕过鉴权的经典路径。
 - **安全监听上的 Binding（TLS/DTLS）**：鉴权逻辑与传输无关。独立 STUN 监听
   （`--stun-tls-listen` / `--stun-dtls-listen`，不需要 `--turn` 或凭据）与 TURN 安全监听上的
   Binding 回退都走 `decide_guarded`：配置凭据后同样经受 401 挑战 → 签名 200 / 438 / bid-down

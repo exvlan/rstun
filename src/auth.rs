@@ -99,6 +99,11 @@ const MI_SHA256_LEN: usize = 32;
 /// `USERHASH` value length: the **whole** SHA-256 digest (RFC 8489 §14.4),
 /// 32 bytes — not a truncated prefix.
 const USERHASH_LEN: usize = 32;
+/// RFC 8489 §14.3: a `USERNAME` value must be **fewer than 509** UTF-8 bytes.
+pub const USERNAME_MAX_BYTES: usize = 509;
+/// RFC 8489 §14 (REALM §14.9, NONCE §14.10, SOFTWARE §14.14, ERROR-CODE reason
+/// phrase): text values must be **fewer than 128** characters.
+pub const TEXT_MAX_CHARS: usize = 128;
 /// Nonce payload layout: 5-byte expiry + 11-byte HMAC tag = 16 bytes → 22
 /// base64url chars, prefixed by the 13-character nonce cookie → 35 characters.
 const NONCE_LEN: usize = 16;
@@ -429,6 +434,9 @@ impl Auth {
             // Same RFC 8489 §9.1.3 rule: the pair is mandatory.
             return Err(Rejection::BadRequest);
         };
+        if !valid_username(username) {
+            return Err(Rejection::Unauthorized);
+        }
         let Ok(username) = std::str::from_utf8(username) else {
             return Err(Rejection::Unauthorized);
         };
@@ -486,6 +494,9 @@ impl Auth {
         let Some(nonce) = attribute(body, ATTR_NONCE) else {
             return Err(Rejection::BadRequest);
         };
+        if !valid_text(nonce) {
+            return Err(Rejection::Unauthorized);
+        }
         let Ok(nonce) = std::str::from_utf8(nonce) else {
             return Err(Rejection::Unauthorized);
         };
@@ -526,8 +537,20 @@ impl Auth {
         };
 
         // A client challenged by another realm would derive a different key, so
-        // a mismatching REALM can never authenticate.
-        if attribute(body, ATTR_REALM) != Some(self.realm.as_bytes()) {
+        // a mismatching REALM can never authenticate. A value over the RFC 8489
+        // length limit or not valid UTF-8 is a *value* error (401), never a
+        // missing-attribute 400 (that was rejected above).
+        let realm_value = attribute(body, ATTR_REALM);
+        if !realm_value.is_some_and(valid_text) || realm_value != Some(self.realm.as_bytes()) {
+            return Err(Rejection::Unauthorized);
+        }
+
+        // A `USERNAME` that is not valid UTF-8 or is 509+ bytes is a value
+        // error (401) for stored and REST credentials alike. Kept after the
+        // bid-down branch so its existing 400 precedence is unchanged.
+        if let Some(username) = attribute(body, ATTR_USERNAME)
+            && !valid_username(username)
+        {
             return Err(Rejection::Unauthorized);
         }
 
@@ -663,6 +686,9 @@ impl Auth {
         let Some(username) = attribute(body, ATTR_USERNAME) else {
             return Err(Rejection::Unauthorized);
         };
+        if !valid_username(username) {
+            return Err(Rejection::Unauthorized);
+        }
         // Constant-time comparison: a plain `==` stops at the first differing
         // byte, which leaks how much of a guessed user name was right.
         self.users
@@ -1128,6 +1154,21 @@ fn password_algorithm(body: &[u8]) -> Result<Option<KeyAlgorithm>, ()> {
     KeyAlgorithm::from_id(id).map(Some).ok_or(())
 }
 
+/// RFC 8489 §14.3: a `USERNAME` is valid only if fewer than 509 UTF-8 bytes
+/// and valid UTF-8. An overlong/non-UTF-8 value is a value error (401), never a
+/// missing-attribute 400.
+fn valid_username(value: &[u8]) -> bool {
+    value.len() < USERNAME_MAX_BYTES && std::str::from_utf8(value).is_ok()
+}
+
+/// RFC 8489 §14: `REALM` / `NONCE` / `SOFTWARE` / reason phrase values must be
+/// fewer than 128 characters (and valid UTF-8).
+fn valid_text(value: &[u8]) -> bool {
+    std::str::from_utf8(value)
+        .ok()
+        .is_some_and(|text| text.chars().count() < TEXT_MAX_CHARS)
+}
+
 /// First value of `attr_type` in `body` (attribute order is preserved by the
 /// encoder, so "first" is the meaningful one for every attribute we read).
 ///
@@ -1272,6 +1313,14 @@ pub fn read_users(path: &Path) -> Result<Vec<User>, String> {
         };
         if username.is_empty() {
             return Err(format!("{}:{}: empty user name", path.display(), index + 1));
+        }
+        if username.len() >= USERNAME_MAX_BYTES {
+            return Err(format!(
+                "{}:{}: user name must be fewer than {USERNAME_MAX_BYTES} UTF-8 bytes \
+                 (RFC 8489 §14.3)",
+                path.display(),
+                index + 1
+            ));
         }
         users.push(User {
             username: username.to_string(),
@@ -2712,6 +2761,271 @@ mod tests {
         std::fs::write(&invalid, "# only comments\n").unwrap();
         assert!(read_users(&invalid).unwrap_err().contains("no credentials"));
         assert!(read_users(&directory.join("missing")).is_err());
+
+        // RFC 8489 §14.3: usernames must be fewer than 509 UTF-8 bytes.
+        let boundary = directory.join("boundary");
+        let ok_name = "a".repeat(USERNAME_MAX_BYTES - 1);
+        std::fs::write(&boundary, format!("{ok_name}:pass\n")).unwrap();
+        let users = read_users(&boundary).unwrap();
+        assert_eq!(users[0].username.len(), USERNAME_MAX_BYTES - 1);
+        let too_long = "a".repeat(USERNAME_MAX_BYTES);
+        std::fs::write(&boundary, format!("{too_long}:pass\n")).unwrap();
+        let error = read_users(&boundary).unwrap_err();
+        assert!(error.contains("509"), "{error}");
+        assert!(error.contains("user name"), "{error}");
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn auth_values_obey_the_rfc8489_length_and_utf8_bounds() {
+        let now = at(1_700_000_000);
+        let length = USERNAME_MAX_BYTES - 1;
+
+        // Short-term: 508-byte username matches and authenticates; 509 bytes
+        // and non-UTF-8 are value errors (401), never a 400 or a drop.
+        let long_user = "a".repeat(length);
+        let short = Auth::short_term(vec![User {
+            username: long_user.clone(),
+            password: "pass".to_string(),
+        }]);
+        let frame = sign_request(
+            &[(ATTR_USERNAME, long_user.as_bytes().to_vec())],
+            b"pass",
+            KeyAlgorithm::Md5,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert!(short.verify(&frame, &message, CLIENT, now).is_ok());
+
+        let too_long = format!("{}b", "a".repeat(length));
+        assert_eq!(too_long.len(), USERNAME_MAX_BYTES);
+        let frame = sign_request(
+            &[(ATTR_USERNAME, too_long.into_bytes())],
+            b"pass",
+            KeyAlgorithm::Md5,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            short.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::Unauthorized)
+        );
+        let frame = sign_request(
+            &[(ATTR_USERNAME, vec![0xff, 0xfe])],
+            b"pass",
+            KeyAlgorithm::Md5,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            short.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::Unauthorized)
+        );
+
+        // Long-term: configured realm 127 characters; the matching 127-char
+        // REALM authenticates, while 128 chars / non-UTF-8 is 401.
+        let realm = "r".repeat(TEXT_MAX_CHARS - 1);
+        let long = Auth::long_term(
+            realm.clone(),
+            b"nonce-secret".to_vec(),
+            vec![User {
+                username: long_user.clone(),
+                password: "pass".to_string(),
+            }],
+            Duration::from_secs(DEFAULT_NONCE_LIFETIME),
+            false,
+        );
+        let nonce = long.issue_nonce(CLIENT, now);
+        let key = long_term_key(KeyAlgorithm::Md5, &long_user, &realm, "pass");
+        let verify = |username: Vec<u8>, realm: Vec<u8>, nonce: Vec<u8>| {
+            let frame = sign_request(
+                &[
+                    (ATTR_USERNAME, username),
+                    (ATTR_REALM, realm),
+                    (ATTR_NONCE, nonce),
+                ],
+                &key,
+                KeyAlgorithm::Md5,
+            );
+            let message = protocol::parse(&frame).unwrap();
+            long.verify(&frame, &message, CLIENT, now)
+        };
+        assert!(
+            verify(
+                long_user.as_bytes().to_vec(),
+                realm.as_bytes().to_vec(),
+                nonce.as_bytes().to_vec()
+            )
+            .is_ok()
+        );
+
+        // 509-byte username on the matching request → 401.
+        let too_long = format!("{}b", "a".repeat(length));
+        assert_eq!(
+            verify(
+                too_long.into_bytes(),
+                realm.as_bytes().to_vec(),
+                nonce.as_bytes().to_vec()
+            ),
+            Err(Rejection::Unauthorized)
+        );
+        // Non-UTF-8 username → 401.
+        assert_eq!(
+            verify(
+                vec![0xff, 0xfe],
+                realm.as_bytes().to_vec(),
+                nonce.as_bytes().to_vec()
+            ),
+            Err(Rejection::Unauthorized)
+        );
+        // 128-character REALM → 401.
+        let long_realm = format!("{}r", realm);
+        assert_eq!(long_realm.chars().count(), TEXT_MAX_CHARS);
+        assert_eq!(
+            verify(
+                long_user.as_bytes().to_vec(),
+                long_realm.into_bytes(),
+                nonce.as_bytes().to_vec()
+            ),
+            Err(Rejection::Unauthorized)
+        );
+        // Non-UTF-8 REALM → 401.
+        assert_eq!(
+            verify(
+                long_user.as_bytes().to_vec(),
+                vec![0xff, 0xfe],
+                nonce.as_bytes().to_vec()
+            ),
+            Err(Rejection::Unauthorized)
+        );
+        // Overlong / non-UTF-8 NONCE → 401 (before any bid-down/400 branch).
+        assert_eq!(
+            verify(
+                long_user.as_bytes().to_vec(),
+                realm.as_bytes().to_vec(),
+                vec![b'x'; TEXT_MAX_CHARS]
+            ),
+            Err(Rejection::Unauthorized)
+        );
+        assert_eq!(
+            verify(
+                long_user.as_bytes().to_vec(),
+                realm.as_bytes().to_vec(),
+                vec![0xff, 0xfe]
+            ),
+            Err(Rejection::Unauthorized)
+        );
+        // Missing NONCE stays a 400 (missing attribute rule unchanged).
+        let frame = sign_request(
+            &[
+                (ATTR_USERNAME, long_user.as_bytes().to_vec()),
+                (ATTR_REALM, realm.as_bytes().to_vec()),
+            ],
+            &key,
+            KeyAlgorithm::Md5,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            long.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::BadRequest)
+        );
+    }
+
+    #[test]
+    fn userhash_works_with_legacy_md5_but_not_explicit_md5() {
+        let auth = auth();
+        let now = at(1_700_000_000);
+        let nonce = auth.issue_nonce(CLIENT, now);
+        let hash = userhash("user", "example.org");
+        let md5_key = long_term_key(KeyAlgorithm::Md5, "user", "example.org", "pass");
+
+        // Legacy branch (no PASSWORD-*): USERHASH + MD5 key + MESSAGE-INTEGRITY
+        // authenticates and answers with MESSAGE-INTEGRITY.
+        let frame = sign_request(
+            &[
+                (ATTR_USERHASH, hash.to_vec()),
+                (ATTR_REALM, b"example.org".to_vec()),
+                (ATTR_NONCE, nonce.as_bytes().to_vec()),
+            ],
+            &md5_key,
+            KeyAlgorithm::Md5,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        let identity = auth.verify(&frame, &message, CLIENT, now).unwrap();
+        assert_eq!(identity.integrity, KeyAlgorithm::Md5);
+        assert_eq!(identity.key, md5_key);
+        let response = seal(plain_response(), &identity);
+        assert_single_integrity(&response, KeyAlgorithm::Md5, &md5_key);
+
+        // Explicit MD5 negotiation + USERHASH is still 401 (RFC 8489 §9.2.2).
+        let frame = sign_request(
+            &[
+                (ATTR_USERHASH, hash.to_vec()),
+                (ATTR_REALM, b"example.org".to_vec()),
+                (ATTR_NONCE, nonce.as_bytes().to_vec()),
+                (ATTR_PASSWORD_ALGORITHMS, auth.password_algorithms_value()),
+                (
+                    ATTR_PASSWORD_ALGORITHM,
+                    password_algorithm_value(KeyAlgorithm::Md5),
+                ),
+            ],
+            &md5_key,
+            KeyAlgorithm::Md5,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            auth.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn mi_sha256_only_accepts_the_full_thirty_two_byte_value() {
+        let short = Auth::short_term(vec![user()]);
+        let now = at(1_700_000_000);
+
+        // A correctly signed full 32-byte MI-SHA256 verifies.
+        let frame = sign_request(
+            &[(ATTR_USERNAME, b"user".to_vec())],
+            b"pass",
+            KeyAlgorithm::Sha256,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert!(short.verify(&frame, &message, CLIENT, now).is_ok());
+
+        // Truncated values (16/24/28 bytes) — even with a real prefix of the
+        // HMAC — are rejected: this server does not advertise truncation.
+        for truncate in [16_usize, 24, 28] {
+            let mut frame = request(&[(ATTR_USERNAME, b"user".to_vec())]);
+            let total = (frame.len() - HEADER_LEN + 4 + truncate) as u16;
+            frame[2..4].copy_from_slice(&total.to_be_bytes());
+            let mac = hmac_sha256(b"pass", &frame);
+            frame.extend_from_slice(&ATTR_MESSAGE_INTEGRITY_SHA256.to_be_bytes());
+            frame.extend_from_slice(&(truncate as u16).to_be_bytes());
+            frame.extend_from_slice(&mac[..truncate]);
+            let message = protocol::parse(&frame).unwrap();
+            assert_eq!(
+                short.verify(&frame, &message, CLIENT, now),
+                Err(Rejection::Unauthorized),
+                "truncated MI-SHA256 ({truncate} bytes) must be 401"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_username_and_text_helpers_lock_the_boundaries() {
+        assert!(valid_username(b"user"));
+        assert!(valid_username(&[b'a'; USERNAME_MAX_BYTES - 1]));
+        assert!(!valid_username(&[b'a'; USERNAME_MAX_BYTES]));
+        assert!(!valid_username(&[0xff, 0xfe]));
+
+        assert!(valid_text(b"example.org"));
+        let ok = "r".repeat(TEXT_MAX_CHARS - 1);
+        assert!(valid_text(ok.as_bytes()));
+        let too_long = "r".repeat(TEXT_MAX_CHARS);
+        assert!(!valid_text(too_long.as_bytes()));
+        assert!(!valid_text(&[0xff, 0xfe]));
+        // Counted in characters, not UTF-8 bytes: 127 two-byte chars are fine.
+        let unicode = "漢".repeat(TEXT_MAX_CHARS - 1);
+        assert!(valid_text(unicode.as_bytes()));
+        let unicode_long = "漢".repeat(TEXT_MAX_CHARS);
+        assert!(!valid_text(unicode_long.as_bytes()));
     }
 }

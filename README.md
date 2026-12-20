@@ -19,9 +19,9 @@
 
 **范围声明（先读）**：本服务只做**小规模**的 STUN/TURN —— RFC 5389 Binding
 （+ 可选的 RFC 5780 NAT 行为发现）+ **可选的**鉴权（RFC 5389 §10 短期/长期凭据 +
-RFC 8489 §9.1/§9.2 的 `MESSAGE-INTEGRITY-SHA256`、响应单一完整性属性、nonce cookie / 源 `IP:port` 绑定、SHA256/USERHASH，**默认关闭**）+ **可选的 RFC 8656 中继**
+RFC 8489 §9.1/§9.2 的 `MESSAGE-INTEGRITY-SHA256`、响应单一完整性属性、nonce cookie / 源 `IP:port` 绑定、SHA256/USERHASH、属性长度/UTF-8 边界，**默认关闭**）+ **可选的 RFC 8656 中继**
 （`--turn`，**默认关闭、缺长期凭据拒绝启动**）：UDP / TCP 客户端传输、`turns:`（TLS）、
-DTLS 1.2、TURN REST 临时凭据（coturn `use-auth-secret`）、每 allocation 带宽配额、
+DTLS 1.2（含 RFC 8489 §11 无 magic cookie 请求回 `500`）、TURN REST 临时凭据（coturn `use-auth-secret`）、每 allocation 带宽配额、
 **证书热加载**（`SIGHUP` 或文件轮询：默认 30s，`--tls-cert-poll` 可调、`0` = 只认 `SIGHUP`；
 不重启、不中断监听）。
 RFC 6062 的 TCP allocation（`--turn-tcp-relay`，默认关）也支持，**出站与被动两种方向**：
@@ -65,7 +65,7 @@ Release 的 `rstun-full-*` 或镜像）：
 
 | 主题 | 内容 | 文档 |
 | --- | --- | --- |
-| 协议行为 | 请求 → 响应表、RFC 5389/5780/8489/8445 覆盖、错误码矩阵（300/400/401/420/438/500）、420 的已知属性表、`--mapped-address` / `--no-software-attribute` / `--check-fingerprint` / `--fingerprint` / `--alternate-server` | [`docs/book/src/protocol.md`](docs/book/src/protocol.md) |
+| 协议行为 | 请求 → 响应表、RFC 5389/5780/8489/8445 覆盖、错误码矩阵（300/400/401/420/438/500）、420 的已知属性表、`--mapped-address` / `--rfc3489-compat`（`RSTUN_RFC3489_COMPAT`，opt-in RFC 3489 经典 UDP）/ `--no-software-attribute` / `--check-fingerprint` / `--fingerprint` / `--alternate-server` | [`docs/book/src/protocol.md`](docs/book/src/protocol.md) |
 | 鉴权 | 短期 / 长期凭据、`--auth-file`、`MESSAGE-INTEGRITY-SHA256`、单响应完整性属性、nonce cookie / 源端口绑定、bid-down | [`docs/book/src/auth.md`](docs/book/src/auth.md) |
 | RFC 5780 | 四 socket、`CHANGE-REQUEST` / `RESPONSE-PORT` / `PADDING` | [`docs/book/src/nat-discovery.md`](docs/book/src/nat-discovery.md) |
 | 抗滥用 | 限速、在途上限、反射防护、allow/deny | [`docs/book/src/rate-limit.md`](docs/book/src/rate-limit.md) |
@@ -326,7 +326,8 @@ RSTUN_LISTEN=0.0.0.0:3478 RSTUN_TCP=1 RSTUN_REALM=example.org \
 - 列表型用逗号：`RSTUN_LISTEN="10.0.0.5:3478,10.0.0.6:3478"`、`RSTUN_DENY="10.0.0.0/8,192.168.0.0/16"`。
   **列表不合并**：命令行给了 `--listen` 就以命令行为准，`RSTUN_LISTEN` 整条被忽略。
   独立 STUN 安全监听同样映射：`RSTUN_STUN_TLS_LISTEN` / `RSTUN_STUN_DTLS_LISTEN`。
-- 开关型：`1/true/yes/on` 为开，`0/false/no/off`（含空串）为关。
+- 开关型：`1/true/yes/on` 为开，`0/false/no/off`（含空串）为关；例如 `--rfc3489-compat` ⇔
+  `RSTUN_RFC3489_COMPAT`（`RSTUN_FINGERPRINT` / `RSTUN_NO_SOFTWARE_ATTRIBUTE` 等同理）。
 - **空字符串 = 未设置**：compose 里 `${RSTUN_REALM:-}` 这种写法会把变量留成空串，它不会被当成
   「显式空值」而启动失败（`--realm ""` 那种显式空值仍由 flag 校验拒绝）。
 - 解析失败 → **启动失败并指明来源**（`RSTUN_ALT_PORT: invalid value …`），不会静默忽略。
@@ -552,10 +553,10 @@ OpenSSL/libssl-dev）。引入它们的原因：鉴权要 HMAC-SHA1、HMAC-SHA25
 ## 测试
 
 ```bash
-cargo test                        # lean（默认）：385 个单测
-cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：405 个
-# lean：3 crc32 + 38 protocol + 12 rfc5780 + 28 auth + 27 limit + 36 ops + 70 turn + 40 cluster + 5 cluster_config + 118 服务测试 + 8 interop
-# full：服务测试 118→136（+20 个 TLS/DTLS/材料用例，−2 个 lean-only 拒绝用例）+ ops 36→38（+2 个证书作用域用例），共 405
+cargo test                        # lean（默认）：406 个单测
+cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：429 个
+# lean：3 crc32 + 43 protocol + 12 rfc5780 + 32 auth + 27 limit + 37 ops + 70 turn + 40 cluster + 5 cluster_config + 129 服务测试 + 8 interop
+# full：服务测试 129→150（+23 个 TLS/DTLS/材料用例，−2 个 lean-only 拒绝用例）+ ops 37→39（+2 个证书作用域用例），共 429
 ```
 
 覆盖：
@@ -631,6 +632,19 @@ cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验�
   `--alternate-server`；启动校验拒绝半配置）、重定向优先于 `CHANGE-REQUEST`/420、
   非 Binding 仍 400；`500` 的映射表（三种地址错误不映射、其余映射）与 40 字节响应，
   以及 Linux 上真实 `send_to` 失败（`RESPONSE-PORT 0`）触发 500 的 e2e。
+- **RFC 3489 经典兼容 / DTLS 500 / 鉴权边界**：
+  `--rfc3489-compat`（`RSTUN_RFC3489_COMPAT`）默认关闭时无 cookie/错 cookie 仍丢弃且字节冻结不变；
+  开启后 UDP 经典成功响应复制请求 bytes[4..20]、仅带 `MAPPED-ADDRESS`（无 `XOR-MAPPED-ADDRESS`/
+  `SOFTWARE`/`FINGERPRINT`/RFC 5780 属性，现代 `--mapped-address` 单独不接纳经典客户端），
+  未知必需属性（含 RFC 5389 §12.2 的 `RESPONSE-ADDRESS` 0x0002 与 `CHANGE-REQUEST` 0x0003）→ 经典
+  420，非 Binding → 经典 400，indication/response 丢弃，畸形计数；与鉴权/`--turn`/
+  `--alternate-server` 互斥启动失败，TCP/TLS/DTLS 不走经典路径。独立 STUN DTLS 与 TURN DTLS
+  会话内无 cookie Request → 标准 40 字节 `500 Server Error`（MAGIC_COOKIE + 请求 transaction id、
+  保留 method），无 cookie indication 忽略、畸形仍计数，`--rfc3489-compat` 不影响 DTLS。鉴权边界：
+  运行期 `USERNAME` 508/509 字节与 `REALM`/`NONCE` 127/128 字符（含非 UTF-8 → 401），启动拒绝
+  `--realm` ≥128 字符与 CLI/`--auth-file` 用户名 ≥509 UTF-8 字节；`USERHASH` + legacy MD5 200/MI、
+  显式 MD5 401、MI-SHA256 16/24/28 字节截断 401；服务端 `SOFTWARE` 与 STUN/TURN reason 文案
+  <128 字符。
 - **Binding over TLS/DTLS（full）**：真实 `tokio-rustls` / `webrtc-dtls` 连接 -> `--turn` TLS/DTLS
   监听上的非 TURN Binding 帧落到 `decide_guarded`：匿名得到 401 挑战（REALM/NONCE/
   PASSWORD-ALGORITHMS），长期凭据签名得到 200 + `XOR-MAPPED-ADDRESS` + 可验签 `MESSAGE-INTEGRITY`。

@@ -158,6 +158,7 @@
 | --- | --- |
 | TLS | `--turn-tls-listen` + `--tls-cert`/`--tls-key`；材料在**启动时**解析，缺失/不可读/不配对 → exit 1（**不降级明文**）；TLS 与明文**不共用端口**；通告 ALPN **`stun.turn`**（RFC 7443：匹配则协商、无 ALPN 兼容握手、仅不匹配则握手失败）；独立 STUN TLS（`--stun-tls-listen`）另用 ALPN `stun.nat-discovery`，两者共享同一 cert/key 材料与热载槽位、各自持有按角色配置的 `ServerConfig`；握手 **5s** 超时，失败计数（退出日志 `handshake_failed`，仅 TURN 监听），日志不含证书内容 |
 | DTLS | `--turn-dtls-listen` / `--stun-dtls-listen` + 同材料；DTLS **1.2**（`webrtc-dtls`）；**一个 datagram = 一个 STUN/TURN 消息或一个 `ChannelData`**（无 4 字节对齐）；5 元组 client transport = `ClientTransport::Dtls`；握手在每客户端任务里（5s），不阻塞 accept；**不协商 ALPN**（`webrtc-dtls 0.12` 无 ALPN API；STUN DTLS 与 TURN DTLS 保持专用端口，不新增依赖/不改上游） |
+| DTLS 无 cookie（RFC 8489 §11） | 独立 STUN DTLS 与 TURN DTLS 在已建立会话内收到 `inspect_cookieless` 判定的无 cookie Request → 标准 header `500 Server Error`（MAGIC_COOKIE + 请求 bytes[8..20] + 请求 method，固定 40B；TURN DTLS 经 writer `try_send`，满则 `count_dropped(Udp)`）；无 cookie Indication 静默 `count_ignored(Udp)`；畸形/带 cookie 请求保持原路径；**`--rfc3489-compat` 绝不作用于 DTLS**；正常 TURN/Binding 语义与字节不变 |
 | DTLS 私钥 | 必须 PKCS#8 + **ECDSA P-256 / Ed25519**（`webrtc-dtls` 的硬限制）；启动时明确报错，不得静默跳过 DTLS |
 | **证书热加载** | `SIGHUP`（`cfg(unix)`，独立任务，不塞进 `wait_for_shutdown`）+ **文件轮询**（`(mtime,len)` 去重；间隔由 `--tls-cert-poll <秒>` 决定：**默认 30s**、`0` = **不启动轮询**、只认 `SIGHUP`、其它正整数 = 该间隔；Windows 无 `SIGHUP` ⇒ 轮询是唯一触发，`0` **启动即拒绝**）共用同一个 `reload`，该 reload **必须**调用 `load_secure_material`（不得另写校验）；成功后**一次** `Arc` swap 整个 `SharedMaterial`（角色配置 `tls_turn`/`tls_stun` 两份 `Arc<ServerConfig>` + DTLS `Config`），对 TURN 与独立 STUN 监听同时生效；失败后 1s 重试一次，两次都失败才计 failed 并保留旧材料；SIGHUP 立即重试，轮询只在 `(mtime,len)` 变化时解析。`--tls-cert-poll` 属 secure-material 组：给了却没有任何安全监听（`--turn-tls-listen` / `--turn-dtls-listen` / `--stun-tls-listen` / `--stun-dtls-listen`）→ 启动失败；lean 构建给出 → `` `tls` feature `` 错误。仅配置独立 STUN 安全监听时 reloader 同样启动。**启动时**打一行 `rstun: certificate reloader started poll=Some(30s)|None`（即 `?setup.poll` 的原值；SIGHUP 注册失败时按 `poll` 分支：`Some` → warn「falls back to polling」，`None` → error「不再自动轮换」），lab 用它断言 `0` 真的没装定时器（只等 4s 抓不到 30s 定时器的变异体：`setup.poll.or(Some(30s))` 必须让 `poll=None` 断言变红）。**生效范围**：新连接/新 DTLS 会话用新材料，已建立会话持旧材料（无重协商）；路径不可运行期修改。日志含路径与 mtime/notAfter，不含私钥。**`SIGHUP` 是稳定接口**：`--tls-cert-poll 0` 的部署（写文件 + 主动发信号）完全依赖它，移除/改名/语义变化按**破坏性变更**处理（CHANGELOG + 发版前通知）|
 | **材料校验范围** | DTLS 的密钥规则**只在该次启动真的配了任一 DTLS 监听（`--turn-dtls-listen` 或 `--stun-dtls-listen`）时**才应用。只开 TLS 监听（TURN 或 STUN）时 RSA 证书必须被接受（Let's Encrypt 的默认形态）；`--features tls`（无 dtls）单独构建同理。反例：同时配任一 DTLS 监听 + RSA → 启动失败（热载沿用同一 `needs_dtls`）。四类安全监听（两个 TURN + 两个 STUN）共享 `--tls-cert`/`--tls-key` 成对材料与 `--tls-cert-poll`；无任一安全监听时给 materials/poll → 启动失败；`--turn-tls-listen`/`--turn-dtls-listen` 仍要求 `--turn` 与长期凭据，`--stun-tls-listen`/`--stun-dtls-listen` 不需要 |
@@ -222,6 +223,9 @@
       协商且拒绝 `stun.nat-discovery`、无 ALPN 兼容；`SharedMaterial` 双配置热载 swap 失败保留旧材料。
     - 真实 DTLS：匿名 Binding 200；长期凭据 401→200；TURN `Allocate` 400；握手 5s 超时/在途拒绝
       /关闭清理；不协商 ALPN。
+    - DTLS 无 cookie（RFC 8489 §11）：独立 STUN DTLS 与 TURN DTLS 会话内无 cookie Request 回标准
+      40B `500`（MAGIC_COOKIE、transaction id、method 匹配），无 cookie Indication 无响应；正常
+      带 cookie 请求/鉴权/TURN 不回归；`--rfc3489-compat` 不改变 DTLS（仍 500）。
     - 集成：`/healthz` listeners 计数包含新监听；仅 STUN 安全监听时 reloader 启动且真实 `run`
       的 `/metrics` 只输出 `rstun_stun_tls_*`
       （`run_stun_tls_only_exposes_stun_metrics_and_reloads_certificate` 用轮询轮换断言

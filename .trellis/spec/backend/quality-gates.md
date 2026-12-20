@@ -269,6 +269,12 @@
    `CONDITIONAL_METRICS`，不绕过门禁）；真实 TLS/DTLS 测试使用明确 ≥2s 超时且无固定短 sleep
    （握手 5s/读取 5s），覆盖匿名/鉴权/ALPN/不匹配握手失败、TURN 方法 400、热载失败保留旧材料、
    指标作用域四态与 `/healthz` listeners 计数；默认无新 flag 的字节/监听/指标/env 不变。
+10. **RFC SHOULD/边缘兼容门禁**：`--rfc3489-compat`（含 `RSTUN_RFC3489_COMPAT`）默认关闭零变化、
+    UDP 经典帧/互斥启动失败/DTLS 500 边界、RFC 8489 §11 独立 STUN 与 TURN DTLS 无 cookie 500、
+    §14 长度/UTF-8 运行期与启动校验、`USERHASH` legacy/explicit MD5、MI-SHA256 不截断、服务端
+    文案 <128 字符；`check-docs.sh --no-build` 覆盖新 flag 且不通过 allowlist 绕过；`cargo test`
+    与 `--all-features`、clippy/fmt、lab probe/auth/abuse/turn 回归；文档 `400` 非 Binding 偏离
+    正确引用 RFC 5389 §7.3 / RFC 8489 §6.3。
 
 ## 7. Wrong vs Correct
 

@@ -24,6 +24,7 @@
 | `challenge_len` | 长期 401 为 **108 字节**（realm `example.org`，35 字符 cookie nonce + PASSWORD-ALGORITHMS）；长度与客户端地址无关；反射估算取该长度，与实发挑战一致 |
 | 在途上限 | `--max-inflight` 默认**不限**；设置时 UDP 每 datagram `try_acquire` + spawn，未设置走串行（零额外 spawn）|
 | 判定顺序 | 名单（deny 优先）→ 在途 → 速率桶 |
+| `--rfc3489-compat` 经典 UDP | 仍在 `serve_udp` 既有准入/在途/spawn 计数之内；经典帧可能携带 `RESPONSE-PORT`/`CHANGE-REQUEST`，但经典路径不解析/不执行这些属性、不调用 `reflect_guard`，响应恒回源地址；统计沿用 `received`/`answered`/`ignored`/`dropped`/`error`；默认关闭零变化 |
 | 指标/统计 | `rate_limited_ip/port/global`、`inflight_dropped`、`denied`、`reflect_rejected`、`allowlisted` |
 
 ## 3. Contracts（放大算术，必须逐项有测试）
