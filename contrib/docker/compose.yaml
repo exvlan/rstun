@@ -1,5 +1,8 @@
 # rstun 单服务部署（Compose v2 / `docker compose`）
 #
+# 同机两实例 RFC 5780 联邦（--alt-peer / --alt-port）示例见
+# contrib/docker/compose-federation.yaml。
+#
 #   docker compose -f contrib/docker/compose.yaml up -d
 #   docker compose -f contrib/docker/compose.yaml config      # 只校验
 #

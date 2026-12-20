@@ -5,6 +5,26 @@
 
 ## Unreleased
 
+### 文档与部署示例
+
+- **清理过期文档**：`README.md` 安装表的 Cargo 行去掉过期的「预发布，dev crate 已 yank，
+  `cargo install rstun` 仍拿到旧版」说明（保留「已发布」版本钉死点）；`contrib/README.md`
+  的 Helm 镜像说明不再写死当前版本号（以 `contrib/helm/values.yaml` / release-prep 为准）。
+- **新增 RFC 5780 联邦部署示例**：
+  - `contrib/k8s/multi-instance-federation.yaml`：两成员 Kubernetes 示例（`rstun-fed-a` /
+    `rstun-fed-b`，`strategy: Recreate`，`hostNetwork`、
+    各自节点具体 IPv4 作 `--listen`、`--alt-peer` 互指、共同 `--alt-port 3479`、同一份
+    `--cluster-peer` 成员表、Pod 声明 `stun-alt-udp` 3479/UDP；密钥与 TURN 认证走 `RSTUN_*`
+    环境变量，不进 args）。既有非联邦示例 `contrib/k8s/multi-instance.yaml` 仅加交叉引用注释。
+  - `contrib/docker/compose-federation.yaml`：同机 loopback 两实例 Compose 示例
+    （`network_mode: host`，`127.0.0.2` / `127.0.0.1` 互指、共同 `--alt-port 3479`、分片
+    TCP relay 段、`RSTUN_CLUSTER_SECRET` 等环境变量注入）。既有 `contrib/docker/compose.yaml`
+    仅加交叉引用注释。
+  - 示例注释与文档注明镜像版本门槛（`--alt-peer` 需 `26.410.111+` 或 main 构建，发布前
+    `:latest` 可能仍是旧版）及生产约束（真实 IP / 不同主机、`listen IP == cluster-peer IP`、
+    共同 `altPort`、放行 `altPort/udp`）。`contrib/README.md`、`docs/book/src/nat-discovery.md`、
+    `README.md` 部署清单与 `.trellis/spec/backend/distribution.md` 同步。
+
 ### Helm chart：RFC 5780 集群联邦（`rfc5780.federation`）
 
 - **新能力**：`contrib/helm` 支持集群 RFC 5780 联邦（`--alt-peer` / `--alt-port`）。

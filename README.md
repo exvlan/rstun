@@ -44,7 +44,7 @@ Release 的 `rstun-full-*` 或镜像）：
 
 | 渠道 | 命令 | 说明 |
 | --- | --- | --- |
-| Cargo | `cargo install rstun`（装 crates.io 最新**正式版**）| 已发布 `26.410.110`（预发布，dev crate 已 yank，`cargo install rstun` 仍拿到 `26.410.107`）；从源码树用 `cargo install --path .` |
+| Cargo | `cargo install rstun`（装 crates.io 最新**正式版**）| 已发布 `26.410.110`；从源码树用 `cargo install --path .` |
 | Homebrew | `brew install exvlan/rstun/rstun` | tap [`exvlan/homebrew-rstun`](https://github.com/exvlan/homebrew-rstun)；模板见 [`contrib/homebrew/rstun.rb`](contrib/homebrew/rstun.rb)；**lean** |
 | Debian / Ubuntu | `sudo dpkg -i rstun_<version>_amd64.deb` | 从 [Releases](https://github.com/exvlan/rstun/releases) 下载（`amd64` / `arm64`）；配置见 [`contrib/deb/nfpm.yaml`](contrib/deb/nfpm.yaml)，含 systemd unit；**lean** |
 | Docker | `docker run -d -p 3478:3478/udp ghcr.io/exvlan/rstun:<version>` | **full** 构建，见 [Docker 页](docs/book/src/docker.md) |
@@ -326,8 +326,11 @@ SIGTERM → 停止收新包（UDP 停 recv、TCP 停 accept、已有连接不再
 | --- | --- |
 | `contrib/systemd/rstun.service` | systemd 单元（非 root、`ProtectSystem=strict`、`LimitNOFILE=65536`、`TimeoutStopSec=10`） |
 | `contrib/docker/compose.yaml` | 单服务 Compose（**`network_mode: host`**：RFC 5780 必需）+ `/dev/tcp` 健康检查 |
+| `contrib/docker/compose-federation.yaml` | 同机两实例 Compose 联邦示例（`127.0.0.2` / `127.0.0.1` 互指 `--alt-peer`、共同 `--alt-port 3479`、密钥走 `RSTUN_*` 环境变量；仅 loopback 演示） |
 | `contrib/k8s/deployment.yaml` | Deployment（`hostNetwork`、UDP+TCP 3478、`readinessProbe → /healthz`、只读根文件系统；RFC 5780 的 `--alt-port 3479` 以注释形式给出，开启时同时放开该端口） |
 | `contrib/k8s/service.yaml` | `LoadBalancer` + `externalTrafficPolicy: Local`（Cluster 策略的 DNAT 会破坏 `CHANGE-REQUEST` 判据） |
+| `contrib/k8s/multi-instance.yaml` | 两实例 K8s 多实例示例（`hostNetwork`、同端口不同节点、跨实例 TURN 归属 `--cluster-listen` / `--cluster-peer`、每实例 TCP relay 段） |
+| `contrib/k8s/multi-instance-federation.yaml` | 两成员 K8s 联邦示例（`rstun-fed-a` / `rstun-fed-b`，`hostNetwork`、各自节点具体 IPv4 作为 `--listen`、`--alt-peer` 互指、共同 `--alt-port 3479`、同一成员表 `--cluster-peer`；需 26.410.111+ 镜像） |
 | `contrib/helm/` | 最小 chart（`listen` / `rfc5780` / `health` / `abuse` 都在 values 里），**不引第三方 chart 依赖** |
 
 清单里的参数与本文一致；校验方式见 `contrib/README.md`。

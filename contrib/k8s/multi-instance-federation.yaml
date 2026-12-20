@@ -1,0 +1,190 @@
+# Two TURN instances with RFC 5780 cluster federation (--alt-peer / --alt-port).
+#
+# Plain (non-federated) multi-instance example: contrib/k8s/multi-instance.yaml.
+# Resource names/labels here are distinct (`rstun-fed-*`, app=rstun-federation)
+# so `kubectl apply -f contrib/k8s/` can install both examples side by side
+# without Deployment/selector conflicts; the pods still cannot share a node
+# because hostNetwork binds 3478.
+#
+# Contract (see docs/book/src/nat-discovery.md, "多实例集群：--alt-peer 联邦"):
+#   * every instance serves the SAME --listen port and is told apart by its own
+#     node IP — here `hostNetwork` on two different nodes;
+#   * each participating instance has ONLY ONE concrete IPv4 --listen address
+#     (NODE_A / NODE_B), and that IP MUST equal the IP in its own
+#     --cluster-peer entry (`a@NODE_A:34970` -> --listen NODE_A:3478);
+#   * the federation ring needs at least two participants, each with in-degree 1:
+#     here a -> b -> a (`--alt-peer b` on a, `--alt-peer a` on b);
+#   * --alt-port is MANDATORY and must be the SAME on every participant (3479
+#     here; it does not fall back to listen+1 in cluster mode);
+#   * --cluster-peer lists the whole member set with those node IPs, and
+#     --cluster-listen must be THIS instance's own entry from that list
+#     (`NODE_A:34970` for a) — the binary refuses to start when the self entry
+#     does not match --cluster-listen verbatim;
+#   * UDP relay ranges may be shared (bind failure partitions them), but the
+#     RFC 6062 TCP range must be per-instance and disjoint from --relay-ports;
+#   * the cluster port (34970 here) must be reachable between the nodes;
+#   * --alt-peer needs a non-empty cluster secret: here it comes from
+#     RSTUN_CLUSTER_SECRET via secretKeyRef (never written into args). Likewise
+#     TURN auth comes from RSTUN_AUTH_SECRET / RSTUN_AUTH_USER / RSTUN_AUTH_PASS
+#     (RSTUN_* only applies when the same flag is absent from the command line);
+#   * all members must be reachable for the HELLO v4 startup handshake as soon
+#     as any member participates in federation.
+#
+# Image: --alt-peer is only understood by rstun 26.410.111+ (or a build of
+# main). `:latest` may still resolve to an older image until that release is
+# published — pin the tag (or build main) for real federation deployments.
+#
+# Replace NODE_A / NODE_B with each node's concrete IPv4 address (and keep the
+# nodeSelector values in sync with the actual node hostnames). Open the node
+# firewall / cloud security group for:
+#   3478/udp + 3478/tcp (STUN/TURN)
+#   3479/udp            (federation alt socket on each participant's listen IP)
+#   34970/tcp + 34970/udp (cluster control/data plane)
+#   49152-50999/udp + per-instance TCP relay range (51000-51099 / 51100-51199)
+# and restrict 9100/tcp (health/metrics) to the monitoring pod/node CIDR.
+#
+# With --tcp, TCP Binding on federated members does NOT carry RFC 5780
+# attributes (CHANGE-REQUEST is UDP-only); UDP on 3478 + 3479 is the RFC 5780
+# surface. Clients must send their traffic to an address preserved on the way
+# back: a VIP with DSR, or the instance's own IP.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rstun-fed-a
+  labels: { app: rstun-federation, instance: a }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: rstun-federation, instance: a }
+  template:
+    metadata:
+      labels: { app: rstun-federation, instance: a }
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector: { kubernetes.io/hostname: NODE_A }
+      containers:
+        - name: rstun
+          image: ghcr.io/exvlan/rstun:latest
+          args:
+            - server
+            - --listen
+            - NODE_A:3478
+            - --tcp
+            - --alt-peer
+            - b
+            - --alt-port
+            - "3479"
+            - --turn
+            - --realm
+            - example.org
+            - --relay-ports
+            - 49152-50999
+            - --turn-tcp-relay
+            - --tcp-relay-ports
+            - 51000-51099
+            - --cluster-listen
+            - NODE_A:34970
+            - --cluster-peer
+            - a@NODE_A:34970
+            - --cluster-peer
+            - b@NODE_B:34970
+            - --cluster-instance-id
+            - a
+            - --health-listen
+            - 0.0.0.0:9100
+          ports:
+            - { name: stun-udp, containerPort: 3478, protocol: UDP }
+            - { name: stun-tcp, containerPort: 3478, protocol: TCP }
+            - { name: stun-alt-udp, containerPort: 3479, protocol: UDP }
+            - { name: cluster-udp, containerPort: 34970, protocol: UDP }
+            - { name: cluster-tcp, containerPort: 34970, protocol: TCP }
+            - { name: health, containerPort: 9100, protocol: TCP }
+          env:
+            - name: RSTUN_CLUSTER_SECRET
+              valueFrom: { secretKeyRef: { name: rstun, key: cluster-secret } }
+            - name: RSTUN_AUTH_SECRET
+              valueFrom: { secretKeyRef: { name: rstun, key: auth-secret } }
+            - name: RSTUN_AUTH_USER
+              valueFrom: { secretKeyRef: { name: rstun, key: turn-user } }
+            - name: RSTUN_AUTH_PASS
+              valueFrom: { secretKeyRef: { name: rstun, key: turn-pass } }
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+          readinessProbe:
+            httpGet: { path: /healthz, port: 9100 }
+            periodSeconds: 5
+      terminationGracePeriodSeconds: 20
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rstun-fed-b
+  labels: { app: rstun-federation, instance: b }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: rstun-federation, instance: b }
+  template:
+    metadata:
+      labels: { app: rstun-federation, instance: b }
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector: { kubernetes.io/hostname: NODE_B }
+      containers:
+        - name: rstun
+          image: ghcr.io/exvlan/rstun:latest
+          args:
+            - server
+            - --listen
+            - NODE_B:3478
+            - --tcp
+            - --alt-peer
+            - a
+            - --alt-port
+            - "3479"
+            - --turn
+            - --realm
+            - example.org
+            - --relay-ports
+            - 49152-50999
+            - --turn-tcp-relay
+            - --tcp-relay-ports
+            - 51100-51199
+            - --cluster-listen
+            - NODE_B:34970
+            - --cluster-peer
+            - a@NODE_A:34970
+            - --cluster-peer
+            - b@NODE_B:34970
+            - --cluster-instance-id
+            - b
+            - --health-listen
+            - 0.0.0.0:9100
+          ports:
+            - { name: stun-udp, containerPort: 3478, protocol: UDP }
+            - { name: stun-tcp, containerPort: 3478, protocol: TCP }
+            - { name: stun-alt-udp, containerPort: 3479, protocol: UDP }
+            - { name: cluster-udp, containerPort: 34970, protocol: UDP }
+            - { name: cluster-tcp, containerPort: 34970, protocol: TCP }
+            - { name: health, containerPort: 9100, protocol: TCP }
+          env:
+            - name: RSTUN_CLUSTER_SECRET
+              valueFrom: { secretKeyRef: { name: rstun, key: cluster-secret } }
+            - name: RSTUN_AUTH_SECRET
+              valueFrom: { secretKeyRef: { name: rstun, key: auth-secret } }
+            - name: RSTUN_AUTH_USER
+              valueFrom: { secretKeyRef: { name: rstun, key: turn-user } }
+            - name: RSTUN_AUTH_PASS
+              valueFrom: { secretKeyRef: { name: rstun, key: turn-pass } }
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+          readinessProbe:
+            httpGet: { path: /healthz, port: 9100 }
+            periodSeconds: 5
+      terminationGracePeriodSeconds: 20

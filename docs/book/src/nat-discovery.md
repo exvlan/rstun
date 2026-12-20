@@ -178,6 +178,27 @@ rstun server \
   `--cluster-peer` 地址解析，因此集群联邦要求每个成员的 `--cluster-peer` IP 与其
   `--listen` IP 相同（例如上面 `10.254.66.5` 同时用于两者）。
 
+### Kubernetes / Docker Compose 示例
+
+除 Helm chart 外，`contrib/` 还提供可直接抄用的二进制联邦示例：
+
+- Kubernetes：[`contrib/k8s/multi-instance-federation.yaml`](../../../contrib/k8s/multi-instance-federation.yaml)
+  （两成员 `rstun-fed-a`/`rstun-fed-b`，`hostNetwork`，各自节点具体 IPv4 作 `--listen`，`--alt-peer` 互指，
+  共同 `--alt-port 3479`，同一份 `--cluster-peer` 成员表；Pod 暴露 `stun-alt-udp` 3479/UDP）。
+- Docker Compose：[`contrib/docker/compose-federation.yaml`](../../../contrib/docker/compose-federation.yaml)
+  （同机 loopback 两实例 `127.0.0.2` / `127.0.0.1`，`network_mode: host`，互指 `--alt-peer`，共同
+  `--alt-port 3479`，密钥与 TURN 认证走 `RSTUN_*` 环境变量且不写进 args）。
+
+部署前注意（细节见 [`contrib/README.md`](../../../contrib/README.md) 与对应 YAML 头部注释）：
+
+- **镜像门槛**：`--alt-peer` 需要 `26.410.111+` 或自行构建 main；发布前 `:latest` 可能仍是不支持
+  联邦的旧镜像。
+- **`--listen` 必须是具体 IPv4**（不能是 `0.0.0.0`），且与自己在 `--cluster-peer` 里的 IP 一致；
+  所有参与者共用同一个**显式** `--alt-port`，并放行 `listen_ipv4:alt_port/udp`。
+- **同机 loopback 只是演示**：生产应让每个成员位于不同主机 / netns 并使用真实可达 IP；无论哪种
+  形态都要保持 `listen IP == cluster-peer IP`、共同 `altPort` 与防火墙放行。
+- `--tcp` 下联邦成员的 TCP Binding 不返回 RFC 5780 属性（RFC 5780 只走 UDP）。
+
 ### Helm chart 用法（`rfc5780.federation`）
 
 `contrib/helm` 通过 `rfc5780.federation.enabled` + 显式 `rfc5780.altPort`（1–65535，所有参与者

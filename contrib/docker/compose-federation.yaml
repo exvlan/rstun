@@ -1,0 +1,123 @@
+# rstun 同机两实例 RFC 5780 集群联邦示例（Compose v2 / `docker compose`）
+#
+#   docker compose -f contrib/docker/compose-federation.yaml config   # 只校验
+#   docker compose -f contrib/docker/compose-federation.yaml up -d
+#
+# 这是**同机 loopback 演示**：两个实例都 `network_mode: host`，共用 UDP 3478
+# 端口，靠不同 IP 区分（a 绑 127.0.0.2，b 绑 127.0.0.1），`--alt-peer` 互指
+# （a→b→a）、共同显式 `--alt-port=3479`，`--listen` IP 与各自 `--cluster-peer`
+# 里自己的 IP 逐字一致。
+#
+# 生产部署：每个成员应位于不同主机 / netns 并使用真实可达 IP（同机 loopback
+# 只用来本地验证联邦握手与四地址响应）。无论哪种形态都必须保持：
+#   * `--listen` 是具体 IPv4（不能是 0.0.0.0），且等于 `--cluster-peer <self>@<IP>:<port>` 的 IP；
+#   * 所有参与者共用同一个 `--alt-port`（这里 3479），由二进制 HELLO v4 校验；
+#   * 每个参与者放行 `listen_ipv4:alt_port/udp`（3479/udp）、3478/udp+tcp、34970/tcp+udp、
+#     relay 段（49152-50999/udp 与各自的 TCP relay 段）；
+#   * `--tcp` 下联邦成员的 TCP Binding 不返回 RFC 5780 属性（RFC 5780 只走 UDP）。
+#
+# 镜像版本门槛：`--alt-peer` 需要包含联邦特性的镜像（`26.410.111+`，或自行构建 main）；
+# 发布前 `:latest` 可能仍是不支持联邦的旧版本 —— 用 `RSTUN_IMAGE=ghcr.io/exvlan/rstun:<tag>`
+# 覆盖。集群帧密钥与 TURN 认证只经 `RSTUN_*` 环境变量注入，不写进 command/args。
+#
+# plain 单服务示例见 `contrib/docker/compose.yaml`。
+#
+# 为什么是 `network_mode: host`：bridge 端口映射会做源地址 NAT，`CHANGE-REQUEST`
+# 的 change-ip / change-port 判据会失效（见 docs/book/src/nat-discovery.md）。
+
+services:
+  rstun-a:
+    image: ${RSTUN_IMAGE:-ghcr.io/exvlan/rstun:latest}
+    container_name: rstun-a
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - server
+      - --listen=127.0.0.2:3478
+      - --tcp
+      - --alt-peer=b
+      - --alt-port=3479
+      - --turn
+      - --realm=example.org
+      - --relay-ports=49152-50999
+      - --turn-tcp-relay
+      - --tcp-relay-ports=51000-51099
+      - --cluster-listen=127.0.0.2:34970
+      - --cluster-peer=a@127.0.0.2:34970
+      - --cluster-peer=b@127.0.0.1:34970
+      - --cluster-instance-id=a
+      - --health-listen=127.0.0.2:9100
+      - --drain-timeout=5
+    stop_signal: SIGTERM
+    stop_grace_period: 10s
+    environment:
+      # 生产必须替换：同组两实例的 RSTUN_CLUSTER_SECRET 必须相同且非空。
+      RSTUN_CLUSTER_SECRET: ${RSTUN_CLUSTER_SECRET:-change-me}
+      RSTUN_AUTH_SECRET: ${RSTUN_AUTH_SECRET:-change-me}
+      RSTUN_AUTH_USER: ${RSTUN_AUTH_USER:-turnuser}
+      RSTUN_AUTH_PASS: ${RSTUN_AUTH_PASS:-change-me}
+      RUST_LOG: info
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          bash -c 'exec 3<>/dev/tcp/127.0.0.2/9100 &&
+          printf "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 &&
+          head -n 1 <&3 | grep -q " 200 "'
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  rstun-b:
+    image: ${RSTUN_IMAGE:-ghcr.io/exvlan/rstun:latest}
+    container_name: rstun-b
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - server
+      - --listen=127.0.0.1:3478
+      - --tcp
+      - --alt-peer=a
+      - --alt-port=3479
+      - --turn
+      - --realm=example.org
+      - --relay-ports=49152-50999
+      - --turn-tcp-relay
+      - --tcp-relay-ports=51100-51199
+      - --cluster-listen=127.0.0.1:34970
+      - --cluster-peer=a@127.0.0.2:34970
+      - --cluster-peer=b@127.0.0.1:34970
+      - --cluster-instance-id=b
+      - --health-listen=127.0.0.1:9100
+      - --drain-timeout=5
+    stop_signal: SIGTERM
+    stop_grace_period: 10s
+    environment:
+      # 与 rstun-a 相同的集群帧密钥（生产替换）。
+      RSTUN_CLUSTER_SECRET: ${RSTUN_CLUSTER_SECRET:-change-me}
+      RSTUN_AUTH_SECRET: ${RSTUN_AUTH_SECRET:-change-me}
+      RSTUN_AUTH_USER: ${RSTUN_AUTH_USER:-turnuser}
+      RSTUN_AUTH_PASS: ${RSTUN_AUTH_PASS:-change-me}
+      RUST_LOG: info
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          bash -c 'exec 3<>/dev/tcp/127.0.0.1/9100 &&
+          printf "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 &&
+          head -n 1 <&3 | grep -q " 200 "'
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

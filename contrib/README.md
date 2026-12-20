@@ -1,6 +1,6 @@
 # 部署清单（`contrib/`）
 
-四份「能直接抄走」的部署描述，参数与 [`README.md`](../README.md) 的「运维面」一节一致。
+一组「能直接抄走」的部署描述，参数与 [`README.md`](../README.md) 的「运维面」一节一致。
 共同前提：
 
 - **`--health-listen` 是可选端点**：不配置就不会有任何 HTTP 监听（等价于旧版本的部署形态）；
@@ -25,9 +25,11 @@
 | --- | --- | --- |
 | `systemd/rstun.service` | systemd 单元（非 root、`ProtectSystem=strict`、`EnvironmentFile=-/etc/rstun/rstun.env`） | `systemd-analyze verify rstun.service` |
 | `docker/compose.yaml` | 单服务 Compose，`network_mode: host`，健康检查用 bash `/dev/tcp`（镜像里没有 curl/python） | `docker compose -f contrib/docker/compose.yaml config` |
+| `docker/compose-federation.yaml` | 同机两实例 Compose 联邦示例（`127.0.0.2` / `127.0.0.1` 互指 `--alt-peer`、共同 `--alt-port 3479`、密钥走 `RSTUN_*` 环境变量；仅 loopback 演示） | `docker compose -f contrib/docker/compose-federation.yaml config` |
 | `k8s/deployment.yaml` | `hostNetwork` + UDP/TCP 3478 + `readinessProbe → /healthz` + 只读根文件系统 | `kubectl apply --dry-run=client -f contrib/k8s/` |
 | `k8s/service.yaml` | `LoadBalancer` + `externalTrafficPolicy: Local` | 同上 |
 | `k8s/multi-instance.yaml` | 两实例（`hostNetwork`、同端口不同节点）+ 跨实例 TURN 归属（`--cluster-*`、每实例 TCP relay 段） | `kubectl apply --dry-run=client -f contrib/k8s/` |
+| `k8s/multi-instance-federation.yaml` | 两成员 K8s RFC 5780 联邦示例（各自节点具体 IPv4 作 `--listen`、`--alt-peer` 互指、共同 `--alt-port 3479`、`--cluster-*` 同一成员表、密钥走 `RSTUN_*` 环境变量） | `kubectl apply --dry-run=client -f contrib/k8s/multi-instance-federation.yaml` |
 | `helm/` | 最小 chart（`listen` / `rfc5780`（含集群 `federation`）/ `health` / `abuse` / `drainTimeoutSeconds` / `cluster.*` 在 values 里），**无第三方 chart 依赖**；`replicaCount > 1` 在**模板期直接 fail**（多副本必须每个成员一份部署） | `bash script/ci/check-helm.sh`（CI 的 `helm` job；含 lint + 正例/负例 + IPv6 字面量） |
 | `deb/nfpm.yaml` | `.deb` 打包配置（binary → `/usr/local/bin`、unit → `/lib/systemd/system`、文档 → `/usr/share/doc/rstun`），由 `script/ci/build-deb.sh` 渲染后调用 | `bash script/ci/build-deb.sh`（内含 `dpkg -c` + `systemd-analyze verify`） |
 | `deb/rstun.service` | **装完就能起来**的默认 unit（通配 3478 + `--tcp`），与上面的运维样例不同 | `systemd-analyze verify` |
@@ -52,11 +54,27 @@
   会丢弃来自归属实例直发的 `Data`。
 - 成员表变更 = 排空重建（在途 allocation 不会迁移）。
 
-k8s 示例：[`k8s/multi-instance.yaml`](./k8s/multi-instance.yaml)。Docker 用两个容器、各自不同的
+k8s 示例：[`k8s/multi-instance.yaml`](./k8s/multi-instance.yaml)（两 Deployment `rstun-a` / `rstun-b`，
+标签 `app=rstun,instance=a|b`，查询：`kubectl get pods -l app=rstun -w`）。Docker 用两个容器、各自不同的
 `--listen` IP（或 host 网络下的不同宿主 IP）加同一份 `--cluster-peer`；Helm 为每个实例单独
 `helm install` 一份，并用 `--set cluster.enabled=true --set cluster.members={...} --set cluster.instanceId=<id>`
 把它接进集群（`--cluster-listen` 由成员表里自己那条推导，不要写 `0.0.0.0`；`replicaCount` 必须保持 1，
 模板会拒绝 >1）。
+
+**每个成员只有一个 IP 时的 RFC 5780 联邦**（`--alt-peer` / `--alt-port`，见
+[`docs/book/src/nat-discovery.md`](../docs/book/src/nat-discovery.md#多实例集群--alt-peer-联邦每个实例只拥有一个-ip)）：
+直接用二进制的示例是 [`k8s/multi-instance-federation.yaml`](./k8s/multi-instance-federation.yaml)
+与 [`docker/compose-federation.yaml`](./docker/compose-federation.yaml)，Helm 写法见本文「Helm RFC 5780
+联邦」一节。关键约束：
+
+- `--listen` 与 `--cluster-peer` 是**具体 IPv4** 且同一 IP（不能写 `0.0.0.0`）；`--alt-peer` 指向环上
+  后继（2 成员互指 `a→b→a`），所有参与者共用同一个**显式** `--alt-port`（示例为 `3479`，集群模式下
+  不回退到 `listen+1`）。
+- 每个参与者放行 `listen_ipv4:alt_port/udp`（`3479/udp`）；集群端口（`34970`）需成员间可达；
+  `--alt-peer` 需要非空 `--cluster-secret`（示例经 `RSTUN_CLUSTER_SECRET` 环境变量注入，不进 args）。
+- `--tcp` 下联邦成员的 TCP Binding 不返回 RFC 5780 属性（RFC 5780 只走 UDP）。
+- **镜像门槛**：`--alt-peer` 需要 `26.410.111+`（或自行构建 main）；发布前 `:latest` 可能仍是不支持
+  联邦的旧镜像。
 
 ## 包管理器（只发 lean）
 
@@ -101,12 +119,36 @@ bash -c 'exec 3<>/dev/tcp/127.0.0.1/9100 &&
          head -n 1 <&3 | grep -q " 200 "'
 ```
 
+**联邦示例（同机两实例）**：[`docker/compose-federation.yaml`](./docker/compose-federation.yaml)。
+两个服务都用 `network_mode: host`，a 绑 `127.0.0.2:3478`、b 绑 `127.0.0.1:3478`，`--alt-peer` 互指、
+共同 `--alt-port=3479`；集群帧密钥与 TURN 认证走 `RSTUN_CLUSTER_SECRET` / `RSTUN_AUTH_SECRET` /
+`RSTUN_AUTH_USER` / `RSTUN_AUTH_PASS` 环境变量（不写进 command），TCP relay 段按实例分片
+（`51000-51099` / `51100-51199`），healthcheck 分别探各自 IP 的 `9100`：
+
+```bash
+docker compose -f contrib/docker/compose-federation.yaml config
+RSTUN_CLUSTER_SECRET=change-me RSTUN_AUTH_SECRET=change-me \
+  RSTUN_IMAGE=ghcr.io/exvlan/rstun:26.410.111 \
+  docker compose -f contrib/docker/compose-federation.yaml up -d
+curl -s http://127.0.0.2:9100/healthz
+curl -s http://127.0.0.1:9100/healthz
+```
+
+> 这是**同机 loopback 演示**（127.0.0.2 只在 Linux 回环可用）。生产请让每个成员位于不同主机 /
+> netns 并使用真实可达 IP，同时保持 `listen IP == cluster-peer 里自己的 IP`、共同 `altPort`、
+> 放行 `altPort/udp`（`3479/udp`）与 relay 段，并把上面的 `change-me` 凭据替换掉。
+> `RSTUN_IMAGE` 默认 `ghcr.io/exvlan/rstun:latest`；`26.410.111` 尚未发布时改用自行构建的 main
+> 镜像 tag（`--alt-peer` 需要含联邦特性的镜像；发布前 `:latest` 可能仍是旧版）。
+> 若本机 3478/3479/34970/9100 任一端口已被占用（例如系统 turnserver 占着 `127.0.0.1:3478`），
+> 先停掉占用或同时调整两个实例的 loopback IP/端口 —— 并保持 `listen IP` 与 `cluster-peer`
+> 里自己的 IP 同步。
+
 ## Kubernetes
 
 ```bash
 kubectl apply --dry-run=client -f contrib/k8s/
 kubectl apply -f contrib/k8s/
-kubectl get pods -l app.kubernetes.io/name=rstun -w      # READY 0/1 → 1/1 表示 readiness 通过
+kubectl get pods -l app.kubernetes.io/name=rstun -w      # 单实例 deployment.yaml；多实例/联邦标签见下
 ```
 
 - `strategy: Recreate`：`hostNetwork` 下同一节点只能有一个 Pod 占 3478，滚动更新会抢端口。
@@ -115,6 +157,30 @@ kubectl get pods -l app.kubernetes.io/name=rstun -w      # READY 0/1 → 1/1 表
 - 没有云 LB 时把 Service 的 `type` 改成 `NodePort`，**保留** `externalTrafficPolicy: Local`。
 - RFC 5780 的 alt 端口（`--alt-port`，缺省 primary + 1）在清单里以注释形式给出：开启时同时放开
   deployment 的 `stun-alt-udp` 与 Service 的对应端口（helm 走 `rfc5780.altPort`，自动生成）。
+
+**联邦示例（两成员，每成员一个 IP）**：[`k8s/multi-instance-federation.yaml`](./k8s/multi-instance-federation.yaml)。
+两 Deployment（`rstun-fed-a` / `rstun-fed-b`，标签 `app=rstun-federation,instance=a|b`，与 plain
+多实例示例的 `rstun-a`/`rstun-b` 不冲突，可同目录 apply）各占一个节点（`hostNetwork`），`--listen` 写各自节点的具体 IPv4
+（`NODE_A:3478` / `NODE_B:3478`，替换占位符后必须与 `--cluster-peer` 里自己的 IP 一致），`--alt-peer`
+互指（a→b→a）、共同 `--alt-port 3479`；Pod 声明 `stun-udp`/`stun-tcp`（3478）、`stun-alt-udp`（3479/UDP）、
+`cluster-udp`/`cluster-tcp`（34970）；集群密钥与 TURN 认证走 `RSTUN_*` 环境变量（`secretKeyRef`，不进 args）；
+`--health-listen 0.0.0.0:9100` 供 kubelet probe（用节点防火墙限源）。先建 Secret：
+
+```bash
+kubectl create secret generic rstun \
+  --from-literal=cluster-secret="$RSTUN_CLUSTER_SECRET" \
+  --from-literal=auth-secret="$RSTUN_AUTH_SECRET" \
+  --from-literal=turn-user="$RSTUN_AUTH_USER" \
+  --from-literal=turn-pass="$RSTUN_AUTH_PASS"
+kubectl apply --dry-run=client -f contrib/k8s/multi-instance-federation.yaml
+kubectl apply -f contrib/k8s/multi-instance-federation.yaml
+kubectl get pods -l app=rstun-federation -w      # READY 0/1 → 1/1 表示 readiness 通过
+```
+
+> 需把 `NODE_A` / `NODE_B` 替换成节点具体 IPv4（`nodeSelector` 同步为实际节点名），并放行节点
+> 防火墙/安全组：3478/udp+tcp、3479/udp、34970/tcp+udp、relay 段；9100/tcp 限制来源。镜像需要
+> `26.410.111+` 或 main 构建（发布前 `:latest` 可能仍是不支持联邦的旧版）。`--tcp` 下联邦成员的
+> TCP Binding 不返回 RFC 5780 属性。plain 多实例（无联邦）见 [`k8s/multi-instance.yaml`](./k8s/multi-instance.yaml)。
 
 `/healthz` 与 `/metrics` 只有 L3/L4 保护（端点自己不做鉴权），限源是必须的：
 
@@ -333,7 +399,8 @@ rfc5780:
 
 - chart **目前不支持 volumes**：`--auth-file`、`--tls-cert`/`--tls-key` 需要文件挂载，
   得用自定义镜像或后续加 volumes 支持；多实例示例因此用 `--auth-user`/`--auth-pass`。
-- 默认镜像 tag 跟随 `values.yaml`/release-prep（当前为 `26.410.110`）；`--cluster-*` 从
+- 默认镜像 tag 跟随 `values.yaml`/release-prep（版本号不写死在文档里，以 `contrib/helm/values.yaml`
+  为准）；`--cluster-*` 从
   `26.410.108+` 才有，RFC 5780 联邦（`--alt-peer`）需要 `26.410.111+` 或自行构建 main
   （`--set image.tag=<main 构建的 tag>`）。
 - 模板只校验可用性（自成员地址 == `--cluster-listen`、端口一致、TCP 段不重叠），**不校验

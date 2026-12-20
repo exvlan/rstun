@@ -1,6 +1,9 @@
 # Two TURN instances behind one VIP (DSR / per-instance IP) with cross-instance
 # allocation ownership.
 #
+# RFC 5780 federation (--alt-peer / --alt-port) example:
+# contrib/k8s/multi-instance-federation.yaml.
+#
 # Contract (see docs/book/src/turn.md, "多实例"):
 #   * every instance serves the SAME ports (--listen / TLS / DTLS) and is told
 #     apart by IP — here `hostNetwork` on two different nodes;
