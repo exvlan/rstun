@@ -254,7 +254,7 @@
    反证：删 `strategy: Recreate` / 改 `--alt-peer` / 给 compose command 注入明文 secret /
    制造重复 Deployment 名称或 selector 冲突 / 破坏 `RSTUN_*` 插值 → exit 1 且 `FAIL` 行可定位；
    缺 PyYAML 或 `docker compose` → exit 2。CI `examples` job 与 release-preflight
-   `docs`/`helm`/`examples` 步骤配置正确（action SHA 全 40 位、钉 v3.16.4、纳入 Summary verdict）。
+   `docs`/`helm`/`examples`/`workflows` 步骤配置正确（action SHA 全 40 位、钉 v3.16.4、纳入 Summary verdict）。
 8. `check-workflows.sh`（当前 **416 条断言**，任一失败 exit 1）：正例 exit 0 并打印断言计数
    （10 个 workflow / 78 个 uses / mdbook / setup-helm / toolchain 固定点）；反证：坏 YAML、
    action 改 `@v1`/短 SHA/大写、mdbook `version=` 或 `sha256=` 缺失/格式错/两处不一致、

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# script/ci/check-docs.sh —— 文档与实现漂移检查（README + docs/book + docs/*.md + contrib/README + script/lab/README）
+# script/ci/check-docs.sh —— 文档与实现漂移检查（仓库根 *.md + docs/book + docs/*.md + contrib/README + script/lab/README）
 #
 # 检查四件事，任一失败 → exit 1（扫描 `docs/book/src/**/*.md`、仓库根 `*.md`、
 # `docs/{interop-matrix,browser-acceptance,perf}.md`、`contrib/README.md` 与 `script/lab/README.md`）：
@@ -272,7 +272,7 @@ ALLOW_NON_METRIC_IDENTIFIERS = {
 }
 
 # ---- 文档文件清单 ----------------------------------------------------------
-# 扫描范围：文档站 + 仓库根的用户可见 markdown（README / SECURITY / CONTRIBUTING）
+# 扫描范围：文档站 + 仓库根 `*.md`（README / SECURITY / CONTRIBUTING / CHANGELOG / AGENTS）
 # + `docs/{interop-matrix,browser-acceptance,perf}.md`（用户可见 GitHub 文档，已从 README/book 引用）
 # + `contrib/README.md`（部署清单说明也面向用户，flag/链接同样会骗人）
 # + `script/lab/README.md`（lab 夹具用法说明同样面向用户）。
