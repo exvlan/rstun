@@ -41,3 +41,14 @@ check-version-pins: 6 处钉死点全部 = 26.410.110
 ```
 
 纯文档 + 脚本注释改动（依全局 G6 纯文档例外直接自检 diff，无运行逻辑变化）。
+
+## 远端 CI（提交 `656e5ec`）
+
+- CI run `50578362694`（https://github.com/exvlan/rstun/actions/runs/50578362694）：success；
+  含 `workflow pins (actions SHA + tool pins)`、`docs (check-docs + mdbook)`、`contrib examples`、
+  `helm chart`、`version pins`、`test` 矩阵、`packaging`、`deny` 等全部作业 success。
+- Docs workflow 未触发：本次改动仅在 `CONTRIBUTING.md` / `.github/pull_request_template.md` /
+  `script/ci/check-docs.sh` / spec，未命中 `docs.yml` 的 `paths`（`docs/book/**`、`CHANGELOG.md`、
+  自身），符合触发契约；最近一次 Docs run `50578121546`（`35be843`）success。
+- 上一归档提交 `6717599` 的 CI run `50578265821` 因新 push 并发组取消（已跑完的作业均 success），
+  不涉及失败；最终树以 `656e5ec` CI 为准。
