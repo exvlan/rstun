@@ -50,9 +50,14 @@ rstun server \
 - **临时端口冲突**：Linux 默认 `net.ipv4.ip_local_port_range`（常见 `32768 60999`）与默认
   relay 段 `49152-65535` 重叠。生产建议显式给一个不重叠的 `--relay-ports`（或调整内核范围），
   否则内核可能先占用 relay 段里的端口，表现为偶发 `508`。
-- **多实例**：同一 `--auth-secret` 的实例互认 nonce；allocation 状态**不共享**（客户端会被
-  `401` 后的重试带到同一实例，靠 LB 一致性哈希/源地址亲和）。REST 临时凭据是**无状态**的：
-  同一 `--rest-secret` 的实例都能校验，适合水平扩展。
+- **多实例**：同一 `--auth-secret` 的实例互认 nonce。**启用 `--cluster-listen`** 时按静态成员表 +
+  一致性哈希定 5 元组归属，控制面与数据面跨实例转发（见下文
+  「[多实例](#多实例--cluster-listen-等)」）；allocation 仍只在归属实例内存（不复制/不持久化）。
+  **未启用集群**时 allocation 状态不共享，LB 必须把同一客户端的后续请求固定到同一实例
+  （allocation 建立后，同一 5 元组的 `Refresh`/`CreatePermission`/`Send` 等都要落到该实例；
+  靠 LB 一致性哈希/源地址亲和）。`401` 挑战本身在共享 `--auth-secret` 的实例间可重放，
+  不要求回到签发挑战的那台。REST 临时凭据是**无状态**的：同一 `--rest-secret` 的实例都能校验，
+  适合水平扩展。
 - **`turns:`/DTLS 端口与证书**：TLS/DTLS 监听**不占** relay 端口段，也不与 `--listen` 共用端口
   （RFC 8656 允许独立端口；共用需 ALPN/嗅探，本实现不做）。防火墙要同时放行 TLS 的 **TCP** 与
   DTLS 的 **UDP**；常见失败是「只放了 TCP 5349，DTLS 握手超时」。

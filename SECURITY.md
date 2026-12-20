@@ -49,7 +49,11 @@
   反射防护只约束带 `RESPONSE-PORT` / `CHANGE-REQUEST` 的请求。
 - **TURN 失败响应不带 `SOFTWARE`**（RFC 8656 §6.1 是 SHOULD，不是 MUST）。
 - **宿主自身公网 IP 的防回环盲区**：不引入接口枚举依赖，只拒绝本进程监听地址与 loopback peer。
-- **多实例不共享 allocation 状态**：靠 LB 源地址亲和，REST 凭据与 nonce 是无状态的。
+- **多实例不共享 allocation 状态**：默认各进程独立，多实例部署要靠 LB 一致性哈希/源地址亲和；
+  启用 `--cluster-listen` 后按静态成员表 + 一致性哈希定归属并跨实例转发（见
+  [TURN 多实例](docs/book/src/turn.md#多实例--cluster-listen-等)），但 allocation 仍只存在归属
+  实例内存（不复制/不持久化）。`--auth-secret` / `--rest-secret` 可共享，nonce 与 REST 凭据
+  都是无状态的。
 
 ## 供应链
 

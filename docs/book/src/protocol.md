@@ -141,19 +141,19 @@ SOFTWARE、FINGERPRINT、ICE 簇、鉴权簇、420、`PADDING`、`RESPONSE-PORT`
 ## 未实现（有意）
 
 TURN 侧能做的都已经做了（UDP/TCP/`turns:`/DTLS 中继、REST 临时凭据、带宽配额，见
-「[TURN](turn.md)」）。真正缺的是下面这几项，且都是**刻意**不做：
+「[TURN](turn.md)」），**RFC 6062 TCP allocation 双向**也已支持（`--turn-tcp-relay`，默认关：
+出站 `Connect` + `ConnectionBind` 与被动 `ConnectionAttempt`）。真正缺的是下面这几项，且都是
+**刻意**不做：
 
-- **TCP allocation（RFC 6062）**：**双向**都已实现（`--turn-tcp-relay`）：出站 `Allocate(TCP)` +
-  `Connect` + `ConnectionBind`，以及被动模式（peer 主动连入 relay → 控制连接上的
-  `ConnectionAttempt`），见「[TURN](turn.md)」。`turnutils_uclient -T` 与 `-P` 都能完成；
-  `-P` 的判据用「双向字节 + exit=0」而不是 `lost packets 0`（coturn 自身 `-P` 也丢 50%）。
 - **ACME / OCSP stapling**：签发与续期交给宿主的 certbot/acme.sh 等工具；本进程不做 ACME。
   证书本身可热加载：原地覆盖 `--tls-cert`/`--tls-key` 后 `kill -HUP`（unix）或等文件轮询
   （默认 30s，`--tls-cert-poll` 可调、`0` = 只认 `SIGHUP`），无需重启
   （详见「[TURN](turn.md)」的部署注意）。
-- **多实例共享 allocation**：状态只在进程内存里（重启清零）。多实例部署靠 LB 源地址亲和；
-  `--auth-secret` 与 `--rest-secret` 可以共享（nonce 与 REST 凭据都是无状态的），
-  但 allocation 表不共享。
+- **多实例共享 allocation**：状态只在归属进程内存里（重启清零，不复制/不持久化）。默认未启用
+  集群时，多实例部署靠 LB 一致性哈希/源地址亲和（allocation 建立后，同一 5 元组的后续请求
+  必须落到该实例）；启用 `--cluster-listen` 后由静态成员表 + 一致性哈希定归属并跨实例转发
+  控制面/数据面，见 [TURN · 多实例](turn.md#多实例--cluster-listen-等)。`--auth-secret` 与
+  `--rest-secret` 可以共享（nonce 与 REST 凭据都是无状态的）。
 - 鉴权的**服务端状态**部分：没有用户数据库、没有按 realm 路由、没有 nonce 黑名单
   （nonce 无状态，靠 HMAC + 过期时间；要吊销就换 `--auth-secret`）。
 - **nonce 的绑定范围**：只有 `HMAC(secret, expiry|client_ip)`，**不绑源端口**、不含
