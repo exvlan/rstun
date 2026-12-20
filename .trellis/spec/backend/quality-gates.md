@@ -27,7 +27,7 @@
 | 定时任务 | 每周 cron + `workflow_dispatch`；action 固定 SHA；`permissions: {contents: read, issues: write}` |
 | `schedule-guard.yml` | 触发 `schedule`（每日 06:00 UTC）+ **`push` 到 `main`** + `workflow_dispatch`（`max_age_days` 默认 8、`dry_run` 默认 false）；`permissions: {contents: read, issues: write, actions: read}`（`actions: read` 是 `gh run list` 必需，缺了会 403）|
 | `cargo audit`（CI Linux test 作业）| 漏洞 → 失败；豁免清单见 `.cargo/audit.toml`（每条必须写依据与失效条件）。**`yanked` 视为硬失败**（脚本内 grep 文本输出）：`cargo audit` 默认只记 warning，而锁文件里钉已撤回版本会让 CI 与 `cargo install`/下游解析不一致 |
-| `check-helm.sh` | chart 模板期护栏回归：① `helm lint --strict` 四组 values；② 正例**渲染结果**断言（不含模板文本）；③ 负例必须非 0 退出**且** stderr 含关键字；④ IPv6 字面量四正六负。`HELM` 环境变量覆盖二进制；`$HELM`→PATH 里的 `helm` 都找不到时 **SKIP + exit 0**（显式给了错的 `HELM` 则 exit 2，不静默跳过；脚本**不内置**任何机器路径）|
+| `check-helm.sh` | chart 模板期护栏回归：① `helm lint --strict` 六组 values；② 正例**渲染结果**断言（不含模板文本），含 RFC 5780 联邦正例（多成员环 / 单成员 / 部分参与）；③ 负例必须非 0 退出**且** stderr 含关键字（含联邦通用/单成员/多成员负例矩阵）；④ IPv6 字面量四正六负。`HELM` 环境变量覆盖二进制；`$HELM`→PATH 里的 `helm` 都找不到时 **SKIP + exit 0**（显式给了错的 `HELM` 则 exit 2，不静默跳过；脚本**不内置**任何机器路径）|
 | `ci.yml` 的 `helm` job | 独立作业（不依赖 test 矩阵）；`azure/setup-helm` 钉 **v3.16.4**（本地开发用 v4 → 每次 PR 顺带验证 v3 仍能渲染）；只跑 `bash script/ci/check-helm.sh` |
 | 守卫判据 | 只认 `event=schedule` 的运行；`age > max_age_days` 或 **0 次运行** → stale。手动 `workflow_dispatch` **不计入**（它产生的 run 不是 schedule）|
 
@@ -188,13 +188,17 @@
     `dry_run=true` + stale → 不建 issue 且 **exit 1**；
     `max_age_days` = `abc` / `-1` / `1.5` → `::error::` + exit 2；
     桩 `gh run list` 非 0 → `::error::` + exit 1（不得当成 OK）。
-6. `check-helm.sh`（当前 **54 条断言**，任一失败 exit 1）：lint 4 组 values 全绿；
-   正例不变量（见 §5.3）；负例六条（`replicaCount=2`、成员端口不一致、`tcpRelayPorts` 重叠、
-   通配 `listen`、`secret`+`existingSecret` 同给、缺 `instanceId`）各含对应关键字；
+6. `check-helm.sh`（当前 **188 条断言**，任一失败 exit 1）：lint 6 组 values 全绿；
+   正例不变量（见 §5.3）与 RFC 5780 联邦正例（`members-federation.yaml` 3 环、`single-federation.yaml`、
+   部分参与：`--alt-peer`/`--alt-port`/无 `--alt-listen`/Pod+Service `stun-alt-udp`、secret 不进 args；
+   前导零端口输入规范化、`service.enabled=false` 仍暴露 Pod 端口且允许 `altPort==service.port`）；
+   负例含既有六条（`replicaCount=2`、成员端口不一致、`tcpRelayPorts` 重叠、通配 `listen`、
+   `secret`+`existingSecret` 同给、缺 `instanceId`）与联邦通用/单成员/多成员矩阵（含联邦关闭
+   顶层/成员 `altPeer` 非空与 `altPeer` 为数字/布尔/字符串 `"0"`/列表/映射的严格类型校验），各含对应关键字；
    IPv6 四正（`[::1]`、`[2001:db8::1]`、`[2001:db8:0:0:0:0:0:1]`、`[fe80::1]`）
    六负（`[::]`/全零通配 →「通配」；`[1:2:3]`/`[::1::2]`/`[12345::1]`/`[:::]` →「不是合法的 IPv6 字面量」）。
    反证：删掉 `_helpers.tpl` 的 `requireIpv6` → 4 条红；把 `--cluster-listen` 写死 → 1 条红；
-   helm v3.16.4 与 v4 各跑一遍都必须 54/54 绿；正例渲染失败时脚本必须**打印 helm 的错误首行并继续跑完其余断言**（不得静默中止）。
+   helm v3.16.4 与 v4 各跑一遍都必须 188/188 绿；正例渲染失败时脚本必须**打印 helm 的错误首行并继续跑完其余断言**（不得静默中止）。
 
 ## 7. Wrong vs Correct
 

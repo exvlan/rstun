@@ -7,6 +7,15 @@ member 为空时走 .Values.* 的单实例形态（与 M1 行为逐字一致）�
 {{- define "rstun.podSpec" -}}
 {{- $root := .root -}}
 {{- $m := .member -}}
+{{- $fedEnabled := and $root.Values.rfc5780.enabled $root.Values.rfc5780.federation.enabled -}}
+{{- $memberAltPeer := "" -}}
+{{- if $m -}}
+{{- $memberAltPeer = include "rstun.altPeer" (dict "value" $m.altPeer "what" (printf "成员 %s 的 altPeer" $m.id)) -}}
+{{- end -}}
+{{- $federationAltPeer := "" -}}
+{{- if not $m -}}
+{{- $federationAltPeer = include "rstun.altPeer" (dict "value" $root.Values.rfc5780.federation.altPeer "what" "rfc5780.federation.altPeer") -}}
+{{- end -}}
 {{- with $root.Values.imagePullSecrets }}
 imagePullSecrets:
   {{- toYaml . | nindent 2 }}
@@ -43,7 +52,17 @@ containers:
       {{- if $root.Values.listen.tcp }}
       - --tcp
       {{- end }}
-      {{- if $root.Values.rfc5780.enabled }}
+      {{- if $fedEnabled }}
+      {{- if $m }}
+      {{- if $memberAltPeer }}
+      - --alt-peer={{ $memberAltPeer }}
+      - --alt-port={{ include "rstun.federationAltPort" (dict "value" $root.Values.rfc5780.altPort "what" "rfc5780.altPort") }}
+      {{- end }}
+      {{- else }}
+      - --alt-peer={{ $federationAltPeer }}
+      - --alt-port={{ include "rstun.federationAltPort" (dict "value" $root.Values.rfc5780.altPort "what" "rfc5780.altPort") }}
+      {{- end }}
+      {{- else if $root.Values.rfc5780.enabled }}
       {{- if not $root.Values.rfc5780.altListen }}
       {{- fail "rfc5780.enabled=true 需要 rfc5780.altListen（第二个公网 IP）" }}
       {{- end }}
@@ -150,7 +169,7 @@ containers:
       {{- end }}
       {{- end }}
       {{- end }}
-      {{- if and $root.Values.rfc5780.enabled $root.Values.rfc5780.altPort }}
+      {{- if and $root.Values.rfc5780.enabled $root.Values.rfc5780.altPort (or (not $m) (and $root.Values.rfc5780.federation.enabled $memberAltPeer)) }}
       - name: stun-alt-udp
         containerPort: {{ include "rstun.dec" $root.Values.rfc5780.altPort }}
         protocol: UDP

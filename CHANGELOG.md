@@ -5,6 +5,25 @@
 
 ## Unreleased
 
+### Helm chart：RFC 5780 集群联邦（`rfc5780.federation`）
+
+- **新能力**：`contrib/helm` 支持集群 RFC 5780 联邦（`--alt-peer` / `--alt-port`）。
+  `rfc5780.federation.enabled=true` + 显式 `rfc5780.altPort`（1–65535，所有参与者共用）配合
+  `rfc5780.enabled=true` 启用；要求集群模式（`cluster.enabled` 或 `cluster.deployments` 恰好
+  其一），与 `rfc5780.altListen` 互斥。单成员模式（`cluster.enabled`）用
+  `rfc5780.federation.altPeer` 指定本实例后继；多成员模式（`cluster.deployments`）在每个成员
+  条目写 `altPeer`（非参与者留空且不得被指向，参与者至少 2 个并构成有向置换环）。参与者渲染
+  `--alt-peer`/`--alt-port`（绝不输出 `--alt-listen`），Pod 与 Service 自动暴露 `stun-alt-udp`
+  （UDP，`altPort`），非参与者不暴露；`--cluster-listen`/`--cluster-peer` 等集群参数与
+  secret 只进 env 的契约不变。
+- **模板期护栏**：缺/非法 `altPort`、非法/自指/缺失目标/非参与者目标/重复目标/环不完整
+  （入度非 1）、参与者 `listen` 非具体 IPv4 或 `clusterAddr` IP 与 `listen` 不一致、`altPort`
+  与 `listen`/`clusterAddr`/`tlsListen`/`dtlsListen`/`service.port` 冲突、联邦关闭却写 `altPeer`
+  等一律 fail；跨 release 完整环与可达性仍由二进制 HELLO v4 启动握手校验。默认 values 渲染与
+  改动前逐字节一致，既有非联邦 fixtures 不回归；样例见 `contrib/helm/test/members-federation.yaml`
+  与 `single-federation.yaml`，`script/ci/check-helm.sh` 新增联邦正/负例断言
+  （188 条断言，helm v3.16.4）。
+
 ### RFC 5780 跨实例联邦（集群 `--alt-peer`，HELLO v4）
 
 - **新能力**：多实例集群中每个成员只拥有一个 IP、共享同一 `--listen` 端口（如 EXVlan 三 EIP）

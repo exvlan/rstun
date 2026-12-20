@@ -1,0 +1,50 @@
+# 多成员模式 + RFC 5780 联邦 fixture（一个 release 渲染 3 个成员，a→b→c→a 置换环）。
+#
+# 由 `script/ci/check-helm.sh` 消费，也是 `cluster.deployments` 联邦的最小可跑示例：
+#   - 每个参与者只拥有一个具体 IPv4（listen 与 clusterAddr 同 IP，端口各自独立）
+#   - `--alt-peer` 指向环上下一个成员；所有参与者共用 `rfc5780.altPort`
+#   - 非参与者留空 `altPeer` 且不得被任何参与者指向（本 fixture 全员参与）
+#   - 集群密钥走 `cluster.existingSecret`（valueFrom 注入，明文不进 args）
+#
+# 复跑：helm template t contrib/helm -f contrib/helm/test/members-federation.yaml
+cluster:
+  existingSecret: rstun-cluster
+  deployments:
+    - id: a
+      node: node-a
+      listen: 10.0.0.11:3478
+      clusterAddr: 10.0.0.11:34970
+      relayPorts: 49152-50999
+      tcpRelayPorts: 51000-51099
+      altPeer: b
+      extraArgs:
+        - --turn
+        - --realm=example.org
+        - --turn-tcp-relay
+    - id: b
+      node: node-b
+      listen: 10.0.0.12:3478
+      clusterAddr: 10.0.0.12:34970
+      relayPorts: 49152-50999
+      tcpRelayPorts: 51100-51199
+      altPeer: c
+      extraArgs:
+        - --turn
+        - --realm=example.org
+        - --turn-tcp-relay
+    - id: c
+      node: node-c
+      listen: 10.0.0.13:3478
+      clusterAddr: 10.0.0.13:34970
+      relayPorts: 49152-50999
+      tcpRelayPorts: 51200-51299
+      altPeer: a
+      extraArgs:
+        - --turn
+        - --realm=example.org
+        - --turn-tcp-relay
+rfc5780:
+  enabled: true
+  altPort: 3479
+  federation:
+    enabled: true

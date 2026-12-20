@@ -7,16 +7,23 @@
 # 本脚本就是那些护栏的回归：正例必须渲染成功且满足不变量，负例必须以**非零退出 + 关键字**失败。
 #
 # 检查四层：
-#   1. lint：`helm lint --strict`（默认 / 多成员 / 多成员+existingSecret / 单成员+existingSecret）；
-#   2. 正例断言（渲染结果，不是模板文本）：默认渲染不含任何 `cluster-`；多成员渲染 2 Deployment
-#      + 2 Service、每成员 `--cluster-listen` = 自己的 clusterAddr、两成员 `--cluster-peer` 逐行相同、
-#      明文 secret 只在 env 不在 args；existingSecret 渲染成 `valueFrom.secretKeyRef`；
+#   1. lint：`helm lint --strict`（默认 / 多成员 / 多成员+existingSecret / 单成员+existingSecret /
+#      多成员联邦 / 单成员联邦）；
+#   2. 正例断言（渲染结果，不是模板文本）：默认渲染不含任何 `cluster-`（也不含
+#      `--alt-peer`/`--alt-port`/`stun-alt-udp`）；多成员渲染 2 Deployment + 2 Service、每成员
+#      `--cluster-listen` = 自己的 clusterAddr、两成员 `--cluster-peer` 逐行相同、明文 secret
+#      只在 env 不在 args；existingSecret 渲染成 `valueFrom.secretKeyRef`；RFC 5780 联邦正例
+#      （多成员 3 环 / 单成员 / 部分参与）渲染 `--alt-peer`/`--alt-port`、无 `--alt-listen`、
+#      Pod 与 Service 暴露 `stun-alt-udp`，secret 不进 args；前导零端口输入按十进制规范化，
+#      `service.enabled=false` 仍暴露 Pod 端口且允许 `altPort==service.port`；
 #   3. 负例表：`replicaCount>1`、成员端口不一致、tcpRelayPorts 重叠、通配 listen、
-#      secret/existingSecret 同给、缺 instanceId —— 每条都必须「非零退出 + stderr 含关键字」；
+#      secret/existingSecret 同给、缺 instanceId，以及 RFC 5780 联邦的通用/单成员/多成员负例矩阵
+#      （含联邦关闭 stray `altPeer` 与 `altPeer` 数字/布尔/字符串 `"0"`/列表/映射严格类型校验）
+#      —— 每条都必须「非零退出 + stderr 含关键字」；
 #   4. IPv6 字面量：`::` 至多一次、每组 1-4 位十六进制、分组数随 `::` 变化（四正六负）。
 #
 # 用法：
-#   bash script/ci/check-helm.sh                 # 依次找 $HELM → helm → /tmp/opencode/.../helm
+#   bash script/ci/check-helm.sh                 # 依次找 $HELM → PATH 里的 helm（都没有则 SKIP）
 #   HELM=/path/to/helm bash script/ci/check-helm.sh
 #
 # 找不到 helm 时**跳过并 exit 0**（本地默认不装 helm；CI 的 helm job 里一定存在，
@@ -33,7 +40,7 @@ TEST="$CHART/test"
 
 case "${1:-}" in
   -h | --help)
-    sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
   "") ;;
@@ -44,7 +51,7 @@ case "${1:-}" in
 esac
 
 # ---- 找 helm ---------------------------------------------------------------
-# 优先显式 `$HELM`（显式给错就直接报错，不静默跳过）；否则 `helm` → 本机预置路径；
+# 优先显式 `$HELM`（显式给错就直接报错，不静默跳过）；否则查 PATH 里的 `helm`；
 # 都没有 → SKIP，避免「本地没装 helm」被当成 chart 坏了。
 find_helm() {
   if [ -n "${HELM:-}" ]; then
@@ -165,7 +172,7 @@ render() { # <outfile> [helm template 参数...]
 
 # ---- 1. lint ---------------------------------------------------------------
 # `-f` / `--set` 放 chart 路径**之前**：helm 4 的 lint 把位置参数之后的 flag 当文件路径。
-echo "[1/4] helm lint --strict（4 组 values）"
+echo "[1/4] helm lint --strict（6 组 values）"
 lint_case() { # <desc> [参数...]
   local desc="$1"
   shift
@@ -181,6 +188,8 @@ lint_case "默认 values"
 lint_case "多成员（members.yaml）" -f "$TEST/members.yaml"
 lint_case "多成员 + existingSecret" -f "$TEST/members-existing-secret.yaml"
 lint_case "单成员 + existingSecret" -f "$TEST/single-existing-secret.yaml"
+lint_case "多成员 + RFC 5780 联邦（members-federation.yaml）" -f "$TEST/members-federation.yaml"
+lint_case "单成员 + RFC 5780 联邦（single-federation.yaml）" -f "$TEST/single-federation.yaml"
 
 # ---- 2. 正例断言 -----------------------------------------------------------
 echo "[2/4] 正例渲染断言"
@@ -190,6 +199,9 @@ render "$WORK/default.yaml"
 assert_eq "$(count_kind "$WORK/default.yaml" Deployment)" 1 "默认渲染：1 个 Deployment"
 assert_eq "$(count_kind "$WORK/default.yaml" Service)" 1 "默认渲染：1 个 Service"
 assert_not_contains "$WORK/default.yaml" "cluster-" "默认渲染：不出现任何 cluster- 参数/字段"
+assert_not_contains "$WORK/default.yaml" "--alt-peer" "默认渲染：不出现 --alt-peer"
+assert_not_contains "$WORK/default.yaml" "--alt-port" "默认渲染：不出现 --alt-port"
+assert_not_contains "$WORK/default.yaml" "stun-alt-udp" "默认渲染：不出现 stun-alt-udp"
 
 # 2b. 多成员模式（cluster.deployments）：一个 release → N 个 Deployment + N 个 Service。
 render "$WORK/members.yaml" -f "$TEST/members.yaml"
@@ -240,6 +252,8 @@ if doc_a="$(doc_of "$WORK/members-docs" Deployment a)" && doc_b="$(doc_of "$WORK
 else
   bad "多成员渲染里找不到成员 a/b 的 Deployment（拆分或 labels 变了）"
 fi
+assert_not_contains "$WORK/members.yaml" "--alt-peer" "多成员非联邦：不出现 --alt-peer"
+assert_not_contains "$WORK/members.yaml" "stun-alt-udp" "多成员非联邦：不出现 stun-alt-udp"
 
 # 2c. `service.enabled=false`：只出 Deployment，不出 Service（Service 是可选的暴露方式）。
 render "$WORK/members-nosvc.yaml" -f "$TEST/members.yaml" --set service.enabled=false
@@ -263,6 +277,131 @@ assert_contains "$WORK/single.yaml" "- --cluster-listen=10.0.0.11:34970" \
   "单成员：--cluster-listen 由 cluster.members 推导"
 assert_contains "$WORK/single.yaml" "secretKeyRef:" "单成员：existingSecret 渲染出 secretKeyRef"
 assert_not_contains "$WORK/single.yaml" "REPLACE_ME_SECRET" "单成员：没有任何明文 secret"
+
+# 2f. RFC 5780 联邦（cluster.deployments）：3 成员环 a→b→c→a，共同 altPort=3479。
+render "$WORK/members-fed.yaml" -f "$TEST/members-federation.yaml"
+assert_eq "$(count_kind "$WORK/members-fed.yaml" Deployment)" 3 "联邦多成员渲染：3 个 Deployment"
+assert_eq "$(count_kind "$WORK/members-fed.yaml" Service)" 3 "联邦多成员渲染：3 个 Service"
+split_docs "$WORK/members-fed.yaml" "$WORK/members-fed-docs"
+fed_ok=1
+for spec in "a:b" "b:c" "c:a"; do
+  id="${spec%%:*}"
+  peer="${spec##*:}"
+  if ! doc="$(doc_of "$WORK/members-fed-docs" Deployment "$id")" ||
+    ! svc="$(doc_of "$WORK/members-fed-docs" Service "$id")"; then
+    bad "联邦多成员渲染里找不到成员 $id 的 Deployment/Service"
+    fed_ok=0
+    continue
+  fi
+  args_of "$doc" >"$WORK/fed-$id.args"
+  assert_contains "$WORK/fed-$id.args" "- --alt-peer=$peer" "联邦成员 $id：--alt-peer=$peer"
+  assert_contains "$WORK/fed-$id.args" "- --alt-port=3479" "联邦成员 $id：--alt-port=3479"
+  assert_not_contains "$WORK/fed-$id.args" "--alt-listen" "联邦成员 $id：不出现 --alt-listen"
+  assert_contains "$doc" "name: stun-alt-udp" "联邦成员 $id：Pod 暴露 stun-alt-udp"
+  assert_contains "$doc" "containerPort: 3479" "联邦成员 $id：Pod alt containerPort=3479"
+  assert_contains "$svc" "name: stun-alt-udp" "联邦成员 $id：Service 暴露 stun-alt-udp"
+  assert_contains "$svc" "port: 3479" "联邦成员 $id：Service alt port=3479"
+  assert_contains "$svc" "targetPort: 3479" "联邦成员 $id：Service alt targetPort=3479"
+  assert_contains "$doc" "secretKeyRef:" "联邦成员 $id：existingSecret 走 secretKeyRef"
+  assert_not_contains "$WORK/fed-$id.args" "RSTUN_CLUSTER_SECRET" "联邦成员 $id：secret 不进 args"
+  assert_not_contains "$WORK/fed-$id.args" "REPLACE_ME_SECRET" "联邦成员 $id：无明文 secret 进 args"
+  grep -F -- '- --cluster-peer=' "$WORK/fed-$id.args" >"$WORK/fed-peers-$id.txt" || true
+done
+if [ "$fed_ok" -eq 1 ]; then
+  if diff -u "$WORK/fed-peers-a.txt" "$WORK/fed-peers-b.txt" >"$WORK/fed-peers-ab.diff" &&
+    diff -u "$WORK/fed-peers-a.txt" "$WORK/fed-peers-c.txt" >"$WORK/fed-peers-ac.diff"; then
+    ok "联邦多成员：三成员的 --cluster-peer 列表逐行相同（$(wc -l <"$WORK/fed-peers-a.txt" | tr -d ' ') 条）"
+  else
+    bad "联邦多成员：三成员的 --cluster-peer 列表不一致"
+  fi
+  assert_eq "$(wc -l <"$WORK/fed-peers-a.txt" | tr -d ' ')" 3 "联邦多成员：每个成员都有 3 条 --cluster-peer"
+fi
+assert_not_contains "$WORK/members-fed.yaml" "REPLACE_ME_SECRET" "联邦多成员：existingSecret 无明文 secret"
+assert_contains "$WORK/members-fed.yaml" "valueFrom:" "联邦多成员：existingSecret 渲染出 valueFrom"
+
+# 2g. RFC 5780 联邦（cluster.enabled 单成员）：一个 release 一个成员 a→b。
+render "$WORK/single-fed.yaml" -f "$TEST/single-federation.yaml"
+assert_eq "$(count_kind "$WORK/single-fed.yaml" Deployment)" 1 "联邦单成员渲染：1 个 Deployment"
+assert_eq "$(count_kind "$WORK/single-fed.yaml" Service)" 1 "联邦单成员渲染：1 个 Service"
+args_of "$WORK/single-fed.yaml" >"$WORK/single-fed.args"
+assert_contains "$WORK/single-fed.args" "- --alt-peer=b" "联邦单成员：--alt-peer=b"
+assert_contains "$WORK/single-fed.args" "- --alt-port=3479" "联邦单成员：--alt-port=3479"
+assert_not_contains "$WORK/single-fed.args" "--alt-listen" "联邦单成员：不出现 --alt-listen"
+assert_contains "$WORK/single-fed.args" "- --cluster-listen=10.0.0.11:34970" \
+  "联邦单成员：--cluster-listen 仍由 cluster.members 推导"
+assert_not_contains "$WORK/single-fed.args" "RSTUN_CLUSTER_SECRET" "联邦单成员：secret 不进 args"
+assert_contains "$WORK/single-fed.yaml" "name: stun-alt-udp" "联邦单成员：暴露 stun-alt-udp"
+assert_contains "$WORK/single-fed.yaml" "containerPort: 3479" "联邦单成员：containerPort=3479"
+assert_contains "$WORK/single-fed.yaml" "port: 3479" "联邦单成员：Service port=3479"
+assert_contains "$WORK/single-fed.yaml" "targetPort: 3479" "联邦单成员：Service targetPort=3479"
+assert_contains "$WORK/single-fed.yaml" "secretKeyRef:" "联邦单成员：existingSecret 渲染出 secretKeyRef"
+assert_not_contains "$WORK/single-fed.yaml" "REPLACE_ME_SECRET" "联邦单成员：无明文 secret"
+
+# 2h. 部分参与：c 非参与者（altPeer 为空），a↔b 成环，c 不渲染 alt 参数/端口。
+render "$WORK/fed-partial.yaml" -f "$TEST/members-federation.yaml" \
+  --set cluster.deployments[1].altPeer=a --set cluster.deployments[2].altPeer=
+assert_eq "$(count_kind "$WORK/fed-partial.yaml" Deployment)" 3 "部分参与：3 个 Deployment"
+assert_eq "$(count_kind "$WORK/fed-partial.yaml" Service)" 3 "部分参与：3 个 Service"
+split_docs "$WORK/fed-partial.yaml" "$WORK/fed-partial-docs"
+if doc_c="$(doc_of "$WORK/fed-partial-docs" Deployment c)" &&
+  svc_c="$(doc_of "$WORK/fed-partial-docs" Service c)"; then
+  args_of "$doc_c" >"$WORK/fed-partial-c.args"
+  assert_not_contains "$WORK/fed-partial-c.args" "--alt-peer" "部分参与：非参与者 c 无 --alt-peer"
+  assert_not_contains "$WORK/fed-partial-c.args" "--alt-port" "部分参与：非参与者 c 无 --alt-port"
+  assert_not_contains "$doc_c" "stun-alt-udp" "部分参与：非参与者 c 的 Pod 无 stun-alt-udp"
+  assert_not_contains "$svc_c" "stun-alt-udp" "部分参与：非参与者 c 的 Service 无 stun-alt-udp"
+else
+  bad "部分参与渲染里找不到成员 c 的 Deployment/Service"
+fi
+
+# 2i. 前导零输入：端口按十进制解析（Service targetPort 与 Pod containerPort 不得变成 0）。
+render "$WORK/fed-lz-alt.yaml" -f "$TEST/single-federation.yaml" \
+  --set-string rfc5780.altPort=03479
+args_of "$WORK/fed-lz-alt.yaml" >"$WORK/fed-lz-alt.args"
+assert_contains "$WORK/fed-lz-alt.args" "- --alt-port=3479" "联邦前导零 altPort：--alt-port=3479"
+assert_contains "$WORK/fed-lz-alt.yaml" "containerPort: 3479" "联邦前导零 altPort：Pod containerPort=3479"
+assert_contains "$WORK/fed-lz-alt.yaml" "port: 3479" "联邦前导零 altPort：Service port=3479"
+assert_contains "$WORK/fed-lz-alt.yaml" "targetPort: 3479" "联邦前导零 altPort：Service targetPort=3479"
+assert_not_contains "$WORK/fed-lz-alt.yaml" "03479" "联邦前导零 altPort：渲染结果已规范化"
+
+render "$WORK/alt-listen-lz.yaml" \
+  --set 'listen.addresses[0]=203.0.113.10:3478' \
+  --set rfc5780.enabled=true \
+  --set rfc5780.altListen=198.51.100.20:3478 \
+  --set-string rfc5780.altPort=03479
+assert_contains "$WORK/alt-listen-lz.yaml" "containerPort: 3479" "单实例 alt-listen 前导零 altPort：containerPort=3479"
+assert_contains "$WORK/alt-listen-lz.yaml" "port: 3479" "单实例 alt-listen 前导零 altPort：Service port=3479"
+assert_contains "$WORK/alt-listen-lz.yaml" "targetPort: 3479" "单实例 alt-listen 前导零 altPort：Service targetPort=3479"
+assert_not_contains "$WORK/alt-listen-lz.yaml" "targetPort: 0" "单实例 alt-listen 前导零 altPort：targetPort 不是 0"
+
+render "$WORK/fed-lz-listen.yaml" -f "$TEST/single-federation.yaml" \
+  --set-string 'listen.addresses[0]=10.0.0.11:03478'
+args_of "$WORK/fed-lz-listen.yaml" >"$WORK/fed-lz-listen.args"
+assert_contains "$WORK/fed-lz-listen.args" "- --listen=10.0.0.11:03478" "联邦前导零 listen：args 保留原值"
+assert_contains "$WORK/fed-lz-listen.yaml" "containerPort: 3478" "联邦前导零 listen：Pod containerPort=3478"
+assert_contains "$WORK/fed-lz-listen.yaml" "targetPort: 3478" "联邦前导零 listen：Service targetPort=3478"
+assert_not_contains "$WORK/fed-lz-listen.yaml" "targetPort: 0" "联邦前导零 listen：targetPort 不是 0"
+
+# 2j. 联邦模式 service.enabled=false：不出 Service，Pod 仍暴露 stun-alt-udp。
+render "$WORK/fed-nosvc.yaml" -f "$TEST/single-federation.yaml" --set service.enabled=false
+assert_eq "$(count_kind "$WORK/fed-nosvc.yaml" Deployment)" 1 "联邦 + service.enabled=false：1 个 Deployment"
+assert_eq "$(count_kind "$WORK/fed-nosvc.yaml" Service)" 0 "联邦 + service.enabled=false：0 个 Service"
+assert_contains "$WORK/fed-nosvc.yaml" "name: stun-alt-udp" "联邦 + service.enabled=false：Pod 仍有 stun-alt-udp"
+assert_contains "$WORK/fed-nosvc.yaml" "containerPort: 3479" "联邦 + service.enabled=false：Pod containerPort=3479"
+assert_not_contains "$WORK/fed-nosvc.yaml" "kind: Service" "联邦 + service.enabled=false：不渲染 Service"
+
+# 2k. service.enabled=false 时允许 altPort == service.port（无 Service 端口冲突）。
+render "$WORK/fed-nosvc-sameport.yaml" -f "$TEST/single-federation.yaml" \
+  --set service.enabled=false --set service.port=3479 --set rfc5780.altPort=3479
+assert_eq "$(count_kind "$WORK/fed-nosvc-sameport.yaml" Deployment)" 1 \
+  "联邦 service 关闭 + altPort==service.port：1 个 Deployment"
+assert_eq "$(count_kind "$WORK/fed-nosvc-sameport.yaml" Service)" 0 \
+  "联邦 service 关闭 + altPort==service.port：0 个 Service"
+args_of "$WORK/fed-nosvc-sameport.yaml" >"$WORK/fed-nosvc-sameport.args"
+assert_contains "$WORK/fed-nosvc-sameport.args" "- --alt-port=3479" \
+  "联邦 service 关闭 + altPort==service.port：--alt-port=3479"
+assert_contains "$WORK/fed-nosvc-sameport.yaml" "containerPort: 3479" \
+  "联邦 service 关闭 + altPort==service.port：Pod containerPort=3479"
 
 # ---- 3. 负例 ---------------------------------------------------------------
 echo "[3/4] 负例（每条都必须失败且错误信息含关键字）"
@@ -297,6 +436,117 @@ expect_fail "单成员缺 instanceId" "instanceId" \
   --set cluster.enabled=true \
   --set 'cluster.members={a@10.0.0.11:34970,b@10.0.0.12:34970}' \
   --set cluster.secret=REPLACE_ME_SECRET
+
+# 联邦关闭时的 stray altPeer（顶层 / deployments）与 altPeer 严格类型
+expect_fail "联邦关闭但顶层 altPeer 非空" "rfc5780.federation.enabled=true" \
+  --set rfc5780.federation.altPeer=b
+expect_fail "联邦关闭顶层 altPeer 为数字 0" "altPeer 必须是字符串" \
+  --set rfc5780.federation.altPeer=0
+expect_fail "联邦关闭顶层 altPeer 为布尔 false" "altPeer 必须是字符串" \
+  --set rfc5780.federation.altPeer=false
+expect_fail "联邦关闭顶层 altPeer 字符串 \"0\" 仍按非空拒绝" "rfc5780.federation.enabled=true" \
+  --set-string rfc5780.federation.altPeer=0
+expect_fail "联邦关闭顶层 altPeer 为列表" "必须是字符串成员 id" \
+  --set-json 'rfc5780.federation.altPeer=["a"]'
+expect_fail "联邦关闭顶层 altPeer 为映射" "必须是字符串成员 id" \
+  --set-json 'rfc5780.federation.altPeer={"k":"v"}'
+expect_fail "非联邦 deployments altPeer 为数字 0" "altPeer 必须是字符串" \
+  -f "$TEST/members.yaml" --set cluster.deployments[0].altPeer=0
+expect_fail "非联邦 deployments altPeer 为布尔 false" "altPeer 必须是字符串" \
+  -f "$TEST/members.yaml" --set cluster.deployments[0].altPeer=false
+expect_fail "非联邦 deployments altPeer 字符串 \"0\" 仍按非空拒绝" "rfc5780.federation.enabled=false" \
+  -f "$TEST/members.yaml" --set-string cluster.deployments[0].altPeer=0
+expect_fail "非联邦 deployments altPeer 为列表" "必须是字符串成员 id" \
+  -f "$TEST/members.yaml" --set-json 'cluster.deployments[0].altPeer=["a"]'
+expect_fail "非联邦 deployments altPeer 为映射" "必须是字符串成员 id" \
+  -f "$TEST/members.yaml" --set-json 'cluster.deployments[0].altPeer={"k":"v"}'
+expect_fail "联邦参与者 altPeer 为数字 0" "altPeer 必须是字符串" \
+  -f "$TEST/members-federation.yaml" --set cluster.deployments[2].altPeer=0
+expect_fail "联邦参与者 altPeer 为布尔 false" "altPeer 必须是字符串" \
+  -f "$TEST/members-federation.yaml" --set cluster.deployments[2].altPeer=false
+
+# RFC 5780 联邦：通用 / 单成员（cluster.enabled）
+expect_fail "联邦开启但 rfc5780.enabled=false" "需要 rfc5780.enabled=true" \
+  -f "$TEST/single-federation.yaml" --set rfc5780.enabled=false
+expect_fail "联邦开启但非集群模式" "需要集群模式" \
+  --set rfc5780.enabled=true --set rfc5780.federation.enabled=true --set rfc5780.altPort=3479
+expect_fail "联邦开启 + altListen 非空" "互斥" \
+  -f "$TEST/single-federation.yaml" --set rfc5780.altListen=198.51.100.20:3478
+expect_fail "联邦缺 altPort" "altPort 必填" \
+  -f "$TEST/single-federation.yaml" --set rfc5780.altPort=null
+expect_fail "联邦 altPort=0" "1-65535" \
+  -f "$TEST/single-federation.yaml" --set rfc5780.altPort=0
+expect_fail "联邦 altPort>65535" "1-65535" \
+  -f "$TEST/single-federation.yaml" --set rfc5780.altPort=70000
+expect_fail "联邦 altPort 非数字" "十进制端口" \
+  -f "$TEST/single-federation.yaml" --set rfc5780.altPort=abc
+expect_fail "单成员联邦缺 altPeer" "altPeer 必填" \
+  -f "$TEST/single-federation.yaml" --set rfc5780.federation.altPeer=
+expect_fail "单成员联邦 altPeer 自指" "不能指向自己" \
+  -f "$TEST/single-federation.yaml" --set rfc5780.federation.altPeer=a
+expect_fail "单成员联邦 altPeer 不在 cluster.members" "不在 cluster.members" \
+  -f "$TEST/single-federation.yaml" --set rfc5780.federation.altPeer=z
+expect_fail "单成员联邦 listen.addresses 多项" "恰好 1 个" \
+  -f "$TEST/single-federation.yaml" --set 'listen.addresses={10.0.0.11:3478,10.0.0.12:3478}'
+expect_fail "单成员联邦 listen 通配" "通配" \
+  -f "$TEST/single-federation.yaml" --set 'listen.addresses[0]=0.0.0.0:3478'
+expect_fail "单成员联邦 listen IPv6" "IPv4" \
+  -f "$TEST/single-federation.yaml" --set 'listen.addresses[0]=[2001:db8::1]:3478'
+expect_fail "单成员联邦自成员 IP 与 listen 不一致" "不一致" \
+  -f "$TEST/single-federation.yaml" \
+  --set 'cluster.members={a@10.0.0.21:34970,b@10.0.0.12:34970}'
+expect_fail "单成员联邦 altPort 冲突 listen 端口" "listen 端口" \
+  -f "$TEST/single-federation.yaml" --set rfc5780.altPort=3478
+expect_fail "单成员联邦 altPort 冲突 clusterAddr 端口" "clusterAddr" \
+  -f "$TEST/single-federation.yaml" --set rfc5780.altPort=34970
+expect_fail "单成员联邦 altPort 冲突 service.port" "service.port" \
+  -f "$TEST/single-federation.yaml" --set service.port=3479 --set rfc5780.altPort=3479
+
+# RFC 5780 联邦：多成员（cluster.deployments）
+expect_fail "非联邦 deployments 写 altPeer" "rfc5780.federation.enabled=false" \
+  -f "$TEST/members.yaml" --set cluster.deployments[0].altPeer=b
+expect_fail "多成员联邦顶层 federation.altPeer 非空" "必须留空" \
+  -f "$TEST/members-federation.yaml" --set rfc5780.federation.altPeer=b
+expect_fail "多成员联邦仅 1 个参与者" "至少 2 个" \
+  -f "$TEST/members-federation.yaml" \
+  --set cluster.deployments[1].altPeer= --set cluster.deployments[2].altPeer=
+expect_fail "多成员联邦 altPeer 自指" "不能指向自己" \
+  -f "$TEST/members-federation.yaml" --set cluster.deployments[0].altPeer=a
+expect_fail "多成员联邦 altPeer 目标不存在" "不在 cluster.deployments" \
+  -f "$TEST/members-federation.yaml" --set cluster.deployments[0].altPeer=z
+expect_fail "多成员联邦 altPeer 指向非参与者" "不是联邦参与者" \
+  -f "$TEST/members-federation.yaml" \
+  --set cluster.deployments[2].altPeer= --set cluster.deployments[0].altPeer=c
+expect_fail "多成员联邦重复目标（入度 2）" "重复指向同一目标" \
+  -f "$TEST/members-federation.yaml" --set cluster.deployments[1].altPeer=a
+expect_fail "多成员联邦环不完整" "入度" \
+  -f "$TEST/members-federation.yaml" --set cluster.deployments[2].altPeer=b
+expect_fail "多成员联邦参与者 listen IPv6" "IPv4" \
+  -f "$TEST/members-federation.yaml" --set 'cluster.deployments[0].listen=[2001:db8::1]:3478'
+expect_fail "多成员联邦参与者 listen 通配" "通配" \
+  -f "$TEST/members-federation.yaml" --set 'cluster.deployments[0].listen=0.0.0.0:3478'
+expect_fail "多成员联邦 clusterAddr IP 与 listen 不一致" "不一致" \
+  -f "$TEST/members-federation.yaml" --set cluster.deployments[0].clusterAddr=10.0.0.21:34970
+expect_fail "多成员联邦 altPort 冲突 listen 端口" "listen 端口" \
+  -f "$TEST/members-federation.yaml" --set rfc5780.altPort=3478
+expect_fail "多成员联邦 altPort 冲突 clusterAddr 端口" "clusterAddr" \
+  -f "$TEST/members-federation.yaml" --set rfc5780.altPort=34970
+expect_fail "多成员联邦 altPort 冲突 tlsListen 端口" "tlsListen" \
+  -f "$TEST/members-federation.yaml" \
+  --set cluster.deployments[0].tlsListen=10.0.0.11:5349 \
+  --set cluster.deployments[1].tlsListen=10.0.0.12:5349 \
+  --set cluster.deployments[2].tlsListen=10.0.0.13:5349 \
+  --set rfc5780.altPort=5349
+expect_fail "多成员联邦 altPort 冲突 dtlsListen 端口" "dtlsListen" \
+  -f "$TEST/members-federation.yaml" \
+  --set cluster.deployments[0].dtlsListen=10.0.0.11:5350 \
+  --set cluster.deployments[1].dtlsListen=10.0.0.12:5350 \
+  --set cluster.deployments[2].dtlsListen=10.0.0.13:5350 \
+  --set rfc5780.altPort=5350
+expect_fail "多成员联邦 altPort 冲突 service.port" "service.port" \
+  -f "$TEST/members-federation.yaml" --set service.port=3479
+expect_fail "cluster.deployments + rfc5780.enabled 但未开联邦" "rfc5780.federation" \
+  -f "$TEST/members.yaml" --set rfc5780.enabled=true
 
 # ---- 4. IPv6 字面量 --------------------------------------------------------
 # 旧的字符集校验（`^[0-9a-fA-F:]+$`）放过了 `[1:2:3]`、`[::1::2]`；这里锁住分组数与每组位数。
@@ -364,4 +614,4 @@ if [ "${#FAILS[@]}" -gt 0 ]; then
   done
   exit 1
 fi
-printf '\n✓ check-helm: %d assertions（lint 4 组 + 正例不变量 + 负例 + IPv6 四正六负）\n' "$N"
+printf '\n✓ check-helm: %d assertions（lint 6 组 + 正例不变量 + 联邦正/负例矩阵 + IPv6 四正六负）\n' "$N"

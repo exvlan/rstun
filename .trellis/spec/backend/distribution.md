@@ -35,7 +35,8 @@
 | SBOM | 随 Release 上传（lean/full 各一份）；**内容不含 hashes/签名**（签名以独立 `<file>.bundle` 随 Release 提供，`SHA256SUMS` 覆盖其哈希）；`components` 含 build/proc-macro 闭包，**不是运行期 crate 数** |
 | 资产数量 | 13 个核心资产（8 zip + 2 cdx + 1 rb + 2 deb）必须齐全，缺 SBOM/deb 直接失败；keyless 签名（`11-23-rstun-cosign`）再加 `SHA256SUMS` + 3 个 `.bundle` = **17**（`sign=false` 时 13）|
 | 供应链门禁 | `cargo audit` 与 `cargo deny` **都**是必需作业（`deny` 无 `continue-on-error`）；豁免清单两处同步：`.cargo/audit.toml` 与 `deny.toml`，当前 ignore `RUSTSEC-2026-0387`（crypto-bigint 时序差异）与 `RUSTSEC-2026-0620`（curve25519-dalek AVX-512 后端；x-only 不受影响且 stable 无法启用该后端）——每条都必须写明「豁免依据 + 失效条件」 |
-| helm 多副本 | `contrib/helm` 一个 release 只渲染**一个** rstun 实例：`replicaCount > 1`（无论是否开 cluster）**模板期 fail**。单成员模式（`cluster.enabled`）：要求 `replicaCount == 1`、非空 `cluster.members`（**每条**都做 `id@host:port` 格式/具体 IP/id 唯一校验，不只自己那条）、**`cluster.instanceId` 必填且出现在 `members` 里**；`--cluster-listen` 由该成员地址**推导**（`cluster.listen` 仅作显式覆盖，写了就必须与推导值逐字相等）；自成员地址必须是具体 IP（通配/主机名模板期 fail）。**集群 secret 契约（两种模式一致）**：`cluster.secret` 与 `cluster.existingSecret` 二选一且必须给一个（chart 比二进制更严，所有集群模式都强制）；`existingSecret` 用 `valueFrom.secretKeyRef`（key 默认 `RSTUN_CLUSTER_SECRET`）注入，**不得**同时渲染明文 env；两者同给 → fail。多成员形态 = 每成员一份 release、`cluster.deployments` 列表、或 `contrib/k8s/multi-instance.yaml`，**禁止**用 `replicaCount` 复制。`cluster.deployments` 非空时一个 release 渲染 N 个 Deployment + N 个 Service（`service.enabled` 控制是否出 Service），每成员固定且互不相同的 `node`、`hostNetwork: true`、具体 `listen` IP（两两不同）、全组同端口、`--cluster-listen` 取该成员自己的 `clusterAddr`、`--cluster-peer` 由同一列表推导；与 `cluster.enabled` 互斥、与 `rfc5780.enabled` 互斥。模板期 fail：重复 id、`fullname-id` > 63（前缀已占满时给出「缩短 fullnameOverride」提示）、`listen`/`clusterAddr`/`tlsListen`/`dtlsListen` 非 IP 字面量或缺失（IPv4 前导零、IPv6 全零通配同样拒绝）、`clusterAddr` 重复、`relayPorts` 缺失/非法、`tcpRelayPorts` **可选**但非法或两两重叠或与本成员 `relayPorts` 重叠（启用 `--turn-tcp-relay` 时仍需给，由二进制启动校验兜底）、`tlsListen`/`dtlsListen` 只写一部分或端口不一致、`service.externalTrafficPolicy != Local`（`service.enabled` 时）、`secret`/`existingSecret` 都缺或同时给、非 `hostNetwork`。`envFrom` 支持 Secret 批量注入；集群密钥用 `cluster.existingSecret`（`valueFrom.secretKeyRef`），与明文 `cluster.secret` 互斥、二者必居其一；渲染用的端口/端口段一律按**十进制**解析（`03478` → 3478），不得依赖 Helm `int` 的 base-0 行为；`RSTUN_*` 只在同名 flag 缺席时生效 |
+| helm 多副本 | `contrib/helm` 一个 release 只渲染**一个** rstun 实例：`replicaCount > 1`（无论是否开 cluster）**模板期 fail**。单成员模式（`cluster.enabled`）：要求 `replicaCount == 1`、非空 `cluster.members`（**每条**都做 `id@host:port` 格式/具体 IP/id 唯一校验，不只自己那条）、**`cluster.instanceId` 必填且出现在 `members` 里**；`--cluster-listen` 由该成员地址**推导**（`cluster.listen` 仅作显式覆盖，写了就必须与推导值逐字相等）；自成员地址必须是具体 IP（通配/主机名模板期 fail）。**集群 secret 契约（两种模式一致）**：`cluster.secret` 与 `cluster.existingSecret` 二选一且必须给一个（chart 比二进制更严，所有集群模式都强制）；`existingSecret` 用 `valueFrom.secretKeyRef`（key 默认 `RSTUN_CLUSTER_SECRET`）注入，**不得**同时渲染明文 env；两者同给 → fail。多成员形态 = 每成员一份 release、`cluster.deployments` 列表、或 `contrib/k8s/multi-instance.yaml`，**禁止**用 `replicaCount` 复制。`cluster.deployments` 非空时一个 release 渲染 N 个 Deployment + N 个 Service（`service.enabled` 控制是否出 Service），每成员固定且互不相同的 `node`、`hostNetwork: true`、具体 `listen` IP（两两不同）、全组同端口、`--cluster-listen` 取该成员自己的 `clusterAddr`、`--cluster-peer` 由同一列表推导；与 `cluster.enabled` 互斥；集群 RFC 5780 只能通过联邦（单实例 `rfc5780.enabled + altListen` 与集群模式互斥，模板期 fail）。模板期 fail：重复 id、`fullname-id` > 63（前缀已占满时给出「缩短 fullnameOverride」提示）、`listen`/`clusterAddr`/`tlsListen`/`dtlsListen` 非 IP 字面量或缺失（IPv4 前导零、IPv6 全零通配同样拒绝）、`clusterAddr` 重复、`relayPorts` 缺失/非法、`tcpRelayPorts` **可选**但非法或两两重叠或与本成员 `relayPorts` 重叠（启用 `--turn-tcp-relay` 时仍需给，由二进制启动校验兜底）、`tlsListen`/`dtlsListen` 只写一部分或端口不一致、`service.externalTrafficPolicy != Local`（`service.enabled` 时）、`secret`/`existingSecret` 都缺或同时给、非 `hostNetwork`。`envFrom` 支持 Secret 批量注入；集群密钥用 `cluster.existingSecret`（`valueFrom.secretKeyRef`），与明文 `cluster.secret` 互斥、二者必居其一；渲染用的端口/端口段一律按**十进制**解析（`03478` → 3478），不得依赖 Helm `int` 的 base-0 行为；`RSTUN_*` 只在同名 flag 缺席时生效 |
+| helm RFC 5780 联邦 | values：`rfc5780.federation.enabled`（默认 false）与 `rfc5780.federation.altPeer`（单成员模式用，默认 `""`）、`rfc5780.altPort`（联邦模式**必填显式** 1–65535，所有参与者共用，不回退 `listen+1`）、`cluster.deployments[].altPeer`（可选；非空即联邦参与者，留空为非参与者且不得被指向）。联邦开启时要求 `rfc5780.enabled=true`、`altListen==""`、且必须处于集群模式（`cluster.enabled` 或 `cluster.deployments` 恰好其一；关闭联邦时集群模式 + `rfc5780.enabled` 仍 fail/提示改用联邦）；单成员模式要求 `federation.altPeer` 必填、非自指、存在于 `cluster.members`，`listen.addresses` 恰一个具体 IPv4 且 IP 与成员表里本实例地址一致；多成员模式要求顶层 `federation.altPeer` 为空、参与者 ≥2、参与者 `listen` 具体 IPv4 且 `clusterAddr` IP 与 `listen` IP 相同、`altPeer` 非自指/目标存在且是参与者、每个参与者入度恰为 1（替换环；重复目标/缺前驱 fail）；`altPort` 不得与 `listen` / 参与者 `clusterAddr` / `tlsListen` / `dtlsListen` /（`service.enabled` 时）`service.port` 冲突。渲染：参与者输出 `--alt-peer=<id>` 与规范化十进制 `--alt-port=<P>`、**绝不**输出 `--alt-listen`，非参与者两者都不输出；参与者 Pod 增加 `stun-alt-udp`（UDP，`containerPort=altPort`），开启 Service 时参与者 Service 增加 `stun-alt-udp`（`port/targetPort=altPort`，UDP），非参与者不暴露；`--cluster-*`、secret 仅 env（不进 args）契约不变。**默认 values 渲染与改动前逐字节一致**，既有非联邦 fixtures 不回归。模板期不校验地址可达性与跨 release 完整环（单成员由二进制 HELLO v4 握手校验）|
 
 ## 4. Validation & Error Matrix
 
@@ -50,6 +51,7 @@
 | musl 产物缺失 | 回退 glibc 并打 3 行警告；**发布前必须确认走 musl** |
 | SBOM 缺组件/悬空 ref | 生成脚本自检失败 |
 | Release 资产 ≠ 13（未签名）/ 17（已签名）（或 deb ≠ 2）| release 作业 `::error::` |
+| 联邦模式缺/非法 `rfc5780.altPort`、与非参与者/冲突端口/非法环/非法 IP 等 | helm 模板期 fail（关键字含 `altPort`/`altPeer`/`入度`/`IPv4`/`clusterAddr`/`冲突` 等），`check-helm.sh` 逐条断言 |
 
 ## 5. Good / Base / Bad
 
@@ -76,9 +78,23 @@
    `listen` 为通配/主机名、`clusterAddr` 非 IP、`tlsListen` 只写一部分或端口不一致、
    `tcpRelayPorts` 两两重叠、`tcpRelayPorts` 与本成员 `relayPorts` 重叠、缺 node、缺 clusterAddr、
    缺 relayPorts、缺 secret/existingSecret（或同时给）、`clusterAddr` 重复、`hostNetwork=false`、
-   `rfc5780.enabled`、`externalTrafficPolicy != Local`；
+   集群模式 + `rfc5780.enabled` 而未开联邦、`externalTrafficPolicy != Local`；
    正例渲染出 `--cluster-listen/--cluster-peer×N/--cluster-instance-id/--tcp-relay-ports`
    且密钥只出现在 `RSTUN_CLUSTER_SECRET` 环境变量、不出现在 `args`。
+   RFC 5780 联邦正例：`members-federation.yaml`（3 成员环 a→b→c→a，共同 `altPort=3479`，
+   existingSecret）渲染 3 Deployment + 3 Service、每成员 `--alt-peer` 按环、`--alt-port=3479`、
+   无 `--alt-listen`、Pod 与 Service 都有 `stun-alt-udp`/3479、secret 不进 args；
+   `single-federation.yaml`（`cluster.enabled` a→b）渲染 `--alt-peer=b`/`--alt-port=3479`/无
+   `--alt-listen`/Pod+Service `stun-alt-udp`、`--cluster-listen` 仍由成员表推导、`secretKeyRef`；
+   部分参与（c 留空 `altPeer`、a↔b 成环）c 不渲染 alt 参数/端口；默认渲染与既有非联邦 fixtures
+   保持逐字节/断言不变且默认不含 `--alt-peer`/`--alt-port`/`stun-alt-udp`。
+   RFC 5780 联邦负例必须失败且含关键字：联邦开启但 `rfc5780.enabled=false`、非集群模式、
+   `altListen` 非空、缺/0/>65535/非数字 `altPort`；单成员缺 `altPeer`/自指/不在 members、
+   `listen.addresses` 多项/通配/IPv6、自成员地址 IP 与 listen IP 不一致、`altPort` 冲突
+   listen / clusterAddr / service.port；多成员非联邦写 `altPeer`、顶层 `federation.altPeer` 非空、
+   仅 1 个参与者、自指、目标不存在/非参与者、重复目标（入度 2）、环不完整、参与者 listen
+   IPv6/通配、参与者 `clusterAddr` IP 与 listen 不一致、`altPort` 冲突 listen / clusterAddr /
+   tlsListen / dtlsListen / service.port。
 3. `cargo deny check` 四项 ok；`cargo audit` exit 0。
 4. `build-deb.sh`：版本不符 exit 1；`dpkg -c` 权限正确；`systemd-analyze verify` ok。
 5. `gen-brew.sh`：`ruby -c` 通过；版本/资产缺失负例 exit 1。

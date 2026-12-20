@@ -28,7 +28,7 @@
 | `k8s/deployment.yaml` | `hostNetwork` + UDP/TCP 3478 + `readinessProbe → /healthz` + 只读根文件系统 | `kubectl apply --dry-run=client -f contrib/k8s/` |
 | `k8s/service.yaml` | `LoadBalancer` + `externalTrafficPolicy: Local` | 同上 |
 | `k8s/multi-instance.yaml` | 两实例（`hostNetwork`、同端口不同节点）+ 跨实例 TURN 归属（`--cluster-*`、每实例 TCP relay 段） | `kubectl apply --dry-run=client -f contrib/k8s/` |
-| `helm/` | 最小 chart（`listen` / `rfc5780` / `health` / `abuse` / `drainTimeoutSeconds` / `cluster.*` 在 values 里），**无第三方 chart 依赖**；`replicaCount > 1` 在**模板期直接 fail**（多副本必须每个成员一份部署） | `bash script/ci/check-helm.sh`（CI 的 `helm` job；含 lint + 正例/负例 + IPv6 字面量） |
+| `helm/` | 最小 chart（`listen` / `rfc5780`（含集群 `federation`）/ `health` / `abuse` / `drainTimeoutSeconds` / `cluster.*` 在 values 里），**无第三方 chart 依赖**；`replicaCount > 1` 在**模板期直接 fail**（多副本必须每个成员一份部署） | `bash script/ci/check-helm.sh`（CI 的 `helm` job；含 lint + 正例/负例 + IPv6 字面量） |
 | `deb/nfpm.yaml` | `.deb` 打包配置（binary → `/usr/local/bin`、unit → `/lib/systemd/system`、文档 → `/usr/share/doc/rstun`），由 `script/ci/build-deb.sh` 渲染后调用 | `bash script/ci/build-deb.sh`（内含 `dpkg -c` + `systemd-analyze verify`） |
 | `deb/rstun.service` | **装完就能起来**的默认 unit（通配 3478 + `--tcp`），与上面的运维样例不同 | `systemd-analyze verify` |
 | `homebrew/rstun.rb` | Homebrew formula **模板**（发布时由 `script/ci/gen-brew.sh` 填版本 + sha256，推到 `exvlan/homebrew-rstun` tap） | `ruby -c` |
@@ -162,7 +162,7 @@ helm install rstun contrib/helm \
   --set rfc5780.altListen=198.51.100.20:3478
 ```
 
-CI 每次 PR / 推送都跑 `script/ci/check-helm.sh`（`helm lint --strict` 四组 values、正例不变量、
+CI 每次 PR / 推送都跑 `script/ci/check-helm.sh`（`helm lint --strict` 六组 values、正例不变量、
 负例必须在模板期失败、IPv6 字面量四正六负）；可复用的 values 固件在 `contrib/helm/test/`。
 本地复跑：`HELM=/path/to/helm bash script/ci/check-helm.sh`（找不到 helm 时打印 SKIP 并 exit 0）。
 
@@ -193,7 +193,8 @@ helm install rstun-a contrib/helm \
 `tcpRelayPorts` 重叠（含与本成员 `relayPorts` 重叠；`tcpRelayPorts` **可选**，只在启用
 `--turn-tcp-relay` 时才需要）、`tlsListen`/`dtlsListen` 只写了一部分或端口不一致、
 缺 `node`/`clusterAddr`/`relayPorts`、既没 `cluster.secret` 也没 `cluster.existingSecret`、
-非 `hostNetwork`、`rfc5780.enabled`、`service.externalTrafficPolicy != Local`；
+非 `hostNetwork`、单实例 `rfc5780.enabled + altListen`（集群 RFC 5780 只能走 `rfc5780.federation`）、
+`service.externalTrafficPolicy != Local`；
 `fullname-id` 超过 63 字符也会失败。
 
 ```bash
@@ -252,12 +253,89 @@ envFrom:
 # 也不要同时给 cluster.secret（模板期会 fail）。
 ```
 
+### Helm RFC 5780 联邦（多实例、每成员一个 IP）
+
+集群模式不能用单实例的 `rfc5780.altListen`（需要本机两个 IP）；改用集群联邦：
+`rfc5780.enabled=true` + `rfc5780.federation.enabled=true` + 显式 `rfc5780.altPort`（1–65535，
+所有参与者相同），每个参与者用 `--alt-peer` 指向环上下一个成员（有向置换环，2 实例互指、
+3 实例环）。参与者额外暴露 `stun-alt-udp`（Pod 与 Service），非参与者不暴露。
+
+**多成员：一个 release 渲染 N 个成员（`cluster.deployments[].altPeer`）**
+
+```yaml
+# 例见 contrib/helm/test/members-federation.yaml（a→b→c→a，共同 altPort 3479）
+rfc5780:
+  enabled: true
+  altPort: 3479
+  federation:
+    enabled: true            # 顶层 federation.altPeer 必须留空
+cluster:
+  existingSecret: rstun-cluster
+  deployments:
+    - id: a
+      node: node-a
+      listen: 10.0.0.11:3478          # 具体 IPv4，且与 clusterAddr 同 IP
+      clusterAddr: 10.0.0.11:34970
+      relayPorts: 49152-50999
+      tcpRelayPorts: 51000-51099
+      altPeer: b                       # 联邦参与者写环上后继；非参与者留空
+    - id: b
+      node: node-b
+      listen: 10.0.0.12:3478
+      clusterAddr: 10.0.0.12:34970
+      relayPorts: 49152-50999
+      tcpRelayPorts: 51100-51199
+      altPeer: c
+    - id: c
+      node: node-c
+      listen: 10.0.0.13:3478
+      clusterAddr: 10.0.0.13:34970
+      relayPorts: 49152-50999
+      tcpRelayPorts: 51200-51299
+      altPeer: a
+```
+
+模板期会拒绝：联邦关闭却写了 `altPeer`、顶层 `federation.altPeer` 非空、参与者少于 2 个、
+自指/目标不存在/指向非参与者、重复目标或环不完整（每个参与者入度必须恰为 1）、参与者
+`listen` 不是具体 IPv4 或 `clusterAddr` IP 与 `listen` IP 不一致、`altPort` 与
+`listen`/`clusterAddr`/`tlsListen`/`dtlsListen`/`service.port` 冲突。模板期不校验地址可达性，
+完整环与对端可达性由二进制 HELLO v4 启动握手校验（任一成员参与即要求全员可达）。
+
+**单成员：每成员一份 release（`cluster.enabled` + `rfc5780.federation.altPeer`）**
+
+```yaml
+# 例见 contrib/helm/test/single-federation.yaml（本实例 a→b）
+cluster:
+  enabled: true
+  instanceId: a
+  members:
+    - a@10.0.0.11:34970
+    - b@10.0.0.12:34970
+  existingSecret: rstun-cluster
+listen:
+  addresses:
+    - 10.0.0.11:3478          # 必须恰一个具体 IPv4，且 IP 与本实例成员地址一致
+rfc5780:
+  enabled: true
+  altPort: 3479               # 必填；所有参与者 release 必须相同
+  federation:
+    enabled: true
+    altPeer: b                # 本实例联邦后继（必须在 cluster.members 且不等于 instanceId）
+```
+
+每个成员 release 只校验本 release（`altPeer` 非自指且存在于成员表；`listen.addresses` 唯一
+具体 IPv4 且 IP 与成员表自己那条一致；`altPort` 不与 listen / cluster-listen / `service.port`
+冲突）。跨 release 的完整环由二进制 HELLO v4 握手校验；TLS/DTLS 端口在单成员模式通常走
+`extraArgs`，模板无法可靠解析，由二进制启动校验兜底。每个参与者还需在防火墙放行
+`listen_ipv4:altPort/udp`。
+
 **示例可运行性注意**：
 
 - chart **目前不支持 volumes**：`--auth-file`、`--tls-cert`/`--tls-key` 需要文件挂载，
   得用自定义镜像或后续加 volumes 支持；多实例示例因此用 `--auth-user`/`--auth-pass`。
-- 默认镜像 tag 是 **`26.410.107`，不认识 `--cluster-*`**；集群示例需要 `26.410.108+`
-  或 `--set image.tag=<main 构建的 tag>`。
+- 默认镜像 tag 跟随 `values.yaml`/release-prep（当前为 `26.410.110`）；`--cluster-*` 从
+  `26.410.108+` 才有，RFC 5780 联邦（`--alt-peer`）需要 `26.410.111+` 或自行构建 main
+  （`--set image.tag=<main 构建的 tag>`）。
 - 模板只校验可用性（自成员地址 == `--cluster-listen`、端口一致、TCP 段不重叠），**不校验
   地址可达性**：`--cluster-peer` 写错的后果是运行期 `500`，不是模板期失败（见 `turn.md`）。
 
@@ -268,7 +346,9 @@ values 的语义：
 | `listen.addresses` | 一个或多个 `host:port`；启用 RFC 5780 时**第一个**是 primary |
 | `listen.v6` | IPv6 监听（v6-only，永不参与 RFC 5780） |
 | `listen.tcp` | 在同样的地址上再开 TCP |
-| `rfc5780.enabled` / `altListen` / `altPort` | 第二个公网 IP 与 alt 端口（缺省 = primary + 1；写了 `altPort` 才生成 `stun-alt-udp` 端口） |
+| `rfc5780.enabled` / `altListen` / `altPort` | 单实例：第二个公网 IP 与 alt 端口（缺省 = primary + 1；写了 `altPort` 才生成 `stun-alt-udp` 端口） |
+| `rfc5780.federation.enabled` / `altPeer` | 集群 RFC 5780 联邦开关（默认 false；要求 `rfc5780.enabled=true` 与集群模式）；`altPeer` 仅单成员模式（`cluster.enabled`）必填，多成员模式留空并在 `cluster.deployments[].altPeer` 写环后继 |
+| `cluster.deployments[].altPeer` | 可选；非空表示该成员参与联邦环（至少 2 参与者，入度恰为 1），非参与者留空且不得被指向；所有参与者共用 `rfc5780.altPort` |
 | `health.enabled` / `listen` / `path` | 运维端点；关掉就回到「无 HTTP 面」 |
 | `abuse.*` | 限速 / 在途 / 反射防护 / CIDR 名单（默认全关） |
 | `drainTimeoutSeconds` | `--drain-timeout`（默认 5） |

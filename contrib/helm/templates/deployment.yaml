@@ -44,6 +44,7 @@
 {{- fail (printf "cluster.listen=%q 与 cluster.members 里本实例那条 %q 不一致 —— --cluster-listen 必须逐字等于 --cluster-peer 中自己的地址（二进制启动校验）；删掉 cluster.listen（留空）让它由成员表推导" .Values.cluster.listen $selfAddr) }}
 {{- end }}
 {{- end }}
+{{- include "rstun.validateRfc5780Federation" . -}}
 {{- /* cluster.deployments 非空时改由 templates/cluster-members.yaml 渲染每个成员，这里不再出单实例。 */ -}}
 {{- if not .Values.cluster.deployments }}
 apiVersion: apps/v1

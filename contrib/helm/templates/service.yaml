@@ -21,19 +21,28 @@ spec:
     {{- end }}
     - name: {{ if eq $index 0 }}stun-udp{{ else }}stun-udp-{{ $index }}{{ end }}
       port: {{ $.Values.service.port }}
-      targetPort: {{ $port | int }}
+      targetPort: {{ include "rstun.dec" $port }}
       protocol: UDP
     {{- if $.Values.listen.tcp }}
     - name: {{ if eq $index 0 }}stun-tcp{{ else }}stun-tcp-{{ $index }}{{ end }}
       port: {{ $.Values.service.port }}
-      targetPort: {{ $port | int }}
+      targetPort: {{ include "rstun.dec" $port }}
       protocol: TCP
     {{- end }}
     {{- if and $.Values.rfc5780.enabled $.Values.rfc5780.altPort }}
+    {{- if $.Values.rfc5780.federation.enabled }}
+    # RFC 5780 联邦的 alt 端口（仅参与者本地 listen IP:altPort；对端发射由联邦后继代发）。
+    {{- else }}
     # RFC 5780 的 alt 端口（同一个 `--alt-port`，两个 IP 上都监听）。
+    {{- end }}
     - name: stun-alt-udp
-      port: {{ $.Values.rfc5780.altPort | int }}
-      targetPort: {{ $.Values.rfc5780.altPort | int }}
+      {{- if $.Values.rfc5780.federation.enabled }}
+      port: {{ include "rstun.federationAltPort" (dict "value" $.Values.rfc5780.altPort "what" "rfc5780.altPort") }}
+      targetPort: {{ include "rstun.federationAltPort" (dict "value" $.Values.rfc5780.altPort "what" "rfc5780.altPort") }}
+      {{- else }}
+      port: {{ include "rstun.dec" $.Values.rfc5780.altPort }}
+      targetPort: {{ include "rstun.dec" $.Values.rfc5780.altPort }}
+      {{- end }}
       protocol: UDP
     {{- end }}
     {{- end }}

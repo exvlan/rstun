@@ -14,9 +14,6 @@ Deployment 无法按副本分配节点/IP。这里的成员必须显式给 `node
 {{- if not .Values.hostNetwork }}
 {{- fail "cluster.deployments 需要 hostNetwork: true —— 成员必须绑各自节点的具体 IP 与 relay 段（N12）" }}
 {{- end }}
-{{- if .Values.rfc5780.enabled }}
-{{- fail "cluster.deployments 多实例暂不支持 rfc5780.enabled（RFC 5780 依赖一个固定的公网主 IP，多成员会互相抢占）" }}
-{{- end }}
 {{- if and .Values.cluster.secret .Values.cluster.existingSecret }}
 {{- fail "cluster.secret 与 cluster.existingSecret 互斥：只能二选一（同名的 env 会覆盖 envFrom，混用会让 Secret 永远不生效）" }}
 {{- end }}
@@ -134,7 +131,9 @@ Deployment 无法按副本分配节点/IP。这里的成员必须显式给 `node
 {{- fail (printf "成员 %s 的 tcpRelayPorts %d-%d 与自己的 relayPorts %d-%d 重叠 —— 二进制会拒绝启动" (get $a "id") (get $a "lo") (get $a "hi") (get $udp "lo") (get $udp "hi")) }}
 {{- end }}
 {{- end }}
+{{- include "rstun.validateRfc5780Federation" $ -}}
 {{- range $m := $deps }}
+{{- $memberAltPeer := include "rstun.altPeer" (dict "value" $m.altPeer "what" (printf "成员 %s 的 altPeer" $m.id)) }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -202,6 +201,12 @@ spec:
     - name: turn-dtls
       port: {{ include "rstun.dec" (splitList ":" $m.dtlsListen | last) }}
       targetPort: {{ include "rstun.dec" (splitList ":" $m.dtlsListen | last) }}
+      protocol: UDP
+    {{- end }}
+    {{- if and $.Values.rfc5780.enabled $.Values.rfc5780.federation.enabled $memberAltPeer }}
+    - name: stun-alt-udp
+      port: {{ include "rstun.federationAltPort" (dict "value" $.Values.rfc5780.altPort "what" "rfc5780.altPort") }}
+      targetPort: {{ include "rstun.federationAltPort" (dict "value" $.Values.rfc5780.altPort "what" "rfc5780.altPort") }}
       protocol: UDP
     {{- end }}
 {{- end }}

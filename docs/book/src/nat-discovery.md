@@ -178,6 +178,56 @@ rstun server \
   `--cluster-peer` 地址解析，因此集群联邦要求每个成员的 `--cluster-peer` IP 与其
   `--listen` IP 相同（例如上面 `10.254.66.5` 同时用于两者）。
 
+### Helm chart 用法（`rfc5780.federation`）
+
+`contrib/helm` 通过 `rfc5780.federation.enabled` + 显式 `rfc5780.altPort`（1–65535，所有参与者
+相同，不回退 `listen+1`）启用联邦，要求同时 `rfc5780.enabled=true` 且处于集群模式
+（`cluster.enabled` 或 `cluster.deployments` 恰好其一）；`rfc5780.altListen` 与联邦互斥。
+参与者 Pod 与 Service 自动增加 `stun-alt-udp`（UDP，`altPort`），非参与者不暴露。
+
+单成员模式（`cluster.enabled`，每个成员一份 release）用 `rfc5780.federation.altPeer` 指向本实例
+后继（必须在 `cluster.members` 且不等于 `cluster.instanceId`），`listen.addresses` 必须恰有一个
+具体 IPv4 且与成员表里自己那条的 IP 相同：
+
+```yaml
+cluster:
+  enabled: true
+  instanceId: a
+  members: [a@10.0.0.11:34970, b@10.0.0.12:34970]
+  existingSecret: rstun-cluster
+listen:
+  addresses: [10.0.0.11:3478]
+rfc5780:
+  enabled: true
+  altPort: 3479
+  federation:
+    enabled: true
+    altPeer: b
+```
+
+多成员模式（`cluster.deployments`，一个 release 渲染 N 个成员）在每个成员条目写 `altPeer`
+（留空即非参与者且不得被指向；顶层 `federation.altPeer` 必须为空），参与者 `listen` 必须是
+具体 IPv4 且与自己的 `clusterAddr` 同 IP，参与者构成置换环（至少 2 个、每个入度恰为 1）：
+
+```yaml
+rfc5780:
+  enabled: true
+  altPort: 3479
+  federation:
+    enabled: true
+cluster:
+  existingSecret: rstun-cluster
+  deployments:
+    - {id: a, node: node-a, listen: 10.0.0.11:3478, clusterAddr: 10.0.0.11:34970, relayPorts: 49152-50999, altPeer: b}
+    - {id: b, node: node-b, listen: 10.0.0.12:3478, clusterAddr: 10.0.0.12:34970, relayPorts: 49152-50999, altPeer: c}
+    - {id: c, node: node-c, listen: 10.0.0.13:3478, clusterAddr: 10.0.0.13:34970, relayPorts: 49152-50999, altPeer: a}
+```
+
+模板期只校验本 release 可见的约束（环结构/自指/重复目标/IP 一致性/端口冲突等）；**地址可达性与
+跨 release 的完整环由二进制 HELLO v4 启动握手校验**（任一成员参与即要求集群全员可达）。完整
+示例见 `contrib/helm/test/members-federation.yaml` 与 `single-federation.yaml`，护栏矩阵由
+`script/ci/check-helm.sh` 回归。
+
 > 单实例（无 `--cluster-listen`）的 `--alt-listen` 四 socket 行为完全不变；需要多实例但不想用
 > 联邦时，也可以把某个独立单实例实例同时绑定两个 IP 作为 RFC 5780 入口。
 

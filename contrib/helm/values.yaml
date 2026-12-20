@@ -47,8 +47,12 @@ cluster:
   #   clusterAddr  本实例内部地址，会同时作为 --cluster-listen 与自己的 --cluster-peer
   #   relayPorts   UDP relay 段（lo-hi）
   #   tcpRelayPorts 可选；写了就与其它成员、以及本成员的 relayPorts 都不重叠
+  #   altPeer      可选；写成员 id 表示该成员参与 RFC 5780 联邦环（必须同时开启
+  #                rfc5780.enabled=true 与 rfc5780.federation.enabled=true），
+  #                非参与者留空且不得被任何参与者指向；所有参与者共用 rfc5780.altPort。
   # 模板期还会校验：id 唯一且长度受 63 字符限制、tlsListen/dtlsListen 端口全组一致、
-  # service.externalTrafficPolicy=Local、hostNetwork=true、与 rfc5780 互斥。
+  # service.externalTrafficPolicy=Local、hostNetwork=true；单实例 rfc5780.altListen 与集群
+  # 互斥（集群 RFC 5780 仅通过 rfc5780.federation + altPeer/altPort）。
   # `--cluster-peer` 由本列表推导，成员表不可能写不一致。
   #
   # 例（注意 `--turn` 等 TURN 参数不在 chart 字段里，用 extraArgs 传；见文件底部）：
@@ -59,6 +63,7 @@ cluster:
   #       clusterAddr: 10.0.0.11:34970
   #       relayPorts: 49152-50999
   #       tcpRelayPorts: 51000-51099
+  #       altPeer: b                     # 可选；RFC 5780 联邦环后继（见 rfc5780.federation）
   #       tlsListen: 10.0.0.11:5349      # 可选；写了就全组都要写且端口一致
   #       dtlsListen: 10.0.0.11:5350     # 可选；同上
   #     - id: b
@@ -67,6 +72,14 @@ cluster:
   #       clusterAddr: 10.0.0.12:34970
   #       relayPorts: 49152-50999
   #       tcpRelayPorts: 51100-51199
+  #       altPeer: c                     # 联邦参与者：a→b→c→a 的环
+  #     - id: c
+  #       node: node-c
+  #       listen: 10.0.0.13:3478
+  #       clusterAddr: 10.0.0.13:34970
+  #       relayPorts: 49152-50999
+  #       tcpRelayPorts: 51200-51299
+  #       altPeer: a
   # 配套 extraArgs（TURN 必需；用了 tcpRelayPorts 就必须给 --turn-tcp-relay）。
   # 「能直接跑」的字面量写法（把 change-me 换掉）：
   #   extraArgs:
@@ -85,13 +98,14 @@ cluster:
   #   extraArgs: [--turn, --realm=example.org]
   #   envFrom: [{secretRef: {name: rstun-auth}}]
   # chart 目前**不支持 volumes**：`--auth-file` / TLS 证书文件需要自定义镜像或后续加 volumes。
-  # 镜像注意：默认 tag 26.410.107 **不认识 `--cluster-*`**；集群示例需要 26.410.108+
-  # 或自行构建 main。
+  # 镜像注意：`--cluster-*` 从 26.410.108 起才有；RFC 5780 联邦（`--alt-peer`）需要
+  # 26.410.111+ 或自行构建 main；默认 tag 跟随 values/release-prep。
   deployments: []
 
 image:
   repository: ghcr.io/exvlan/rstun
-  # 26.410.107 是当前发版；`--cluster-*` 从 26.410.108 起才有 —— 多实例请用 .108+ 或自行构建 main。
+  # 默认 tag 跟随 values/release-prep；`--cluster-*` 从 26.410.108 起才有，
+  # RFC 5780 联邦（`--alt-peer`）需要 26.410.111+ 或自行构建 main。
   tag: "26.410.110"
   pullPolicy: IfNotPresent
 
@@ -111,11 +125,26 @@ listen:
 # RFC 5780（NAT 行为发现）：需要两个公网 IP，只有 hostNetwork 才有意义。
 rfc5780:
   enabled: false
-  # 第二个公网 IP（`host:port`，只用 IP，端口来自 altPort）。
+  # 单实例第二个公网 IP（`host:port`，只用 IP，端口来自 altPort）。
+  # 与 `federation.enabled` 互斥；集群模式不能使用 altListen。
   altListen: ""
-  # 缺省 = primary 端口 + 1（不写就不加 `--alt-port`，也不暴露该端口）。
+  # 单实例：缺省 = primary 端口 + 1（不写就不加 `--alt-port`，也不暴露该端口）。
+  # 联邦模式：**必填且显式**（1-65535，不回退 listen+1；所有参与者必须相同）。
   # 设成具体数字时模板会同时暴露 `stun-alt-udp` 容器端口与 Service 端口。
   altPort: null
+  # 集群 RFC 5780 联邦（`--alt-peer` / `--alt-port`）：多实例集群中每个成员只有一个公网 IP 时，
+  # 参与者用 `altPeer` 组成有向置换环（每个参与者恰好指向一个不同参与者，且恰好被一个指向），
+  # 每个参与者额外绑定 `listen_ipv4:altPort` UDP socket；非参与者不绑定/不暴露 alt 端口。
+  # 开启时要求 `rfc5780.enabled=true`、`altListen=""`、并且处于集群模式
+  # （`cluster.enabled` 或 `cluster.deployments` 恰好其一）；`altPort` 不能与参与者的
+  # listen / clusterAddr / tlsListen / dtlsListen / service.port 冲突。
+  federation:
+    enabled: false
+    # 单成员集群模式（`cluster.enabled=true`，每个成员一份 release）必填：
+    # 本实例的联邦后继成员 id，必须存在于 `cluster.members` 且不等于 `cluster.instanceId`；
+    # 完整环（各 release 的 altPeer 成置换）由二进制 HELLO v4 启动握手校验。
+    # `cluster.deployments` 模式下必须留空，改在每个 `deployments[]` 条目里写 `altPeer`。
+    altPeer: ""
 
 # 运维端点：`/healthz`（readiness）+ `/metrics`（Prometheus 文本）。
 health:

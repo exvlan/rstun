@@ -1,0 +1,23 @@
+# 单成员集群模式（`cluster.enabled`）+ RFC 5780 联邦 fixture：本实例是成员 a，后继 altPeer=b。
+#
+# `--cluster-listen` 由 `cluster.members` 里自己那条（a@10.0.0.11:34970）推导；
+# `listen.addresses` 必须恰有一个具体 IPv4，且其 IP 与本实例成员地址 IP 相同；
+# 完整置换环（其它 release 的 altPeer）由二进制 HELLO v4 启动握手校验。
+#
+# 复跑：helm template t contrib/helm -f contrib/helm/test/single-federation.yaml
+cluster:
+  enabled: true
+  instanceId: a
+  members:
+    - a@10.0.0.11:34970
+    - b@10.0.0.12:34970
+  existingSecret: rstun-cluster
+listen:
+  addresses:
+    - 10.0.0.11:3478
+rfc5780:
+  enabled: true
+  altPort: 3479
+  federation:
+    enabled: true
+    altPeer: b
