@@ -162,8 +162,9 @@ Options:
           NONCE lifetime in seconds (default 3600); only meaningful with --realm
 
       --auth-require-sha256
-          long-term only: refuse PASSWORD-ALGORITHM=MD5 (401 unless the client uses SHA256). Needs
-          --realm
+          long-term only: refuse legacy MD5 credentials (401 unless the client uses SHA256); an
+          explicit PASSWORD-ALGORITHM=MD5 is not advertised and gets 400, while explicit SHA256
+          negotiation is accepted. Needs --realm
 
       --health-listen <ADDR>
           serve `GET /healthz` (readiness) and `GET /metrics` (Prometheus text) on this TCP address,

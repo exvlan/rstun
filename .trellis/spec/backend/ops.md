@@ -8,6 +8,8 @@
 - 修改 `src/ops.rs`、`main.rs` 的启动/退出路径、`contrib/**`；
 - 新增指标、端点、环境变量、drain 行为；
 - 任何会改变「不配 `--health-listen` 时字节/监听」的改动。
+- 说明：`rfc8489-auth-compliance` 未新增任何 CLI flag/env/指标/端点（`--auth-*` 与
+  `--nonce-lifetime` 语义不变），运维面契约无需改动；仅 401/438 字节随 35 字符 nonce 变为 108B。
 
 ## 2. Signatures
 

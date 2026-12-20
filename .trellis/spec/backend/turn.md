@@ -28,7 +28,7 @@
 | 地址归一化 | 先做 `Ipv6Addr::to_ipv4_mapped()` 归一，再跑四类判定（否则 `::ffff:127.0.0.1` 会跳过全部检查）|
 | `--allocation-lifetime` | **同时**是「缺省授予值」与「上限」：缺省 / `< 600` → 600；`> cap` → cap（`--allocation-lifetime 2` 用于回收测试）。help 与本节口径一致 |
 | `ChannelData` | UDP 声明长度 > 实际报文 → 静默丢弃（不转发截断内容）；TCP 按 4 字节对齐；未命中通道静默丢弃 |
-| 成功响应 | 均带 `SOFTWARE`（§14.10 SHOULD）并按请求算法签名；401/438 不带 SOFTWARE |
+| 成功响应 | 均带 `SOFTWARE`（§14.10 SHOULD）并按 RFC 8489 §9.2.4 单一完整性属性规则签名（legacy 无 `PASSWORD-*` → `MESSAGE-INTEGRITY`，显式合法协商 → `MESSAGE-INTEGRITY-SHA256`）；401/438 不带 SOFTWARE |
 | TCP 写队列 | **有界**（`TCP_SINK_CAPACITY = 64`）+ `try_send`；溢出丢 relayed 数据，不无界增长 |
 | TTL | permission 5 分钟、channel 10 分钟、allocation 600s（受 `--allocation-lifetime` 上限约束）；1s 扫描回收 |
 | 指标 | `rstun_turn_allocations`、`rstun_turn_bytes_total{direction}`、`rstun_turn_allocations_total{result}`、`rstun_turn_rejected_total{reason=quota\|ports\|family\|loopback\|df\|tcp_connect\|tcp_bind\|tcp_send\|tcp_buffer\|tcp_quota}`、`rstun_turn_tcp_connections{state=pending\|bound}`；仅 `--turn` 输出 |

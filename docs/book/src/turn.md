@@ -26,7 +26,7 @@ rstun server \
 | 项 | 行为 |
 | --- | --- |
 | 方法 | `Allocate` / `Refresh` / `CreatePermission` / `ChannelBind`；`Send`/`Data` indication；`ChannelData`（UDP / TCP / TLS / DTLS 客户端传输，relay 本身恒为 UDP）|
-| 鉴权 | 四个 request 方法都必须带 `MESSAGE-INTEGRITY`（长期凭据，复用 STUN 的 realm/nonce 实现）：无 MI → `401` + `REALM`/`NONCE`；nonce 过期 → `438` + 新 `NONCE`；错口令/未知用户 → `401`。**401/438 同样计入限速桶** |
+| 鉴权 | 四个 request 方法都必须带 `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256`（长期凭据，复用 STUN 的 realm/nonce 实现与 RFC 8489 bid-down/检查顺序）：无完整性属性 → `401` + `REALM`/`NONCE(35 字符)`/`PASSWORD-ALGORITHMS`；nonce 过期 → `438` + 新 `NONCE`；错口令/未知用户 → `401`。成功响应只带一个完整性属性（legacy 请求 → `MI`，显式协商 → `MI-SHA256`），不带 `USERNAME`。**401/438 同样计入限速桶** |
 | 生命周期 | `Allocate` 默认授予 **600s**（`LIFETIME=0`/缺省都按默认）；请求值低于默认时按 RFC 8656 §7.2 取默认，高于 `--allocation-lifetime` 上限被截断；`REFRESH LIFETIME=0` 立即释放；**`Refresh` 缺 `LIFETIME` 也按默认续期**（§8.2）；permission TTL **5 分钟**、channel TTL **10 分钟**；到期由 1s 扫描任务回收 |
 | 5 元组 | `(client addr, client transport, server addr)`；**同一 transaction id** 的重传 `Allocate` 幂等返回同一 relay；**新 transaction id → `437`**；**同一 5 元组换用户 → `441 Wrong Credentials`**（不得暴露/改动他人 allocation，`LIFETIME=0` 也不删）；释放后再 `Refresh` → `437` |
 | 端口与配额 | `--relay-ports` 耗尽 → `508`；每用户 `--max-allocations-per-user`（默认 8）/ 每 IP `--max-allocations-per-ip`（默认 16）超限 → `486`；每 allocation permission 超 `--permission-limit`（默认 10）→ **`508`**（RFC 8656 §10.2；一条请求带多个 peer 时**整条原子校验**，不做部分生效）。**容量注意**：客户端带 `EVEN-PORT(R=1)` 时，每个 allocation 会额外**预留**下一个奇数端口 30 秒（§7.2，等第二个 allocation 用 token 来取），所以一段 N 个端口在 30 秒窗口内最多服务约 N/2 个带 EVEN-PORT 的分配 —— 按客户端是否常用 EVEN-PORT 留余量（coturn 的 `turnutils_uclient` 与我们的 lab 探针默认都带） |
@@ -50,7 +50,7 @@ rstun server \
 - **临时端口冲突**：Linux 默认 `net.ipv4.ip_local_port_range`（常见 `32768 60999`）与默认
   relay 段 `49152-65535` 重叠。生产建议显式给一个不重叠的 `--relay-ports`（或调整内核范围），
   否则内核可能先占用 relay 段里的端口，表现为偶发 `508`。
-- **多实例**：同一 `--auth-secret` 的实例互认 nonce。**启用 `--cluster-listen`** 时按静态成员表 +
+- **多实例**：同一 `--auth-secret` 的实例互认 nonce（nonce 仍绑定源 `IP:port`、安全特性与广告算法列表）。**启用 `--cluster-listen`** 时按静态成员表 +
   一致性哈希定 5 元组归属，控制面与数据面跨实例转发（见下文
   「[多实例](#多实例--cluster-listen-等)」）；allocation 仍只在归属实例内存（不复制/不持久化）。
   **未启用集群**时 allocation 状态不共享，LB 必须把同一客户端的后续请求固定到同一实例
@@ -65,7 +65,7 @@ rstun server \
   + 长期凭据存在；其上收到的**非 TURN 帧**（如 Binding Request）按 STUN Binding 路径处理
   （`decide_guarded`），因此同样受长期凭据约束：匿名 Binding 得 `401` 挑战（REALM/NONCE/
   PASSWORD-ALGORITHMS），带长期凭据签名的 Binding 得 `200` + `XOR-MAPPED-ADDRESS` + 可验签的
-  `MESSAGE-INTEGRITY`。单测 `binding_over_tls_uses_the_stun_auth_path`（`tls` feature）与
+  单一完整性属性（legacy `MESSAGE-INTEGRITY` / 显式协商 `MESSAGE-INTEGRITY-SHA256`）。单测 `binding_over_tls_uses_the_stun_auth_path`（`tls` feature）与
   `binding_over_dtls_uses_the_stun_auth_path`（`dtls` feature）用真实 TLS/DTLS 连接覆盖这条路径。
   **边界**：本服务不提供独立的 STUN-over-TLS/DTLS listener、不支持 ALPN 嗅探、`--listen` 明文
   端口不接受 TLS/DTLS；加密 STUN 仅作为 TURN 监听的附带回退存在（独立 listener/ALPN 仍为 P2/P3

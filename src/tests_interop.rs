@@ -238,7 +238,9 @@ fn stun_types_signs_a_long_term_request_we_accept_and_can_verify_our_answer() {
     // §9.2 自己算 key、自己算 HMAC 签一条请求 —— 我们接受；我们再签响应 ——
     // 它的 `validate_integrity` 必须能验。两边的 HMAC 覆盖范围与 Length 调整
     // 只要有一处不同，这条测试就会红。
-    use stun_types::attribute::{Nonce, Realm, Username};
+    use stun_types::attribute::{
+        Nonce, PasswordAlgorithm, PasswordAlgorithmValue, PasswordAlgorithms, Realm, Username,
+    };
     use stun_types::message::{
         BINDING, IntegrityAlgorithm, LongTermKeyCredentials, Message as ReferenceMessage,
         MessageIntegrityCredentials, MessageWrite as _, MessageWriteExt as _, MessageWriteVec,
@@ -296,6 +298,19 @@ fn stun_types_signs_a_long_term_request_we_accept_and_can_verify_our_answer() {
         writer
             .add_attribute(&Nonce::new(nonce).expect("NONCE"))
             .expect("write NONCE");
+        // SHA256 is not the legacy default: RFC 8489 §9.2.4 requires explicit
+        // PASSWORD-ALGORITHMS (matching the challenge) + PASSWORD-ALGORITHM.
+        if algorithm == IntegrityAlgorithm::Sha256 {
+            writer
+                .add_attribute(&PasswordAlgorithms::new(&[
+                    PasswordAlgorithmValue::MD5,
+                    PasswordAlgorithmValue::SHA256,
+                ]))
+                .expect("write PASSWORD-ALGORITHMS");
+            writer
+                .add_attribute(&PasswordAlgorithm::new(PasswordAlgorithmValue::SHA256))
+                .expect("write PASSWORD-ALGORITHM");
+        }
         writer
             .add_message_integrity(&credentials, algorithm)
             .expect("stun-types computes the MAC");
@@ -321,7 +336,7 @@ fn stun_types_signs_a_long_term_request_we_accept_and_can_verify_our_answer() {
                 .validate_integrity(&credentials)
                 .expect("stun-types must accept our MESSAGE-INTEGRITY"),
             algorithm,
-            "the answer must be signed with the algorithm the request used"
+            "the answer must follow RFC 8489 §9.2.4 (legacy -> MI, explicit -> MI-SHA256)"
         );
         // 响应确实是 200（不是 401/438），且带 XOR-MAPPED-ADDRESS。
         assert!(

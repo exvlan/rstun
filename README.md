@@ -16,7 +16,7 @@
 
 **范围声明（先读）**：本服务只做**小规模**的 STUN/TURN —— RFC 5389 Binding
 （+ 可选的 RFC 5780 NAT 行为发现）+ **可选的**鉴权（RFC 5389 §10 短期/长期凭据 +
-RFC 8489 §9.2 的 SHA256/USERHASH，**默认关闭**）+ **可选的 RFC 8656 中继**
+RFC 8489 §9.1/§9.2 的 `MESSAGE-INTEGRITY-SHA256`、响应单一完整性属性、nonce cookie / 源 `IP:port` 绑定、SHA256/USERHASH，**默认关闭**）+ **可选的 RFC 8656 中继**
 （`--turn`，**默认关闭、缺长期凭据拒绝启动**）：UDP / TCP 客户端传输、`turns:`（TLS）、
 DTLS 1.2、TURN REST 临时凭据（coturn `use-auth-secret`）、每 allocation 带宽配额、
 **证书热加载**（`SIGHUP` 或文件轮询：默认 30s，`--tls-cert-poll` 可调、`0` = 只认 `SIGHUP`；
@@ -63,7 +63,7 @@ Release 的 `rstun-full-*` 或镜像）：
 | 主题 | 内容 | 文档 |
 | --- | --- | --- |
 | 协议行为 | 请求 → 响应表、RFC 5389/5780/8489/8445 覆盖、错误码矩阵（300/400/401/420/438/500）、420 的已知属性表、`--mapped-address` / `--no-software-attribute` / `--check-fingerprint` / `--fingerprint` / `--alternate-server` | [`docs/book/src/protocol.md`](docs/book/src/protocol.md) |
-| 鉴权 | 短期 / 长期凭据、`--auth-file`、SHA256 / USERHASH、nonce | [`docs/book/src/auth.md`](docs/book/src/auth.md) |
+| 鉴权 | 短期 / 长期凭据、`--auth-file`、`MESSAGE-INTEGRITY-SHA256`、单响应完整性属性、nonce cookie / 源端口绑定、bid-down | [`docs/book/src/auth.md`](docs/book/src/auth.md) |
 | RFC 5780 | 四 socket、`CHANGE-REQUEST` / `RESPONSE-PORT` / `PADDING` | [`docs/book/src/nat-discovery.md`](docs/book/src/nat-discovery.md) |
 | 抗滥用 | 限速、在途上限、反射防护、allow/deny | [`docs/book/src/rate-limit.md`](docs/book/src/rate-limit.md) |
 | TURN | `--turn`、`turns:`(TLS)、DTLS、REST、带宽、与 coturn 的差异 | [`docs/book/src/turn.md`](docs/book/src/turn.md) |
@@ -526,10 +526,10 @@ OpenSSL/libssl-dev）。引入它们的原因：鉴权要 HMAC-SHA1、HMAC-SHA25
 ## 测试
 
 ```bash
-cargo test                        # lean（默认）：370 个单测
-cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：381 个
-# lean：3 crc32 + 38 protocol + 12 rfc5780 + 20 auth + 27 limit + 35 ops + 69 turn + 40 cluster + 5 cluster_config + 113 服务测试 + 8 interop
-# full：服务测试 113→123（+TLS/DTLS/证书用例；含 Binding over TLS/DTLS 回退测试、少 2 个 lean-only 拒绝用例）、ops 35→36（+1 个证书用例），共 381
+cargo test                        # lean（默认）：383 个单测
+cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：394 个
+# lean：3 crc32 + 38 protocol + 12 rfc5780 + 28 auth + 27 limit + 35 ops + 70 turn + 40 cluster + 5 cluster_config + 117 服务测试 + 8 interop
+# full：服务测试 117→127（+TLS/DTLS/证书用例；含 Binding over TLS/DTLS 回退测试、少 2 个 lean-only 拒绝用例）、ops 35→36（+1 个证书用例），共 394
 ```
 
 覆盖：
@@ -597,10 +597,10 @@ cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验�
   TURN 响应不变）；`--no-software-attribute` 省略 STUN Binding 成功响应 `SOFTWARE`（默认字节不变，
   与 `--fingerprint`/`--mapped-address`/RFC 5780 组合）；反射防护估值含指纹 +8 字节（28B alt 探针
   76 压线通过、40B 探针 96 超限拒绝、拒绝 400 的严格放大检查按 48 字节计）；超大 `PADDING`
-  为 MI+fingerprint 预留并 clamp（响应可编码、末位指纹有效）；`500` 固定 40B / TURN 响应不受
+  为单一完整性属性（24/36B）+ fingerprint 预留并 clamp（响应可编码、末位指纹有效）；`500` 固定 40B / TURN 响应不受
   `--fingerprint` 与 `--no-software-attribute` 影响；
   UDP e2e 五态（合法 200、错值 400、非末位 400、drop 无响应且有计数、默认关闭时字节不变）；
-  `300` 双模式（默认严格：需鉴权且响应按请求所用 MI/MI-SHA256 签名、目标同址族、无凭据
+  `300` 双模式（默认严格：需鉴权且响应按单一完整性属性规则签名——legacy → `MI`、显式协商 → `MI-SHA256`——目标同址族、无凭据
   401/400；显式 `--alternate-allow-anonymous` 保留未签名的 pre-auth 300，需配合
   `--alternate-server`；启动校验拒绝半配置）、重定向优先于 `CHANGE-REQUEST`/420、
   非 Binding 仍 400；`500` 的映射表（三种地址错误不映射、其余映射）与 40 字节响应，
@@ -633,10 +633,11 @@ cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验�
 | pion/stun v3（Go）                  | 主流 WebRTC 生态的编解码 + 客户端                             |
 | webrtc-rs `stun` 0.17               | Rust 生态的编解码 + 客户端（含 IPv6）                         |
 | `stun-types` 2.0.5                  | 编解码 oracle（`[dev-dependencies]`，不进运行时）；长凭证请求 → 我们的 200 可被它 `validate_integrity` 验签 |
-| `rstun-interop-probe.py auth-long-term` | 独立实现（`hashlib`/`hmac`）的长期凭据客户端：self-computed key/MAC |
+| `rstun-interop-probe.py auth-long-term` | 独立实现（`hashlib`/`hmac`）的长期凭据客户端：legacy MI / 显式 MI-SHA256、bid-down、nonce cookie/端口绑定，self-computed key/MAC |
 
-结论：四方**双向**全绿（42 项子用例 / 204 条断言，`probe` 新增 `fingerprint` /
-`fingerprint-drop` / `alternate` 三项，`auth` 项覆盖长期凭据的完整 401 → MI → 200 流程），
+结论：四方**双向**全绿（42 项子用例 / 219 条断言，`probe` 新增 `fingerprint` /
+`fingerprint-drop` / `alternate` 三项，`auth` 项覆盖长期凭据 401 → legacy MI / 显式 MI-SHA256 → 200、
+bid-down 400 与 nonce 端口绑定），
 RFC 5769 四段标准字节全通过，`cargo-fuzz` 解析路径 600 s 零 panic / 零挂死。
 
 `test/interop/` 里是第三方客户端夹具（Go module 与 webrtc-stun 工程源码），

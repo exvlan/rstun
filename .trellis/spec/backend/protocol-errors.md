@@ -20,9 +20,9 @@
 | `append_fingerprint(frame)` | 为 STUN 响应追加末位 `FINGERPRINT`：先校验 `len>=HEADER_LEN`/前导位/cookie/body 4 字节对齐且等于头部 `Length`（否则原样返回，不“修复”畸形帧）；已以合法 `FINGERPRINT` 结尾时原样返回；再把头部 `Length` +8（已计入该属性），CRC 覆盖该属性之前全部字节、`XOR 0x5354554e`；非 STUN/长度溢出原样返回 |
 | FINGERPRINT 值 | `CRC32(头部 + 属性区，直到 FINGERPRINT 之前) XOR 0x5354554e`；**头部 Length 已包含该属性（8B），不重算** |
 | 响应 FINGERPRINT | 仅 `--fingerprint` 开启时由 `decide_guarded` finalize 追加到该决策路径的所有响应（Binding 200/300/400/401/420/438 及反射 400，以及不支持方法时该 method 自己的 400），恒为**最后属性**（在 `PADDING`/MI 之后）；`500` 与 TURN 响应不追加；默认关 |
-| PADDING 预留 | `binding_success_response_reserved(response, reserve)` 为之后追加的 MI + 响应 `FINGERPRINT` 预留字节并 clamp `PADDING`；`decide` 与 `reflect_guard` 共用该预留（估算=实发）。默认 `reserve=0` 保持字节冻结 |
+| PADDING 预留 | `binding_success_response_reserved(response, reserve)` 为之后追加的**单一**完整性属性（`MI` 24B 或 `MI-SHA256` 36B）+ 响应 `FINGERPRINT` 预留字节并 clamp `PADDING`；`decide` 成功路径按已认证 `Identity.integrity` 精确预留，`reflect_guard` 用 `Auth::response_integrity_overhead` 取保守上界（畸形/篡改 `PASSWORD-*` 实际 bid-down 400 不签名，可高估但不可低估）。默认 `reserve=0` 保持字节冻结 |
 | `server_error_for(&io::Error)` | `ConnectionRefused / NetworkUnreachable / AddrNotAvailable → None`；其余（含 `InvalidInput`/EINVAL）→ `500` |
-| `alternate_server_response` | `300 Try Alternate` + `ALTERNATE-SERVER`（`0 | family | port | address`）；IPv4 56B / IPv6 68B；严格模式再经 `seal_answer` 加请求所用 MI/MI-SHA256 |
+| `alternate_server_response` | `300 Try Alternate` + `ALTERNATE-SERVER`（`0 | family | port | address`）；IPv4 56B / IPv6 68B；严格模式再经 `seal_answer` 按单一完整性属性规则签名（legacy 无 `PASSWORD-*` → `MI`，显式合法协商 → `MI-SHA256`） |
 | 开关 | `--check-fingerprint`（默认关，校验请求）、`--fingerprint`（默认关，输出响应指纹）、`--fingerprint-action answer|drop`（`drop` 需前者）、`--no-software-attribute`（默认关，STUN 成功响应省略 SOFTWARE）、`--alternate-server <ip:port>`（默认严格，需鉴权）、`--alternate-allow-anonymous`（显式偏离，需前者） |
 
 ## 3. Contracts（判定顺序与响应）
@@ -36,7 +36,8 @@
 | 指纹非末位 / 长度≠4 | 200 | **400**（任何 action）| 400 |
 | 未知 comprehension-required | 420 | 420 | 认证通过后 **300**（300 先于 420）；未认证先 401/400 |
 | `CHANGE-REQUEST` / `RESPONSE-PORT` | 正常 5780 行为（无 plan/非 plan UDP `CHANGE-REQUEST` → 420） | 同左 | 认证通过后 **300**（重定向优先）|
-| `MESSAGE-INTEGRITY` 之后的属性 | 按 RFC 忽略（仅 MI-SHA256/FINGERPRINT 例外）；不触发 420/400 | 同左 | 同左（MI 后伪造凭据/未知属性不生效）|
+| `MESSAGE-INTEGRITY` 之后的属性 | 按 RFC 忽略（仅 MI-SHA256/FINGERPRINT 例外）；不触发 420/400；伪造 `PASSWORD-ALGORITHM(S)` 无效 | 同左 | 同左（MI 后伪造凭据/未知属性不生效）|
+| 认证请求缺失/无效（长期）| 缺必填 400；nonce 无效 401；bid-down 失败 400；身份/MAC 401；过期+正确 MAC 438；任意签发响应单一完整性属性 | 同左 | 同左（300 单一属性：legacy MI / 显式 MI-SHA256）|
 | 非 Binding 方法 | 400 | 400 | 400 |
 | 内部失败（编码/send）| 500（若可编码）| 500 | 500 |
 
@@ -49,8 +50,8 @@ Binding 返回未签名 300，优先于认证与 420；目标是已知 RFC 偏�
 | 条件 | 行为 |
 | --- | --- |
 | 默认（协议开关都关、不给 `--fingerprint` / `--no-software-attribute`）| 与旧版本**逐字节一致**（51 组对照已验证）；RFC 5780 路径新增 `MAPPED-ADDRESS` 但普通路径冻结不变 |
-| `--fingerprint` 开启 | `decide_guarded` 决策响应统一 finalize：Binding 200/300/400/401/420/438 与反射 400，以及不支持方法的 `<method> Error Response 400`，最后一个属性是有效 `FINGERPRINT`；顺序 `… MI [PADDING] FINGERPRINT`；`--check-fingerprint` 400（或 drop）同样按 finalize；`Decision::Ignore` / TURN `Bind`/`BoundRemote` 不变 |
-| `--fingerprint` + 超大 PADDING | builder 为 MI + FINGERPRINT 预留（clamp PADDING 到仍能编码），响应可编码、末位指纹有效、估算=实发；MI 与 FINGERPRINT 同时存在时仍可验签 |
+| `--fingerprint` 开启 | `decide_guarded` 决策响应统一 finalize：Binding 200/300/400/401/420/438 与反射 400，以及不支持方法的 `<method> Error Response 400`，最后一个属性是有效 `FINGERPRINT`；顺序 `… MI(-SHA256) [PADDING] FINGERPRINT`（认证响应最多一个完整性属性）；`--check-fingerprint` 400（或 drop）同样按 finalize；`Decision::Ignore` / TURN `Bind`/`BoundRemote` 不变 |
+| `--fingerprint` + 超大 PADDING | builder 为单一完整性属性（MI 24B 或 MI-SHA256 36B）+ FINGERPRINT 预留（clamp PADDING 到仍能编码），响应可编码、末位指纹有效；合法认证路径预留=实发，MI(-SHA256) 与 FINGERPRINT 同时存在时仍可验签 |
 | `--fingerprint` + 反射防护 | 估算与实发都把 +8 计入（成功 / 401 挑战 / 300 严格与匿名 / 400 拒绝）；28B alt-listen 探针 68+8=76 压线放行，40B 探针 88+8=96 超 `allowed(40)=88` 拒绝；拒绝 400 的严格放大检查按 48B 计 |
 | `--no-software-attribute` 开启 | STUN Binding 成功响应省略 `SOFTWARE`（优先级高于小探针省略逻辑）；错误响应/TURN 响应不变（TURN 成功响应仍带 `SOFTWARE`）；默认字节冻结不变 |
 | `--alternate-server` 无鉴权（严格默认）| **启动失败**（先于端口绑定校验），提示配置凭据（长期或短期）或显式 `--alternate-allow-anonymous` |
@@ -58,7 +59,7 @@ Binding 返回未签名 300，优先于认证与 420；目标是已知 RFC 偏�
 | FINGERPRINT 结构错误 | 400，不受 `--fingerprint-action drop` 影响 |
 | FINGERPRINT 值不匹配 + `drop` | 无响应；`dropped` 与 `fingerprint_rejected` 各 +1 |
 | 500 | 固定 40B、固定文案 `Server Error`，**不写 errno/路径/backtrace**（只进日志）；即使 `--fingerprint` 开启也不追加 FINGERPRINT |
-| `300` 放大面 | 匿名 opt-in 未签名 IPv4 56B / IPv6 68B；严格模式签名 MI 80B、MI-SHA256 92B（IPv6 92B/104B）；无重定向属性时**不在 abuse-guard 比例规则防护域**，靠每 IP 桶兜底；带重定向属性时估算取签名 300 与 401 挑战较大者（匿名按未签名 300）|
+| `300` 放大面 | 匿名 opt-in 未签名 IPv4 56B / IPv6 68B；严格模式按单一响应属性签名 MI 80B、MI-SHA256 92B（IPv6 92B/104B；legacy 请求→MI，显式协商→MI-SHA256）；401 挑战 108B（realm example.org，35 字符 nonce）；无重定向属性时**不在 abuse-guard 比例规则防护域**，靠每 IP 桶兜底；带重定向属性时估算取签名 300 与 401 挑战较大者（匿名按未签名 300）|
 | RFC 5780 成功响应 | 有效 5780 路径（四 socket/联邦 UDP）**必带 `MAPPED-ADDRESS` + `XOR-MAPPED-ADDRESS`**（+12B，影响反射余量）|
 | UDP `CHANGE-REQUEST` 无 plan / 非 plan socket | `420` + `UNKNOWN-ATTRIBUTES(0x0003)`（认证后签名）|
 | TCP `CHANGE-REQUEST` / `RESPONSE-PORT` | 忽略，沿原连接回 200；`--alt-listen --tcp` 绑定四个 TCP listener（`OTHER-ADDRESS` 可达）；联邦 TCP 不返回 5780 属性 |
@@ -75,9 +76,9 @@ Binding 返回未签名 300，优先于认证与 420；目标是已知 RFC 偏�
 1. RFC 5769 §2.1/§2.2/§2.3 的 `crc32` 向量（`e57a3bcf` / `c07d4c96` / `c8fb0b4c`）。
 2. FINGERPRINT 五态（缺席/合法/错值/非末位/drop），含 TCP 与 UDP。
 3. 默认关闭：带错值指纹的请求与裸请求**逐字节相同**。
-4. 300 双模式：严格默认需认证且响应签名（MI/MI-SHA256）、无凭据 401/400、同址族筛选、
-   目标不同族不发 300；`--alternate-allow-anonymous` 保留未签名 pre-auth 300 且需
-   `--alternate-server`；启动校验拒绝半配置。
+4. 300 双模式：严格默认需认证且响应**单一**完整性属性签名（legacy→MI / 显式协商→MI-SHA256）、
+   无凭据 401/400、同址族筛选、目标不同族不发 300；`--alternate-allow-anonymous` 保留未签名
+   pre-auth 300 且需 `--alternate-server`；启动校验拒绝半配置。
 5. RFC 5780：`--alt-listen`/联邦响应含 `MAPPED-ADDRESS` + `XOR-MAPPED-ADDRESS`；无 plan/非 plan
    UDP `CHANGE-REQUEST` → 420 + UNKNOWN-ATTRIBUTES(0x0003)（认证后签名）；TCP 忽略并 200；
    `--alt-listen --tcp` 四 listener 可达、`OTHER-ADDRESS` 可连。
@@ -94,9 +95,12 @@ Binding 返回未签名 300，优先于认证与 420；目标是已知 RFC 偏�
     都带响应指纹）；`500` 固定 40B 不追加、`Decision::Bind`/`BoundRemote`/`Ignore` 字节不变；TURN
     Allocate 成功响应在 `hide_software` + `respond_fingerprint` 下仍带 SOFTWARE、无 FINGERPRINT；
     最大 PADDING 下有/无鉴权的预留与 clamp；默认关闭字节不变。
-11. 反射估算含 `--fingerprint` 的 +8：成功 / 401 挑战 / 严格与匿名 300 / 拒绝 400；28B alt probe
-    76 通过、40B 88+8 拒绝、`ratio` 严格拒绝检查按 48B。
-12. `--no-software-attribute`：默认字节不变；开启后 STUN Binding 200 无 `SOFTWARE`（含 40B alt
+11. 反射估算含 `--fingerprint` 的 +8：成功 / 401 挑战（108+8）/ 严格与匿名 300 / 拒绝 400；28B alt probe
+    76 通过、40B 88+8 拒绝、`ratio` 严格拒绝检查按 48B；认证成功/300 按单一属性 24/36 估算。
+12. 鉴权相关错误码顺序：缺必填 400、nonce 无效（cookie/特性/列表/端口/旧格式）401、bid-down
+    失败 400、身份/MAC 401、过期+有效 MAC 438、过期+错 MAC 401；401/438 不签名，认证响应
+    200/420/400/300 最多一个完整性属性。
+13. `--no-software-attribute`：默认字节不变；开启后 STUN Binding 200 无 `SOFTWARE`（含 40B alt
     探针），与 `--fingerprint`/`--mapped-address`/RFC 5780 组合；env 映射 `RSTUN_NO_SOFTWARE_ATTRIBUTE`。
 
 ## 7. Wrong vs Correct

@@ -87,21 +87,21 @@ MUST 语义，同时保持无凭据默认路径字节冻结与既有客户端兼
 
 ## Acceptance Criteria
 
-- [ ] 短期 MI-SHA256：仅 MI → 200 且响应 MI；仅 MI-SHA256 → 200 且响应 MI-SHA256；两者同带 →
+- [x] 短期 MI-SHA256：仅 MI → 200 且响应 MI；仅 MI-SHA256 → 200 且响应 MI-SHA256；两者同带 →
       只按 MI-SHA256 校验且响应只有 MI-SHA256；缺 USERNAME/完整性 → 400；错 MAC → 401。
-- [ ] 长期响应选择：legacy（无 PASSWORD-ALGORITHM(S)）→ 响应 MI；显式协商（含 MD5/SHA256）→
+- [x] 长期响应选择：legacy（无 PASSWORD-ALGORITHM(S)）→ 响应 MI；显式协商（含 MD5/SHA256）→
       响应 MI-SHA256；任何响应最多一个完整性属性；严格 300/200/420/错误与 TURN 认证响应一致，
       签名可用独立实现验签；反射估算与实发一致。
-- [ ] nonce：401/438 的 NONCE 以 `obMatJos2AAAD` 开头且总长符合文档（35 字符）；同 IP 不同源
+- [x] nonce：401/438 的 NONCE 以 `obMatJos2AAAD` 开头且总长符合文档（35 字符）；同 IP 不同源
       端口得到不同 nonce 且交叉使用被拒（401）；跨实例共享 secret 仍互认；cookie/特性/列表/过期
       篡改均 401；旧格式 22 字符 nonce 被拒（401）。
-- [ ] bid-down：cookie bit0=1 时缺任一 `PASSWORD-ALGORITHM(S)`、列表不匹配、算法不在列表/未知 →
+- [x] bid-down：cookie bit0=1 时缺任一 `PASSWORD-ALGORITHM(S)`、列表不匹配、算法不在列表/未知 →
       400；两者都不带时 legacy MD5+MI 仍 200；`--auth-require-sha256` 行为保持并测试。
-- [ ] 顺序：缺失属性 400、无效身份/MAC 401、有效 MAC 但过期 nonce 438、过期且 MAC 错 401，
+- [x] 顺序：缺失属性 400、无效身份/MAC 401、有效 MAC 但过期 nonce 438、过期且 MAC 错 401，
       均有单测/服务测试。
-- [ ] 文档/规格/README/互操作矩阵与探针同步（含独立 Python 实现的 MI-SHA256、bid-down、nonce
+- [x] 文档/规格/README/互操作矩阵与探针同步（含独立 Python 实现的 MI-SHA256、bid-down、nonce
       cookie/IP:port 检查，探针原文与断言计数更新）；`auth.md`/`faq.md` 等无 SASLprep 过时口径。
-- [ ] 门禁全绿：`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、
+- [x] 门禁全绿：`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、
       `cargo test`、`cargo test --all-features`、`bash script/ci/check-docs.sh --no-build`、
       `git diff --check`、`bash script/lab/rstun-interop.sh` 相关项（probe/auth/fingerprint 等）
       与 `bash script/lab/rstun-abuse.sh --no-build`；冷复核通过后提交推送并归档。

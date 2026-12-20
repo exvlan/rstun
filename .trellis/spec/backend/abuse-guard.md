@@ -18,8 +18,10 @@
 | 最小请求 | `--reflect-min-request` 默认 `20`（STUN 帧最小长度；40 会误杀 28 字节真实探针）|
 | 管辖谓词 | `redirect_is_guarded(transport, message, local, context)`：**UDP** 且（有 `RESPONSE-PORT` 或（有 `CHANGE-REQUEST` 且 `context.changed_socket(local, request).is_some()`：该 socket 属于本地 `--alt-listen` plan 或启动校验通过的联邦 plan；无 plan/非 plan socket 的 CHANGE-REQUEST 走 420，不在防护域））|
 | 省略 SOFTWARE | 仅当 `redirect_is_guarded` 且 `len_request < 40`；普通 Binding、TCP、非 plan CHANGE-REQUEST（回 420）一律保留。集群联邦仅 UDP 参与 RFC 5780（联邦成员的 TCP Binding 不返回 5780 属性）。`--no-software-attribute` 开启时所有 STUN Binding 成功响应都省略（优先级更高），默认关闭时规则不变 |
-| 响应 FINGERPRINT | `--fingerprint` 开启时每个 `decide_guarded` STUN 决策响应末尾 +8B（`FINGERPRINT_ATTRIBUTE_LEN`）；反射估算的 success / `challenge_len` / 300（严格与匿名）与拒绝 400 的长度都必须加上它；超大 `PADDING` 的 builder 预留（MI + FINGERPRINT）与估算用同一路径；`500` 与 TURN 响应不计 |
-| 300 估算 | 严格模式 `max(300 + integrity_overhead(message), challenge_len())`（+ 响应指纹开销）；匿名 opt-in 模式未签名 300 实际长度（+ 响应指纹开销）；目标与源不同址族时按普通成功/挑战估算 |
+| 响应 FINGERPRINT | `--fingerprint` 开启时每个 `decide_guarded` STUN 决策响应末尾 +8B（`FINGERPRINT_ATTRIBUTE_LEN`）；反射估算的 success / `challenge_len` / 300（严格与匿名）与拒绝 400 的长度都必须加上它；超大 `PADDING` 的 builder 预留（单一完整性属性 + FINGERPRINT）与估算用同一路径；`500` 与 TURN 响应不计 |
+| 认证完整性开销 | 响应只带一个完整性属性。`Auth::response_integrity_overhead(&Message)` 按响应选择规则返回估算上界 0/24/36（短期按请求是否含 `MI-SHA256`；长期 legacy → 24，显式协商 → 36）；`reflect_guard` 用上界，`decide` 成功路径按已认证 `Identity.integrity` 精确预留/封签；畸形 `PASSWORD-*` 实际 bid-down 400 不签名（估算可高估、不可低估），禁止双属性 60 |
+| 300 估算 | 严格模式 `max(300 + Auth::response_integrity_overhead(message), challenge_len())`（+ 响应指纹开销）；匿名 opt-in 模式未签名 300 实际长度（+ 响应指纹开销）；目标与源不同址族时按普通成功/挑战估算 |
+| `challenge_len` | 长期 401 为 **108 字节**（realm `example.org`，35 字符 cookie nonce + PASSWORD-ALGORITHMS）；长度与客户端地址无关；反射估算取该长度，与实发挑战一致 |
 | 在途上限 | `--max-inflight` 默认**不限**；设置时 UDP 每 datagram `try_acquire` + spawn，未设置走串行（零额外 spawn）|
 | 判定顺序 | 名单（deny 优先）→ 在途 → 速率桶 |
 | 指标/统计 | `rate_limited_ip/port/global`、`inflight_dropped`、`denied`、`reflect_rejected`、`allowlisted` |
@@ -79,6 +81,10 @@
 8. `--fingerprint` 估算与实发一致：alt 28B→76 通过、40B→96 拒绝且实际 400 为 48；严格 300/401 路径
    同样 +8；`ratio=1.1` 下 48B 拒绝 400 被静默丢弃；`--no-software-attribute` 下 alt 40B 实发 68 与估算一致；
    超大 `PADDING` 时 builder 预留与估算同步 clamp，响应可编码且末位为有效 FINGERPRINT。
+9. 认证路径估算与实发：401 挑战 `challenge_len()==108`；legacy 响应预留/seal 24B、显式协商 36B
+   （显式 MD5 KDF + MI 请求也仍只 36B 且用 MD5 key 做 HMAC-SHA256）；28B RESPONSE-PORT 探针在
+   auth 开启时被 108B 挑战估算拒绝（400/40B），与实发一致。估算接口是保守上界：畸形
+   `PASSWORD-*` 实际回未签名 400（可高估），合法认证路径才保证估算=实发。
 
 ## 7. Wrong vs Correct
 

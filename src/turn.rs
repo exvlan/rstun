@@ -4451,12 +4451,12 @@ fn authenticate(
     // A UDP datagram may carry trailing junk; the MAC covers only the frame.
     let end = (protocol::HEADER_LEN + message.body.len()).min(datagram.len());
     let frame = &datagram[..end];
-    let outcome = auth.verify(frame, message, peer.ip(), now);
+    let outcome = auth.verify(frame, message, peer, now);
     auth.count(&outcome);
     match outcome {
         Ok(identity) => Ok(identity),
         Err(rejection) => {
-            Err(auth.rejection_response(rejection, &message.transaction_id, method, peer.ip(), now))
+            Err(auth.rejection_response(rejection, &message.transaction_id, method, peer, now))
         }
     }
 }

@@ -328,14 +328,26 @@ def verify_integrity(response: bytes, algorithm: str, key: bytes) -> bool:
     return False
 
 
+def integrity_types(message: dict) -> list[int]:
+    return [
+        kind
+        for kind, _ in message["attributes"]
+        if kind in (ATTR_MESSAGE_INTEGRITY, ATTR_MESSAGE_INTEGRITY_SHA256)
+    ]
+
+
 def probe_auth_long_term(args) -> None:
     """长期凭据全流程：无凭据 → 401（REALM/NONCE/PASSWORD-ALGORITHMS），
-    带 MESSAGE-INTEGRITY 重试 → 200 且响应可独立验签，错口令 → 401。
+    legacy MD5 + MESSAGE-INTEGRITY → 200（响应只带 MI），显式协商
+    PASSWORD-ALGORITHMS + PASSWORD-ALGORITHM=SHA256 + MI-SHA256 → 200（响应只带
+    MI-SHA256），bid-down 负例 → 400，错口令 / 16 字节 USERHASH → 401，
+    不同源端口不能复用 nonce。
 
     这是探针**自己**算的 key 与 HMAC（hashlib/hmac），不是把服务端的结果再喂回去。
     """
     user, password, realm = args.auth_user, args.auth_password, args.auth_realm
     client = client_for(args.server_addr)
+    other_client = client_for(args.server_addr)
     try:
         transaction_id = os.urandom(12)
         response, _ = client.udp_exchange(build_request(transaction_id), args.server_addr)
@@ -344,10 +356,16 @@ def probe_auth_long_term(args) -> None:
         check(error_code(message) == 401, "ERROR-CODE = 401 Unauthorized")
         check(attr(message, ATTR_REALM) == realm.encode(), f"401 带 REALM = {realm}")
         nonce = attr(message, ATTR_NONCE)
-        check(nonce is not None and len(nonce) == 22, "401 带 22 字符的无状态 NONCE")
-        algorithms = attr(message, ATTR_PASSWORD_ALGORITHMS)
+        require(nonce is not None, "401 未带 NONCE")
+        check(len(nonce) == 35, "401 带 35 字符的无状态 NONCE（nonce cookie + 22 字符 payload）")
         check(
-            algorithms is not None and b"\x00\x01" in algorithms and b"\x00\x02" in algorithms,
+            nonce.startswith(b"obMatJos2AAAD"),
+            "NONCE 以 obMatJos2AAAD 开头（nonce cookie + 24 位安全特性 0x000003）",
+        )
+        algorithms = attr(message, ATTR_PASSWORD_ALGORITHMS)
+        require(algorithms is not None, "401 未带 PASSWORD-ALGORITHMS")
+        check(
+            b"\x00\x01" in algorithms and b"\x00\x02" in algorithms,
             "401 带 PASSWORD-ALGORITHMS（MD5 + SHA256）",
         )
         challenge_size = len(response)
@@ -357,15 +375,73 @@ def probe_auth_long_term(args) -> None:
             + attribute(ATTR_REALM, realm.encode())
             + attribute(ATTR_NONCE, nonce)
         )
-        key = long_term_key("md5", user, realm, password)
+        md5_key = long_term_key("md5", user, realm, password)
+        sha_key = long_term_key("sha256", user, realm, password)
+
+        # Legacy MD5 + MESSAGE-INTEGRITY: response must carry MESSAGE-INTEGRITY only.
         transaction_id = os.urandom(12)
-        request = sign(build_request(transaction_id, credentials), "md5", key)
+        request = sign(build_request(transaction_id, credentials), "md5", md5_key)
         response, _ = client.udp_exchange(request, args.server_addr)
         message = decode(response)
         expect_success(message, transaction_id)
-        check(attr(message, ATTR_MESSAGE_INTEGRITY) is not None, "200 带 MESSAGE-INTEGRITY（§10.2.2）")
-        check(verify_integrity(response, "md5", key), "响应的 HMAC-SHA1 可被独立实现验证")
+        check(
+            integrity_types(message) == [ATTR_MESSAGE_INTEGRITY],
+            "legacy MD5+MI 请求 → 200 且响应只带 MESSAGE-INTEGRITY",
+        )
+        check(verify_integrity(response, "md5", md5_key), "响应的 HMAC-SHA1 可被独立实现验证")
 
+        # Explicit negotiation: PASSWORD-ALGORITHMS (same as challenge) +
+        # PASSWORD-ALGORITHM=SHA256 + MESSAGE-INTEGRITY-SHA256.
+        explicit_sha256 = (
+            credentials
+            + attribute(ATTR_PASSWORD_ALGORITHMS, algorithms)
+            + attribute(ATTR_PASSWORD_ALGORITHM, struct.pack("!HH", 0x0002, 0))
+        )
+        transaction_id = os.urandom(12)
+        request = sign(build_request(transaction_id, explicit_sha256), "sha256", sha_key)
+        response, _ = client.udp_exchange(request, args.server_addr)
+        message = decode(response)
+        expect_success(message, transaction_id)
+        check(
+            integrity_types(message) == [ATTR_MESSAGE_INTEGRITY_SHA256],
+            "显式 SHA256 协商 + MI-SHA256 → 200 且响应只带 MESSAGE-INTEGRITY-SHA256",
+        )
+        check(
+            verify_integrity(response, "sha256", sha_key),
+            "响应的 HMAC-SHA256 可被独立实现验证",
+        )
+
+        # Bid-down failures must be 400 Bad Request.
+        bid_down_cases = [
+            (
+                credentials
+                + attribute(ATTR_PASSWORD_ALGORITHM, struct.pack("!HH", 0x0002, 0)),
+                "缺 PASSWORD-ALGORITHMS → 400（bid-down）",
+            ),
+            (
+                credentials + attribute(ATTR_PASSWORD_ALGORITHMS, algorithms),
+                "缺 PASSWORD-ALGORITHM → 400（bid-down）",
+            ),
+            (
+                credentials
+                + attribute(ATTR_PASSWORD_ALGORITHMS, struct.pack("!HH", 0x0002, 0))
+                + attribute(ATTR_PASSWORD_ALGORITHM, struct.pack("!HH", 0x0002, 0)),
+                "PASSWORD-ALGORITHMS 与服务端广告不一致 → 400（bid-down）",
+            ),
+            (
+                credentials
+                + attribute(ATTR_PASSWORD_ALGORITHMS, algorithms)
+                + attribute(ATTR_PASSWORD_ALGORITHM, struct.pack("!HH", 0x0003, 0)),
+                "未知 PASSWORD-ALGORITHM → 400（bid-down）",
+            ),
+        ]
+        for attributes, label in bid_down_cases:
+            transaction_id = os.urandom(12)
+            request = sign(build_request(transaction_id, attributes), "sha256", sha_key)
+            response, _ = client.udp_exchange(request, args.server_addr)
+            check(error_code(decode(response)) == 400, label)
+
+        # Wrong password → 401.
         transaction_id = os.urandom(12)
         wrong = sign(
             build_request(transaction_id, credentials),
@@ -374,39 +450,74 @@ def probe_auth_long_term(args) -> None:
         )
         response, _ = client.udp_exchange(wrong, args.server_addr)
         check(error_code(decode(response)) == 401, "错口令 → 401")
+        wrong_password_size = len(response)
 
         # USERHASH（RFC 8489 §14.4）：完整 SHA-256（32 字节），请求里没有 USERNAME。
-        sha_key = long_term_key("sha256", user, realm, password)
         digest = hashlib.sha256(f"{user}:{realm}".encode()).digest()
         check(len(digest) == 32, "USERHASH = 完整 SHA-256（32 字节）")
         userhash_request = (
             attribute(ATTR_USERHASH, digest)
             + attribute(ATTR_REALM, realm.encode())
             + attribute(ATTR_NONCE, nonce)
+            + attribute(ATTR_PASSWORD_ALGORITHMS, algorithms)
             + attribute(ATTR_PASSWORD_ALGORITHM, struct.pack("!HH", 0x0002, 0))
         )
         transaction_id = os.urandom(12)
         request = sign(build_request(transaction_id, userhash_request), "sha256", sha_key)
         response, _ = client.udp_exchange(request, args.server_addr)
-        expect_success(decode(response), transaction_id)
+        message = decode(response)
+        expect_success(message, transaction_id)
+        check(
+            integrity_types(message) == [ATTR_MESSAGE_INTEGRITY_SHA256],
+            "USERHASH（32 字节）+ 显式 SHA256 → 200 且响应只带 MI-SHA256",
+        )
         check(
             verify_integrity(response, "sha256", sha_key),
-            "USERHASH（32 字节）请求 → 200，且响应可被独立验签",
+            "USERHASH 响应可被独立实现验证",
         )
         # 16 字节的截断值不是 USERHASH（RFC 8489 §14.4 定长 32）。
         truncated = (
             attribute(ATTR_USERHASH, digest[:16])
             + attribute(ATTR_REALM, realm.encode())
             + attribute(ATTR_NONCE, nonce)
+            + attribute(ATTR_PASSWORD_ALGORITHMS, algorithms)
             + attribute(ATTR_PASSWORD_ALGORITHM, struct.pack("!HH", 0x0002, 0))
         )
         transaction_id = os.urandom(12)
         request = sign(build_request(transaction_id, truncated), "sha256", sha_key)
         response, _ = client.udp_exchange(request, args.server_addr)
         check(error_code(decode(response)) == 401, "16 字节 USERHASH → 401（长度不是 32）")
-        print(f"info: 401 挑战 = {challenge_size} 字节；错口令的重试得到 {len(response)} 字节的 401")
+        userhash_short_size = len(response)
+
+        # NONCE binds source IP:port (RFC 8489 §9.2.4): a second socket gets a
+        # different nonce and cannot use the first socket's nonce (401).
+        transaction_id = os.urandom(12)
+        response, _ = other_client.udp_exchange(
+            build_request(transaction_id), args.server_addr
+        )
+        other_nonce = attr(decode(response), ATTR_NONCE)
+        require(other_nonce is not None, "第二个源端口的 401 未带 NONCE")
+        check(other_nonce != nonce, "同一 IP 不同源端口得到不同的 NONCE")
+        check(
+            other_nonce.startswith(b"obMatJos2AAAD"), "第二个 NONCE 同样以 obMatJos2AAAD 开头"
+        )
+        cross_port = (
+            attribute(ATTR_USERNAME, user.encode())
+            + attribute(ATTR_REALM, realm.encode())
+            + attribute(ATTR_NONCE, nonce)
+        )
+        transaction_id = os.urandom(12)
+        request = sign(build_request(transaction_id, cross_port), "md5", md5_key)
+        response, _ = other_client.udp_exchange(request, args.server_addr)
+        check(error_code(decode(response)) == 401, "另一源端口复用 NONCE → 401")
+
+        print(
+            f"info: 401 挑战 = {challenge_size} 字节；错口令 401 = {wrong_password_size} 字节；"
+            f"16 字节 USERHASH 401 = {userhash_short_size} 字节"
+        )
     finally:
         client.close()
+        other_client.close()
 
 
 def probe_basic(args) -> None:
@@ -781,8 +892,8 @@ def probe_alternate(args) -> None:
     未签名 300 + ALTERNATE-SERVER。
 
     这是显式 opt-in、已登记为与 RFC 5389 §15.6 / RFC 8489 §14.8 MUST 冲突的旧偏离
-    （兼容无法提供凭据的重定向客户端）；默认严格模式（需鉴权、按请求所用 MI/MI-SHA256
-    签名、同址族筛选）由 cargo 单测覆盖，不在本 legacy 探针里。
+    （兼容无法提供凭据的重定向客户端）；默认严格模式（需鉴权、按单一完整性属性规则签名：
+    legacy → MI / 显式协商 → MI-SHA256、同址族筛选）由 cargo 单测覆盖，不在本 legacy 探针里。
     """
     require(args.alternate is not None, "alternate 需要 --alternate")
     client = client_for(args.server_addr)

@@ -248,7 +248,8 @@ impl Client {
             frame,
             &Identity {
                 username: self.user.clone(),
-                keys: vec![(KeyAlgorithm::Md5, self.key.clone())],
+                key: self.key.clone(),
+                integrity: KeyAlgorithm::Md5,
             },
         )
     }
@@ -920,7 +921,8 @@ impl TcpClient {
             frame,
             &Identity {
                 username: USER.to_string(),
-                keys: vec![(KeyAlgorithm::Md5, self.key.clone())],
+                key: self.key.clone(),
+                integrity: KeyAlgorithm::Md5,
             },
         )
     }
@@ -1222,6 +1224,93 @@ async fn wrong_password_is_401_and_an_expired_nonce_is_438() {
     assert_ne!(renewed, stale_nonce.as_bytes());
     client.nonce = String::from_utf8(renewed).unwrap();
     assert_eq!(error_code(&client.allocate().await), None);
+}
+
+#[tokio::test]
+async fn turn_authenticated_responses_carry_one_integrity_attribute() {
+    let harness = start(Config::default()).await;
+    let mut client = Client::connect(harness.server).await;
+    let challenge = client.challenge().await;
+    assert_eq!(error_code(&challenge), Some(401));
+    assert_eq!(client.nonce.len(), auth::NONCE_LENGTH);
+    assert!(client.nonce.starts_with("obMatJos2AAAD"));
+
+    // Legacy TURN Allocate: signed 200 carries exactly one MESSAGE-INTEGRITY.
+    let response = client.allocate().await;
+    assert_eq!(error_code(&response), None);
+    let types: Vec<u16> = attributes_of(&response)
+        .into_iter()
+        .map(|(attr_type, _)| attr_type)
+        .collect();
+    assert_eq!(
+        types
+            .iter()
+            .filter(|&&attr_type| attr_type == protocol::ATTR_MESSAGE_INTEGRITY
+                || attr_type == protocol::ATTR_MESSAGE_INTEGRITY_SHA256)
+            .count(),
+        1
+    );
+    assert!(types.contains(&protocol::ATTR_MESSAGE_INTEGRITY));
+    assert!(auth::verify_integrity(
+        &response,
+        &client.key,
+        KeyAlgorithm::Md5
+    ));
+
+    // Explicit SHA256 negotiation: TURN success uses only MI-SHA256. Use a
+    // fresh 5-tuple so the legacy Allocate above does not answer 437 here.
+    let mut explicit_client = Client::connect(harness.server).await;
+    assert_eq!(error_code(&explicit_client.challenge().await), Some(401));
+    let sha_key = auth::long_term_key(KeyAlgorithm::Sha256, USER, REALM, PASS);
+    let identity = Identity {
+        username: USER.to_string(),
+        key: sha_key.clone(),
+        integrity: KeyAlgorithm::Sha256,
+    };
+    let transaction_id = explicit_client.next_id();
+    let frame = auth::seal(
+        request(
+            ALLOCATE_METHOD,
+            &transaction_id,
+            &[
+                (ATTR_REQUESTED_TRANSPORT, vec![TRANSPORT_UDP, 0, 0, 0]),
+                (ATTR_LIFETIME, 300_u32.to_be_bytes().to_vec()),
+                (protocol::ATTR_USERNAME, USER.as_bytes().to_vec()),
+                (protocol::ATTR_REALM, REALM.as_bytes().to_vec()),
+                (
+                    protocol::ATTR_NONCE,
+                    explicit_client.nonce.as_bytes().to_vec(),
+                ),
+                (auth::ATTR_PASSWORD_ALGORITHMS, vec![0, 1, 0, 0, 0, 2, 0, 0]),
+                (protocol::ATTR_PASSWORD_ALGORITHM, vec![0, 2, 0, 0]),
+            ],
+        ),
+        &identity,
+    );
+    explicit_client
+        .send_frame_to(&frame, explicit_client.server)
+        .await;
+    let response = recv(&explicit_client.socket, 1000)
+        .await
+        .expect("TURN response");
+    assert_eq!(error_code(&response), None);
+    let types: Vec<u16> = attributes_of(&response)
+        .into_iter()
+        .map(|(attr_type, _)| attr_type)
+        .collect();
+    assert_eq!(
+        types
+            .iter()
+            .filter(|&&attr_type| attr_type == protocol::ATTR_MESSAGE_INTEGRITY
+                || attr_type == protocol::ATTR_MESSAGE_INTEGRITY_SHA256)
+            .collect::<Vec<_>>(),
+        vec![&protocol::ATTR_MESSAGE_INTEGRITY_SHA256]
+    );
+    assert!(auth::verify_integrity(
+        &response,
+        &sha_key,
+        KeyAlgorithm::Sha256
+    ));
 }
 
 #[tokio::test]
@@ -1946,10 +2035,8 @@ fn tcp_allocate_dont_fragment_is_400_even_where_df_is_unsupported() {
     let message = protocol::parse(&frame).expect("parse");
     let identity = Identity {
         username: USER.to_string(),
-        keys: vec![(
-            KeyAlgorithm::Md5,
-            auth::long_term_key(KeyAlgorithm::Md5, USER, REALM, PASS),
-        )],
+        key: auth::long_term_key(KeyAlgorithm::Md5, USER, REALM, PASS),
+        integrity: KeyAlgorithm::Md5,
     };
     let context = ServerContext::default();
     let (sender, _receiver) = tokio::sync::mpsc::channel(1);
@@ -2506,7 +2593,8 @@ async fn connect_from_another_user_on_the_same_tuple_is_441() {
         request(CONNECT_METHOD, &transaction_id, &attributes),
         &Identity {
             username: "otheruser".to_string(),
-            keys: vec![(KeyAlgorithm::Md5, key)],
+            key,
+            integrity: KeyAlgorithm::Md5,
         },
     );
     client.write(&frame).await;
@@ -4261,10 +4349,8 @@ async fn concurrent_allocate_for_one_five_tuple_yields_one_allocation() {
     });
     let identity = Identity {
         username: USER.to_string(),
-        keys: vec![(
-            KeyAlgorithm::Md5,
-            auth::long_term_key(KeyAlgorithm::Md5, USER, REALM, PASS),
-        )],
+        key: auth::long_term_key(KeyAlgorithm::Md5, USER, REALM, PASS),
+        integrity: KeyAlgorithm::Md5,
     };
     let handle = tokio::runtime::Handle::current();
 

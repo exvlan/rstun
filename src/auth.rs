@@ -1,6 +1,6 @@
-//! STUN authentication: RFC 5389 §10 credentials, with the RFC 8489 §9.2
-//! extension the task asked for (`MESSAGE-INTEGRITY-SHA256`,
-//! `PASSWORD-ALGORITHM(S)`, `USERHASH`).
+//! STUN authentication: RFC 5389 §10 credentials, completed with the RFC 8489
+//! §9.1/§9.2 mechanisms (`MESSAGE-INTEGRITY-SHA256`, `PASSWORD-ALGORITHM(S)`,
+//! `USERHASH`, nonce cookie / security features).
 //!
 //! Two mechanisms, selected by configuration (never by the request):
 //!
@@ -10,12 +10,18 @@
 //! while [`verify_integrity`] still scans the raw frame for the MAC offset.
 //!
 //! * **short-term** (`--auth-user` / `--auth-pass`): the key *is* the password
-//!   (RFC 5389 §15.4), the only integrity attribute is `MESSAGE-INTEGRITY`
-//!   (HMAC-SHA1), and there is no realm / nonce.
+//!   (RFC 8489 §9.1.1). The request is checked with `MESSAGE-INTEGRITY-SHA256`
+//!   when present (otherwise `MESSAGE-INTEGRITY`), and the response carries
+//!   exactly the matching single integrity attribute. There is no realm / nonce.
 //! * **long-term** (`--realm` + `--auth-secret` + a user source): the key is
-//!   derived from `username:realm:password` — MD5 for `MESSAGE-INTEGRITY`,
-//!   SHA-256 for `MESSAGE-INTEGRITY-SHA256`. A stateless `NONCE` makes the
-//!   challenge replayable across instances that share `--auth-secret`.
+//!   derived from `username:realm:password` — MD5 by default or the algorithm
+//!   selected with `PASSWORD-ALGORITHM`; the request is verified with
+//!   `MESSAGE-INTEGRITY-SHA256` when present (otherwise `MESSAGE-INTEGRITY`).
+//!   A legacy request (neither `PASSWORD-ALGORITHM` nor `PASSWORD-ALGORITHMS`)
+//!   gets a `MESSAGE-INTEGRITY` response; an explicitly negotiated request gets
+//!   `MESSAGE-INTEGRITY-SHA256`. The stateless, cookie-prefixed `NONCE` binds
+//!   the source `IP:port`, the security features and the advertised algorithm
+//!   list, and is replayable across instances that share `--auth-secret`.
 //!
 //! Nothing here is enabled unless credentials were configured: the caller holds
 //! `Option<Auth>`, so the default path never even looks at these attributes
@@ -23,7 +29,9 @@
 //!
 //! Deliberate scope limits (documented in the README):
 //! * no database / multi-tenant back end — users come from a file or one flag;
-//! * no SASLprep: a configured password is used as-is (ASCII deployments);
+//! * RFC 8265 `OpaqueString`/PRECIS normalization is not implemented: a
+//!   configured username/realm/password is used as its UTF-8 bytes; clients
+//!   using non-ASCII credentials must apply the profile first;
 //! * `PASSWORD-ALGORITHM` parameters are accepted but not interpreted (RFC 8489
 //!   defines none for MD5 / SHA256).
 //!
@@ -32,7 +40,7 @@
 //! constant-time comparison and the nonce framing live here.
 
 use std::{
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -91,10 +99,29 @@ const MI_SHA256_LEN: usize = 32;
 /// `USERHASH` value length: the **whole** SHA-256 digest (RFC 8489 §14.4),
 /// 32 bytes — not a truncated prefix.
 const USERHASH_LEN: usize = 32;
-/// Nonce layout: 5-byte expiry + 11-byte HMAC tag = 16 bytes → 22 base64url chars.
+/// Nonce payload layout: 5-byte expiry + 11-byte HMAC tag = 16 bytes → 22
+/// base64url chars, prefixed by the 13-character nonce cookie → 35 characters.
 const NONCE_LEN: usize = 16;
 const NONCE_EXPIRY_LEN: usize = 5;
 const NONCE_TAG_LEN: usize = NONCE_LEN - NONCE_EXPIRY_LEN;
+/// Length of the RFC 8489 nonce cookie (`obMatJos2` + 4 base64 chars).
+pub const NONCE_COOKIE_LEN: usize = 13;
+/// Total length of an issued `NONCE` value (cookie + 22 payload chars).
+pub const NONCE_LENGTH: usize = NONCE_COOKIE_LEN + 22;
+/// RFC 8489 §18.1 STUN Security Feature bits, as corrected by verified errata
+/// 6290: bit 0 is the least significant bit of the 24-bit value, bit 23 the
+/// most significant.
+pub const SECURITY_FEATURE_PASSWORD_ALGORITHMS: u32 = 1 << 0;
+pub const SECURITY_FEATURE_USERNAME_ANONYMITY: u32 = 1 << 1;
+/// Both features are advertised/supported: `PASSWORD-ALGORITHMS` is always
+/// emitted and `USERHASH` is accepted. 24-bit value `0x000003` → big-endian
+/// bytes `00 00 03` → base64 `AAAD`.
+const NONCE_SECURITY_FEATURES: u32 =
+    SECURITY_FEATURE_PASSWORD_ALGORITHMS | SECURITY_FEATURE_USERNAME_ANONYMITY;
+/// The exact 13-character nonce cookie for this server's feature set.
+pub const NONCE_COOKIE: &str = "obMatJos2AAAD";
+/// Domain separator mixed into the nonce MAC (v2: cookie/features/port/list).
+const NONCE_MAC_DOMAIN: &[u8] = b"rstun-nonce-v2";
 
 /// Which key derivation a message uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,15 +233,18 @@ pub enum NonceState {
 
 /// The authenticated identity of one request: enough to *answer* it.
 ///
-/// `keys` pairs each verified integrity attribute with the key that verified it,
-/// in wire order, so the response can be sealed exactly like the request was
-/// (RFC 5389 §10.2.2 / RFC 8489 §9.2.4: a response to an authenticated request
-/// must carry `MESSAGE-INTEGRITY`, and `MESSAGE-INTEGRITY-SHA256` when that is
-/// what the client used).
+/// `key` is the derived HMAC key and `integrity` is the single integrity
+/// attribute the response must carry (RFC 8489 §9.1.3 / §9.2.4: a response
+/// carries at most one of `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256`).
+/// The key derivation algorithm (explicit `PASSWORD-ALGORITHM`, legacy MD5, or
+/// the short-term password) is therefore not necessarily the same as
+/// `integrity` — an explicit `PASSWORD-ALGORITHM=MD5` request answers with
+/// `MESSAGE-INTEGRITY-SHA256` computed over the MD5-derived key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub username: String,
-    pub keys: Vec<(KeyAlgorithm, Vec<u8>)>,
+    pub key: Vec<u8>,
+    pub integrity: KeyAlgorithm,
 }
 
 /// Counters reported at shutdown (`rstun: authentication counters`). They are
@@ -362,36 +392,41 @@ impl Auth {
     ///
     /// `frame` is the whole message (`HEADER_LEN + Message Length` bytes; the
     /// MAC covers the header, so trailing datagram junk must be trimmed by the
-    /// caller), `client` is the source IP the nonce is bound to.
+    /// caller), `client` is the source `IP:port` the nonce is bound to.
     pub fn verify(
         &self,
         frame: &[u8],
         message: &Message<'_>,
-        client: IpAddr,
+        client: SocketAddr,
         now: SystemTime,
     ) -> Result<Identity, Rejection> {
         let body = message.body;
         let has_mi = attribute(body, ATTR_MESSAGE_INTEGRITY).is_some();
         let has_sha256 = attribute(body, ATTR_MESSAGE_INTEGRITY_SHA256).is_some();
         if !has_mi && !has_sha256 {
-            // RFC 5389 §10.1.2: a short-term request without both USERNAME and
-            // MESSAGE-INTEGRITY is a *bad request*; §10.2.2 makes the missing
-            // integrity of a long-term request a plain 401 (the challenge that
-            // teaches the client the realm/nonce is the point).
+            // RFC 8489 §9.1.3: a short-term request without both USERNAME and
+            // an integrity attribute is a *bad request*; §9.2.4 makes the
+            // missing integrity of a long-term request a plain 401 (the
+            // challenge that teaches the client the realm/nonce is the point).
             return Err(match self.mode {
                 Mode::ShortTerm => Rejection::BadRequest,
                 Mode::LongTerm => Rejection::Unauthorized,
             });
         }
         match self.mode {
-            Mode::ShortTerm => self.verify_short_term(frame, body),
-            Mode::LongTerm => self.verify_long_term(frame, body, has_mi, has_sha256, client, now),
+            Mode::ShortTerm => self.verify_short_term(frame, body, has_sha256),
+            Mode::LongTerm => self.verify_long_term(frame, body, has_sha256, client, now),
         }
     }
 
-    fn verify_short_term(&self, frame: &[u8], body: &[u8]) -> Result<Identity, Rejection> {
+    fn verify_short_term(
+        &self,
+        frame: &[u8],
+        body: &[u8],
+        has_sha256: bool,
+    ) -> Result<Identity, Rejection> {
         let Some(username) = attribute(body, ATTR_USERNAME) else {
-            // Same §10.1.2 rule: the pair is mandatory.
+            // Same RFC 8489 §9.1.3 rule: the pair is mandatory.
             return Err(Rejection::BadRequest);
         };
         let Ok(username) = std::str::from_utf8(username) else {
@@ -400,15 +435,24 @@ impl Auth {
         let Some(user) = self.users.iter().find(|user| user.username == username) else {
             return Err(Rejection::Unauthorized);
         };
-        // RFC 5389 §15.4: for short-term credentials the key is the password
-        // itself (SASLprep'd by the operator; see the module docs).
+        // RFC 8489 §9.1.1: for short-term credentials the key is the password
+        // bytes themselves (OpaqueString is the client's/operator's job; we use
+        // the configured UTF-8 bytes as-is).
         let key = user.password.as_bytes().to_vec();
-        if !verify_integrity(frame, &key, KeyAlgorithm::Md5) {
+        // RFC 8489 §9.1.3: check MESSAGE-INTEGRITY-SHA256 when present (even if
+        // a legacy MESSAGE-INTEGRITY is also present), otherwise HMAC-SHA1.
+        let integrity = if has_sha256 {
+            KeyAlgorithm::Sha256
+        } else {
+            KeyAlgorithm::Md5
+        };
+        if !verify_integrity(frame, &key, integrity) {
             return Err(Rejection::Unauthorized);
         }
         Ok(Identity {
             username: user.username.clone(),
-            keys: vec![(KeyAlgorithm::Md5, key)],
+            key,
+            integrity,
         })
     }
 
@@ -416,15 +460,14 @@ impl Auth {
         &self,
         frame: &[u8],
         body: &[u8],
-        has_mi: bool,
         has_sha256: bool,
-        client: IpAddr,
+        client: SocketAddr,
         now: SystemTime,
     ) -> Result<Identity, Rejection> {
-        // RFC 5389 §10.2.2 / RFC 8489 §9.2.4: a long-term request *missing* one
-        // of the mandatory attributes is malformed — **400**, not a failed
-        // authentication. 401 is reserved for "present but wrong" values
-        // (realm mismatch, unknown user, bad MAC, foreign nonce).
+        // RFC 8489 §9.2.4: a long-term request *missing* one of the mandatory
+        // attributes is malformed — **400**, not a failed authentication. 401
+        // is reserved for "present but wrong" values (foreign nonce, unknown
+        // user, bad MAC).
         //
         // The client identifies itself with `USERNAME` *or* `USERHASH`
         // (RFC 8489 §14.4): only when both are absent is the message incomplete.
@@ -437,26 +480,62 @@ impl Auth {
             return Err(Rejection::BadRequest);
         }
 
-        // From here on every check is about *values*.
-        //
+        // The NONCE is validated before the bid-down branch (RFC 8489 §9.2.4
+        // order): an invalid/foreign nonce is a 401 challenge; an *expired* one
+        // is remembered and only answered with 438 after the MAC verifies.
+        let Some(nonce) = attribute(body, ATTR_NONCE) else {
+            return Err(Rejection::BadRequest);
+        };
+        let Ok(nonce) = std::str::from_utf8(nonce) else {
+            return Err(Rejection::Unauthorized);
+        };
+        let nonce_state = self.check_nonce(nonce, client, now);
+        if nonce_state == NonceState::Invalid {
+            return Err(Rejection::Unauthorized);
+        }
+
+        // Bid-down prevention (RFC 8489 §9.2.1/§9.2.4). Our nonce cookie always
+        // has the "Password algorithms" bit set, so:
+        // * neither PASSWORD-ALGORITHM nor PASSWORD-ALGORITHMS → legacy MD5;
+        // * otherwise both attributes must be present, PASSWORD-ALGORITHMS must
+        //   match the value advertised when this nonce was issued, and
+        //   PASSWORD-ALGORITHM must parse and belong to the advertised list.
+        // Any violation is a 400 Bad Request (no silent downgrade).
+        let has_algorithm = attribute(body, ATTR_PASSWORD_ALGORITHM).is_some();
+        let has_algorithms = attribute(body, ATTR_PASSWORD_ALGORITHMS).is_some();
+        let (key_algorithm, legacy) = if !has_algorithm && !has_algorithms {
+            (KeyAlgorithm::Md5, true)
+        } else {
+            if !has_algorithm || !has_algorithms {
+                return Err(Rejection::BadRequest);
+            }
+            let Some(presented_algorithms) = attribute(body, ATTR_PASSWORD_ALGORITHMS) else {
+                return Err(Rejection::BadRequest);
+            };
+            if presented_algorithms != self.password_algorithms_value().as_slice() {
+                return Err(Rejection::BadRequest);
+            }
+            let algorithm = match password_algorithm(body) {
+                Ok(Some(algorithm)) => algorithm,
+                _ => return Err(Rejection::BadRequest),
+            };
+            if !self.supported_algorithms().contains(&algorithm) {
+                return Err(Rejection::BadRequest);
+            }
+            (algorithm, false)
+        };
+
         // A client challenged by another realm would derive a different key, so
-        // a mismatching REALM can never authenticate (RFC 5389 §10.2.2).
+        // a mismatching REALM can never authenticate.
         if attribute(body, ATTR_REALM) != Some(self.realm.as_bytes()) {
             return Err(Rejection::Unauthorized);
         }
-        let requested = match password_algorithm(body) {
-            Ok(algorithm) => algorithm,
-            // An algorithm identifier we do not implement is a 401: answering
-            // with a different one would be silently downgrading the client.
-            Err(()) => return Err(Rejection::Unauthorized),
-        };
+
         // TURN REST API ephemeral credentials (coturn `use-auth-secret`): a
         // `USERNAME` of the form `<expiry>:<label>` carries its own password
         // source, so it is **never** looked up in the user table — REST wins
         // over a stored user with the same name (design §4). A name without a
-        // numeric prefix falls through to the stored credentials, and the
-        // non-REST path keeps its original evaluation order (unknown user →
-        // 401 even when the nonce is stale).
+        // numeric prefix falls through to the stored credentials.
         let rest_username = if self.rest_secret.is_some() {
             attribute(body, ATTR_USERNAME)
                 .and_then(|value| std::str::from_utf8(value).ok())
@@ -468,79 +547,62 @@ impl Auth {
             Some(_) => None,
             None => Some(self.find_user(body)?),
         };
-        if attribute(body, ATTR_USERHASH).is_some() {
+        if attribute(body, ATTR_USERHASH).is_some() && !legacy && key_algorithm == KeyAlgorithm::Md5
+        {
             // RFC 8489 §9.2.2: USERHASH is defined together with the SHA-256
-            // key derivation; pairing it with MD5 would be a client bug.
-            if requested == Some(KeyAlgorithm::Md5) {
-                return Err(Rejection::Unauthorized);
-            }
-        }
-        // Present (checked above), so this cannot be `None`; the `else` keeps the
-        // function total instead of unwrapping.
-        let Some(nonce) = attribute(body, ATTR_NONCE) else {
-            return Err(Rejection::BadRequest);
-        };
-        let Ok(nonce) = std::str::from_utf8(nonce) else {
+            // key derivation; pairing an explicitly negotiated MD5 with it
+            // would be a client bug.
             return Err(Rejection::Unauthorized);
-        };
-        match self.check_nonce(nonce, client, now) {
-            NonceState::Valid => {}
-            NonceState::Expired => return Err(Rejection::StaleNonce),
-            NonceState::Invalid => return Err(Rejection::Unauthorized),
         }
-
-        // PASSWORD-ALGORITHM wins when present (explicit negotiation); without
-        // it, the integrity attributes present say which algorithms to check —
-        // a client that sends only MESSAGE-INTEGRITY-SHA256 means SHA-256.
-        let algorithms = self.select_algorithms(requested, has_mi, has_sha256);
-        if self.require_sha256 && algorithms.contains(&KeyAlgorithm::Md5) {
+        // `--auth-require-sha256`: legacy MD5 credentials are refused with 401
+        // (the explicit path already restricted the algorithm list to SHA256).
+        if self.require_sha256 && key_algorithm == KeyAlgorithm::Md5 {
             return Err(Rejection::Unauthorized);
         }
 
-        if let Some(username) = rest_username {
-            let secret = self
-                .rest_secret
-                .as_ref()
-                .expect("rest_username is only set when --rest-secret is configured");
-            return self.verify_rest(frame, username, secret, &algorithms, now);
-        }
-        let user = user.expect("the non-REST path resolved a stored user");
-        let mut keys = Vec::with_capacity(algorithms.len());
-        for algorithm in algorithms {
-            let key = long_term_key(algorithm, &user.username, &self.realm, &user.password);
-            if !verify_integrity(frame, &key, algorithm) {
+        // Request integrity selection (RFC 8489 §9.1.3/§9.2.4): verify
+        // MESSAGE-INTEGRITY-SHA256 when present, otherwise MESSAGE-INTEGRITY.
+        let verify_algorithm = if has_sha256 {
+            KeyAlgorithm::Sha256
+        } else {
+            KeyAlgorithm::Md5
+        };
+        // Response integrity selection (RFC 8489 §9.2.4): legacy MD5 requests
+        // are answered with MESSAGE-INTEGRITY; an explicitly negotiated request
+        // is answered with MESSAGE-INTEGRITY-SHA256 over the selected key.
+        let integrity = if legacy {
+            KeyAlgorithm::Md5
+        } else {
+            KeyAlgorithm::Sha256
+        };
+
+        let identity = if let Some(username) = rest_username {
+            self.verify_rest(
+                frame,
+                username,
+                key_algorithm,
+                verify_algorithm,
+                integrity,
+                now,
+            )?
+        } else {
+            let user = user.expect("the non-REST path resolved a stored user");
+            let key = long_term_key(key_algorithm, &user.username, &self.realm, &user.password);
+            if !verify_integrity(frame, &key, verify_algorithm) {
                 return Err(Rejection::Unauthorized);
             }
-            keys.push((algorithm, key));
-        }
-        Ok(Identity {
-            username: user.username.clone(),
-            keys,
-        })
-    }
-
-    /// Which key derivations to try for this request: an explicit
-    /// `PASSWORD-ALGORITHM` wins, otherwise the integrity attributes present
-    /// say it (a client that sends only `MESSAGE-INTEGRITY-SHA256` means SHA-256).
-    fn select_algorithms(
-        &self,
-        requested: Option<KeyAlgorithm>,
-        has_mi: bool,
-        has_sha256: bool,
-    ) -> Vec<KeyAlgorithm> {
-        match requested {
-            Some(algorithm) => vec![algorithm],
-            None => {
-                let mut algorithms = Vec::with_capacity(2);
-                if has_mi {
-                    algorithms.push(KeyAlgorithm::Md5);
-                }
-                if has_sha256 {
-                    algorithms.push(KeyAlgorithm::Sha256);
-                }
-                algorithms
+            Identity {
+                username: user.username.clone(),
+                key,
+                integrity,
             }
+        };
+        // RFC 8489 §9.2.4: an expired nonce is a 438 only after the request
+        // authenticated; an expired nonce with a bad MAC stays a 401.
+        if nonce_state == NonceState::Expired {
+            return Err(Rejection::StaleNonce);
         }
+        Ok(identity)
     }
 
     /// Verify one TURN REST API credential: `password =
@@ -555,10 +617,15 @@ impl Auth {
         &self,
         frame: &[u8],
         username: &str,
-        secret: &[u8],
-        algorithms: &[KeyAlgorithm],
+        key_algorithm: KeyAlgorithm,
+        verify_algorithm: KeyAlgorithm,
+        integrity: KeyAlgorithm,
         now: SystemTime,
     ) -> Result<Identity, Rejection> {
+        let secret = self
+            .rest_secret
+            .as_ref()
+            .expect("rest_username is only set when --rest-secret is configured");
         let Some(expiry) = rest_username_expiry(username) else {
             return Err(Rejection::Unauthorized);
         };
@@ -566,17 +633,14 @@ impl Auth {
             return Err(Rejection::Unauthorized);
         }
         let password = rest_password(secret, username);
-        let mut keys = Vec::with_capacity(algorithms.len());
-        for algorithm in algorithms {
-            let key = long_term_key(*algorithm, username, &self.realm, &password);
-            if !verify_integrity(frame, &key, *algorithm) {
-                return Err(Rejection::Unauthorized);
-            }
-            keys.push((*algorithm, key));
+        let key = long_term_key(key_algorithm, username, &self.realm, &password);
+        if !verify_integrity(frame, &key, verify_algorithm) {
+            return Err(Rejection::Unauthorized);
         }
         Ok(Identity {
             username: username.to_string(),
-            keys,
+            key,
+            integrity,
         })
     }
 
@@ -630,7 +694,7 @@ impl Auth {
         rejection: Rejection,
         transaction_id: &TransactionId,
         method: u16,
-        client: IpAddr,
+        client: SocketAddr,
         now: SystemTime,
     ) -> Vec<u8> {
         match rejection {
@@ -651,10 +715,12 @@ impl Auth {
     /// the success answer it would otherwise predict (abuse-guard spec §5:
     /// estimate and actual must be the same message).
     pub fn challenge_len(&self) -> usize {
+        // The length is independent of the client address (nonce length only).
+        let client = SocketAddr::from(([0, 0, 0, 0], 0));
         self.unauthorized(
             &TransactionId([0; 12]),
             protocol::BINDING_REQUEST,
-            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            client,
             UNIX_EPOCH,
         )
         .len()
@@ -667,7 +733,7 @@ impl Auth {
         &self,
         transaction_id: &TransactionId,
         method: u16,
-        client: IpAddr,
+        client: SocketAddr,
         now: SystemTime,
     ) -> Vec<u8> {
         let mut extra: Vec<(u16, Vec<u8>)> = Vec::with_capacity(3);
@@ -692,7 +758,7 @@ impl Auth {
         &self,
         transaction_id: &TransactionId,
         method: u16,
-        client: IpAddr,
+        client: SocketAddr,
         now: SystemTime,
     ) -> Vec<u8> {
         let extra = [
@@ -736,20 +802,35 @@ impl Auth {
         value
     }
 
-    /// Mint a nonce for `client`: `base64url( expiry(5) | tag(11) )` where
-    /// `tag = HMAC-SHA256(secret, expiry | client_ip)[..11]`.
+    /// Mint a nonce for `client`:
+    /// `cookie(13) | base64url( expiry(5) | tag(11) )` (35 chars).
     ///
-    /// No server-side state: any instance with the same `--auth-secret`
-    /// recomputes the tag and accepts the nonce (that is what makes the
-    /// challenge survive a restart or a load balancer).
-    pub fn issue_nonce(&self, client: IpAddr, now: SystemTime) -> String {
+    /// `tag = HMAC-SHA256(secret, "rstun-nonce-v2" | features(3) | expiry(5) |
+    /// family(1) | client_ip | client_port(2) | password_algorithms_value())[..11]`.
+    ///
+    /// No server-side state: any instance with the same `--auth-secret` and
+    /// configuration recomputes the tag and accepts the nonce (that is what
+    /// makes the challenge survive a restart or a load balancer). The source
+    /// `IP:port`, security features and advertised algorithm list are inside
+    /// the tag, so a nonce cannot be replayed from another port or after a
+    /// configuration change.
+    pub fn issue_nonce(&self, client: SocketAddr, now: SystemTime) -> String {
         let expiry = unix_seconds(now).saturating_add(self.nonce_lifetime.as_secs()) & NONCE_MASK;
-        base64url_encode(&self.nonce_bytes(expiry, client))
+        let payload = base64url_encode(&self.nonce_bytes(expiry, client));
+        debug_assert_eq!(payload.len(), NONCE_LENGTH - NONCE_COOKIE_LEN);
+        let mut nonce = String::with_capacity(NONCE_LENGTH);
+        nonce.push_str(NONCE_COOKIE);
+        nonce.push_str(&payload);
+        nonce
     }
 
-    /// Classify a nonce without trusting anything in it before the tag matches.
-    pub fn check_nonce(&self, nonce: &str, client: IpAddr, now: SystemTime) -> NonceState {
-        let Some(raw) = base64url_decode(nonce) else {
+    /// Classify a nonce without trusting anything in it before the cookie and
+    /// tag match.
+    pub fn check_nonce(&self, nonce: &str, client: SocketAddr, now: SystemTime) -> NonceState {
+        let Some(payload) = nonce.strip_prefix(NONCE_COOKIE) else {
+            return NonceState::Invalid;
+        };
+        let Some(raw) = base64url_decode(payload) else {
             return NonceState::Invalid;
         };
         let Ok(raw): Result<[u8; NONCE_LEN], _> = raw.try_into() else {
@@ -771,20 +852,74 @@ impl Auth {
         NonceState::Valid
     }
 
-    fn nonce_bytes(&self, expiry: u64, client: IpAddr) -> [u8; NONCE_LEN] {
+    fn nonce_bytes(&self, expiry: u64, client: SocketAddr) -> [u8; NONCE_LEN] {
         let expiry_bytes = expiry.to_be_bytes();
         let mut nonce = [0_u8; NONCE_LEN];
         nonce[..NONCE_EXPIRY_LEN].copy_from_slice(&expiry_bytes[8 - NONCE_EXPIRY_LEN..]);
         let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.secret)
             .expect("HMAC accepts a key of any length");
+        mac.update(NONCE_MAC_DOMAIN);
+        mac.update(&NONCE_SECURITY_FEATURES.to_be_bytes()[1..]);
         mac.update(&expiry_bytes[8 - NONCE_EXPIRY_LEN..]);
-        match client {
-            IpAddr::V4(ip) => mac.update(&ip.octets()),
-            IpAddr::V6(ip) => mac.update(&ip.octets()),
+        match client.ip() {
+            IpAddr::V4(ip) => {
+                mac.update(&[4]);
+                mac.update(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                mac.update(&[6]);
+                mac.update(&ip.octets());
+            }
         }
+        mac.update(&client.port().to_be_bytes());
+        mac.update(&self.password_algorithms_value());
         let tag = mac.finalize().into_bytes();
         nonce[NONCE_EXPIRY_LEN..].copy_from_slice(&tag[..NONCE_TAG_LEN]);
         nonce
+    }
+
+    /// The single integrity attribute a response to `message` will carry:
+    /// short-term matches the request attribute; long-term legacy (neither
+    /// `PASSWORD-ALGORITHM` nor `PASSWORD-ALGORITHMS`) answers
+    /// `MESSAGE-INTEGRITY`, explicit negotiation answers
+    /// `MESSAGE-INTEGRITY-SHA256`.
+    fn response_integrity_attribute(&self, body: &[u8]) -> Option<KeyAlgorithm> {
+        let has_mi = attribute(body, ATTR_MESSAGE_INTEGRITY).is_some();
+        let has_sha256 = attribute(body, ATTR_MESSAGE_INTEGRITY_SHA256).is_some();
+        if !has_mi && !has_sha256 {
+            return None;
+        }
+        match self.mode {
+            Mode::ShortTerm => Some(if has_sha256 {
+                KeyAlgorithm::Sha256
+            } else {
+                KeyAlgorithm::Md5
+            }),
+            Mode::LongTerm => {
+                if attribute(body, ATTR_PASSWORD_ALGORITHM).is_some()
+                    || attribute(body, ATTR_PASSWORD_ALGORITHMS).is_some()
+                {
+                    Some(KeyAlgorithm::Sha256)
+                } else {
+                    Some(KeyAlgorithm::Md5)
+                }
+            }
+        }
+    }
+
+    /// Conservative upper bound on how many bytes [`seal`] will add to an
+    /// answer for this request: 0 when the request carries no integrity
+    /// attribute, 24 for `MESSAGE-INTEGRITY`, 36 for
+    /// `MESSAGE-INTEGRITY-SHA256`.
+    ///
+    /// The reflection guard uses this upper bound. A malformed or tampered
+    /// `PASSWORD-*` request is rejected with an unsigned 400 during bid-down;
+    /// estimating 36 there can overstate the answer but never understate it.
+    /// The success path reserves and seals the exact
+    /// `Identity::integrity` attribute size instead.
+    pub fn response_integrity_overhead(&self, message: &Message<'_>) -> usize {
+        self.response_integrity_attribute(message.body)
+            .map_or(0, KeyAlgorithm::attribute_size)
     }
 }
 
@@ -792,10 +927,11 @@ impl Auth {
 /// the nonce's 5-byte expiry field.
 const NONCE_MASK: u64 = (1 << (8 * NONCE_EXPIRY_LEN)) - 1;
 
-/// Seal an already encoded response with the integrity attributes the request
-/// was authenticated with (RFC 5389 §10.2.2, RFC 8489 §9.2.4).
+/// Seal an already encoded response with the single integrity attribute in
+/// `identity` (RFC 8489 §9.1.3 / §9.2.4: a response carries at most one of
+/// `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256`, never both).
 ///
-/// Each MAC covers the frame *up to its own attribute*, with the header
+/// The MAC covers the frame *up to its own attribute*, with the header
 /// `Message Length` adjusted to point at the end of that attribute — the same
 /// rule [`verify_integrity`] applies in reverse, so a client that can verify its
 /// own request can verify our answer.
@@ -805,22 +941,21 @@ const NONCE_MASK: u64 = (1 << (8 * NONCE_EXPIRY_LEN)) - 1;
 /// and the echoed padding length is unchanged.
 pub fn seal(frame: Vec<u8>, identity: &Identity) -> Vec<u8> {
     let (mut frame, padding) = split_trailing_padding(frame);
-    let mut body_len = frame.len() - HEADER_LEN;
-    for (algorithm, key) in &identity.keys {
-        let size = algorithm.attribute_size();
-        let adjusted = (body_len + size) as u16;
-        let mut prefix = frame.clone();
-        prefix[2..4].copy_from_slice(&adjusted.to_be_bytes());
-        let mac = match algorithm {
-            KeyAlgorithm::Md5 => hmac_sha1(key, &prefix),
-            KeyAlgorithm::Sha256 => hmac_sha256(key, &prefix),
-        };
-        frame[2..4].copy_from_slice(&adjusted.to_be_bytes());
-        frame.extend_from_slice(&algorithm.attribute().to_be_bytes());
-        frame.extend_from_slice(&(mac.len() as u16).to_be_bytes());
-        frame.extend_from_slice(&mac);
-        body_len += size;
-    }
+    let algorithm = identity.integrity;
+    let size = algorithm.attribute_size();
+    let body_len = frame.len() - HEADER_LEN;
+    let adjusted = (body_len + size) as u16;
+    let mut prefix = frame.clone();
+    prefix[2..4].copy_from_slice(&adjusted.to_be_bytes());
+    let mac = match algorithm {
+        KeyAlgorithm::Md5 => hmac_sha1(&identity.key, &prefix),
+        KeyAlgorithm::Sha256 => hmac_sha256(&identity.key, &prefix),
+    };
+    frame[2..4].copy_from_slice(&adjusted.to_be_bytes());
+    frame.extend_from_slice(&algorithm.attribute().to_be_bytes());
+    frame.extend_from_slice(&(mac.len() as u16).to_be_bytes());
+    frame.extend_from_slice(&mac);
+    let body_len = body_len + size;
     frame.extend_from_slice(&padding);
     frame[2..4].copy_from_slice(&((body_len + padding.len()) as u16).to_be_bytes());
     frame
@@ -833,11 +968,24 @@ pub fn seal(frame: Vec<u8>, identity: &Identity) -> Vec<u8> {
 /// `PADDING` needs.
 #[cfg(test)]
 pub(crate) fn append_integrity(frame: Vec<u8>, key: &[u8]) -> Vec<u8> {
+    append_integrity_with(frame, key, KeyAlgorithm::Md5)
+}
+
+/// Test helper: append either integrity attribute to a request frame.
+#[cfg(test)]
+pub(crate) fn append_integrity_with(
+    frame: Vec<u8>,
+    key: &[u8],
+    algorithm: KeyAlgorithm,
+) -> Vec<u8> {
     let mut frame = frame;
-    let adjusted = (frame.len() - HEADER_LEN + KeyAlgorithm::Md5.attribute_size()) as u16;
+    let adjusted = (frame.len() - HEADER_LEN + algorithm.attribute_size()) as u16;
     frame[2..4].copy_from_slice(&adjusted.to_be_bytes());
-    let mac = hmac_sha1(key, &frame);
-    frame.extend_from_slice(&ATTR_MESSAGE_INTEGRITY.to_be_bytes());
+    let mac = match algorithm {
+        KeyAlgorithm::Md5 => hmac_sha1(key, &frame),
+        KeyAlgorithm::Sha256 => hmac_sha256(key, &frame),
+    };
+    frame.extend_from_slice(&algorithm.attribute().to_be_bytes());
     frame.extend_from_slice(&(mac.len() as u16).to_be_bytes());
     frame.extend_from_slice(&mac);
     frame
@@ -871,23 +1019,6 @@ fn split_trailing_padding(frame: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
     let mut head = frame;
     head.truncate(split);
     (head, padding)
-}
-
-/// How many bytes [`seal`] will add to an answer for this request: 0 when auth
-/// is off or the request carries no integrity attribute, 24 for
-/// `MESSAGE-INTEGRITY`, 36 for `MESSAGE-INTEGRITY-SHA256`, 60 for both.
-///
-/// The reflection guard needs this to keep its estimate equal to the answer
-/// `decide` will actually send (abuse-guard spec §5: one predicate, two callers).
-pub fn integrity_overhead(message: &Message<'_>) -> usize {
-    let mut overhead = 0;
-    if attribute(message.body, ATTR_MESSAGE_INTEGRITY).is_some() {
-        overhead += KeyAlgorithm::Md5.attribute_size();
-    }
-    if attribute(message.body, ATTR_MESSAGE_INTEGRITY_SHA256).is_some() {
-        overhead += KeyAlgorithm::Sha256.attribute_size();
-    }
-    overhead
 }
 
 /// `MD5(username:realm:password)` (RFC 5389 §15.4) or
@@ -1162,7 +1293,11 @@ mod tests {
 
     use super::*;
 
-    const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+    const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 5000);
+    const CLIENT_OTHER_PORT: SocketAddr =
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 5001);
+    const CLIENT_OTHER_IP: SocketAddr =
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)), 5000);
 
     fn user() -> User {
         User {
@@ -1181,8 +1316,91 @@ mod tests {
         )
     }
 
+    fn at(seconds: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn request(attributes: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let transaction_id = TransactionId([0x5a; 12]);
+        let mut body = Vec::new();
+        for (attr_type, value) in attributes {
+            protocol::push_attribute(&mut body, *attr_type, value);
+        }
+        protocol::encode_message(
+            protocol::message_type(0x0003, protocol::MessageClass::Request),
+            &transaction_id,
+            &body,
+        )
+    }
+
+    fn sign_request(attributes: &[(u16, Vec<u8>)], key: &[u8], integrity: KeyAlgorithm) -> Vec<u8> {
+        seal(
+            request(attributes),
+            &Identity {
+                username: String::new(),
+                key: key.to_vec(),
+                integrity,
+            },
+        )
+    }
+
+    fn append_raw_attribute(mut frame: Vec<u8>, attr_type: u16, value: &[u8]) -> Vec<u8> {
+        protocol::push_attribute(&mut frame, attr_type, value);
+        let total = (frame.len() - HEADER_LEN) as u16;
+        frame[2..4].copy_from_slice(&total.to_be_bytes());
+        frame
+    }
+
+    fn password_algorithm_value(algorithm: KeyAlgorithm) -> Vec<u8> {
+        let mut value = Vec::with_capacity(4);
+        value.extend_from_slice(&algorithm.id().to_be_bytes());
+        value.extend_from_slice(&0_u16.to_be_bytes());
+        value
+    }
+
+    fn plain_response() -> Vec<u8> {
+        let transaction_id = TransactionId([0x33; 12]);
+        let peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
+        protocol::binding_success_response(&protocol::SuccessResponse {
+            transaction_id: &transaction_id,
+            peer,
+            software: "rstun/test",
+            addresses: None,
+            mapped_address: false,
+            padding: None,
+        })
+    }
+
+    fn assert_single_integrity(response: &[u8], expected: KeyAlgorithm, key: &[u8]) {
+        let message = protocol::parse(response).expect("response parses");
+        let integrity_types: Vec<u16> = protocol::attributes(message.body)
+            .filter(|attribute| {
+                attribute.attr_type == ATTR_MESSAGE_INTEGRITY
+                    || attribute.attr_type == ATTR_MESSAGE_INTEGRITY_SHA256
+            })
+            .map(|attribute| attribute.attr_type)
+            .collect();
+        assert_eq!(
+            integrity_types,
+            vec![expected.attribute()],
+            "a response must carry exactly one integrity attribute"
+        );
+        assert!(verify_integrity(response, key, expected));
+        assert!(
+            protocol::attributes(message.body)
+                .all(|attribute| attribute.attr_type != ATTR_USERNAME)
+        );
     }
 
     #[test]
@@ -1259,11 +1477,12 @@ mod tests {
         );
         assert_eq!(userhash("user", "realm").len(), 32);
     }
+
     /// RFC 5769 §2.4: the long-term sample request, byte for byte. The password
-    /// is `TheMatrIX` (after SASLprep), the realm `example.org`, the username
-    /// the Japanese word for "matrix". Its `MESSAGE-INTEGRITY` value is the
-    /// vector — so this pins the *verification* side of the HMAC-SHA1 rule,
-    /// including the "length field includes the MI attribute" subtlety.
+    /// is `TheMatrIX` (after SASLprep at the time), the realm `example.org`, the
+    /// username the Japanese word for "matrix". Its `MESSAGE-INTEGRITY` value
+    /// is the vector — so this pins the *verification* side of the HMAC-SHA1
+    /// rule, including the "length field includes the MI attribute" subtlety.
     const RFC5769_LONG_TERM: &str = concat!(
         "000100602112a44278ad3433c6ad72c029da412e",
         "00060012e3839ee38388e383aae38383e382afe382b90000",
@@ -1271,13 +1490,6 @@ mod tests {
         "0014000b6578616d706c652e6f726700",
         "00080014f67024656dd64a3e02b8e0712e85c9a28ca89666",
     );
-
-    fn unhex(text: &str) -> Vec<u8> {
-        text.as_bytes()
-            .chunks(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-            .collect()
-    }
 
     #[test]
     fn rfc5769_long_term_vector_verifies() {
@@ -1301,13 +1513,90 @@ mod tests {
         assert!(!verify_integrity(&frame, &key, KeyAlgorithm::Sha256));
     }
 
+    /// RFC 8489 Appendix B.1 with verified errata 6268/6290 applied: the header
+    /// length is `0x0090`, the request carries `PASSWORD-ALGORITHM=SHA256`
+    /// (`00 02 00 00`) and the recomputed `MESSAGE-INTEGRITY-SHA256`.
+    const RFC8489_B1_CORRECTED: &str = concat!(
+        "000100902112a44278ad3433c6ad72c029da412e001e00204a3cf38fef6992bd",
+        "a952c6780417da0f24819415569e60b205c46e41407f1704001500296f624d61",
+        "744a6f733241414143662f2f3439396b39353464364f4c33346f4c3946535476",
+        "79363473410000000014000b6578616d706c652e6f726700001d000400020000",
+        "001c0020b5c7bf005b6c52a21c51c5e892f81924136296cb927c43149309278c",
+        "c6518e65",
+    );
+
     #[test]
-    fn nonce_round_trip_is_bound_to_expiry_and_client() {
+    fn rfc8489_appendix_b1_corrected_vector_verifies() {
+        let frame = unhex(RFC8489_B1_CORRECTED);
+        assert_eq!(frame.len(), 164);
+        assert_eq!(
+            u16::from_be_bytes([frame[2], frame[3]]) as usize,
+            frame.len() - HEADER_LEN
+        );
+        let username = "マトリックス";
+        let realm = "example.org";
+        let password = "TheMatrIX";
+        // USERHASH constant from the vector (SHA-256 of username:realm).
+        assert_eq!(
+            hex(&userhash(username, realm)),
+            "4a3cf38fef6992bda952c6780417da0f24819415569e60b205c46e41407f1704"
+        );
+        // SHA256 key (PASSWORD-ALGORITHM 0x0002) and HMAC-SHA256 verify.
+        let key = long_term_key(KeyAlgorithm::Sha256, username, realm, password);
+        assert!(verify_integrity(&frame, &key, KeyAlgorithm::Sha256));
+        assert!(!verify_integrity(&frame, &key, KeyAlgorithm::Md5));
+        let md5_key = long_term_key(KeyAlgorithm::Md5, username, realm, password);
+        assert!(!verify_integrity(&frame, &md5_key, KeyAlgorithm::Sha256));
+        let message = protocol::parse(&frame).expect("vector parses");
+        assert_eq!(
+            password_algorithm(message.body),
+            Ok(Some(KeyAlgorithm::Sha256))
+        );
+    }
+
+    #[test]
+    fn nonce_cookie_matches_the_security_feature_bits() {
+        // Errata 6290: bit 0 is the least significant bit.
+        assert_eq!(NONCE_SECURITY_FEATURES, 0x0000_0003);
+        let features_bytes = NONCE_SECURITY_FEATURES.to_be_bytes();
+        assert_eq!(
+            format!("obMatJos2{}", base64_encode(&features_bytes[1..])),
+            NONCE_COOKIE
+        );
+        assert_eq!(NONCE_COOKIE, "obMatJos2AAAD");
+        assert_eq!(NONCE_COOKIE.len(), NONCE_COOKIE_LEN);
+        assert_eq!(NONCE_LENGTH, 35);
+
         let auth = auth();
-        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let now = at(1_700_000_000);
         let nonce = auth.issue_nonce(CLIENT, now);
-        assert_eq!(nonce.len(), 22, "16 bytes → 22 base64url characters");
+        assert_eq!(nonce.len(), NONCE_LENGTH);
+        assert!(nonce.starts_with("obMatJos2AAAD"));
+        // The challenge length follows the 35-character nonce (realm example.org).
+        assert_eq!(auth.challenge_len(), 108);
+    }
+
+    #[test]
+    fn nonce_round_trip_is_bound_to_expiry_and_client_port() {
+        let auth = auth();
+        let now = at(1_700_000_000);
+        let nonce = auth.issue_nonce(CLIENT, now);
+        assert_eq!(nonce.len(), NONCE_LENGTH, "cookie + 22 payload characters");
         assert_eq!(auth.check_nonce(&nonce, CLIENT, now), NonceState::Valid);
+        // Same IP:port in the same second may reuse the value (RFC only forbids
+        // reusing a nonce for a different source IP:port).
+        assert_eq!(auth.issue_nonce(CLIENT, now), nonce);
+        // Same IP, different source port: different value and cross-use is 401.
+        let other_port = auth.issue_nonce(CLIENT_OTHER_PORT, now);
+        assert_ne!(other_port, nonce);
+        assert_eq!(
+            auth.check_nonce(&nonce, CLIENT_OTHER_PORT, now),
+            NonceState::Invalid
+        );
+        assert_eq!(
+            auth.check_nonce(&other_port, CLIENT, now),
+            NonceState::Invalid
+        );
         // Same secret, another instance: the nonce still verifies — that is what
         // "stateless" buys (no shared state, just a shared secret).
         let peer_instance = Auth::long_term(
@@ -1324,9 +1613,11 @@ mod tests {
         // 1h later (plus a second) it is stale, not invalid.
         let later = now + Duration::from_secs(DEFAULT_NONCE_LIFETIME + 1);
         assert_eq!(auth.check_nonce(&nonce, CLIENT, later), NonceState::Expired);
-        // Another client IP: the tag no longer matches → 401, never 438.
-        let other: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
-        assert_eq!(auth.check_nonce(&nonce, other, now), NonceState::Invalid);
+        // Another client IP: the tag no longer matches → Invalid, never 438.
+        assert_eq!(
+            auth.check_nonce(&nonce, CLIENT_OTHER_IP, now),
+            NonceState::Invalid
+        );
         // A different secret does not accept it either.
         let other_secret = Auth::long_term(
             "example.org".to_string(),
@@ -1339,21 +1630,80 @@ mod tests {
             other_secret.check_nonce(&nonce, CLIENT, now),
             NonceState::Invalid
         );
+        // The advertised algorithm list is bound into the nonce: the same secret
+        // with `--auth-require-sha256` rejects a nonce minted before the change.
+        let sha_only = Auth::long_term(
+            "example.org".to_string(),
+            b"nonce-secret".to_vec(),
+            vec![user()],
+            Duration::from_secs(DEFAULT_NONCE_LIFETIME),
+            true,
+        );
+        assert_eq!(
+            sha_only.check_nonce(&nonce, CLIENT, now),
+            NonceState::Invalid
+        );
+        let sha_nonce = sha_only.issue_nonce(CLIENT, now);
+        assert_eq!(
+            auth.check_nonce(&sha_nonce, CLIENT, now),
+            NonceState::Invalid
+        );
     }
 
     #[test]
     fn nonce_rejects_tampering_and_garbage() {
         let auth = auth();
-        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let now = at(1_700_000_000);
         let nonce = auth.issue_nonce(CLIENT, now);
-        let mut bytes = base64url_decode(&nonce).unwrap();
-        bytes[3] ^= 0x40;
-        let tampered = base64url_encode(&bytes);
+        let payload_of = |text: &str| {
+            base64url_decode(text.strip_prefix(NONCE_COOKIE).expect("cookie")).unwrap()
+        };
+        let with_payload = |bytes: &[u8]| format!("{NONCE_COOKIE}{}", base64url_encode(bytes));
+
+        // Tampered cookie / feature bits → Invalid.
+        let tampered_cookie = format!("obMatJos2AAAC{}", &nonce[NONCE_COOKIE_LEN..]);
+        assert_eq!(tampered_cookie.len(), nonce.len());
         assert_eq!(
-            auth.check_nonce(&tampered, CLIENT, now),
+            auth.check_nonce(&tampered_cookie, CLIENT, now),
             NonceState::Invalid
         );
-        for garbage in ["", "not a nonce", "AAAA", "f//499k954d6OL34oL9FSTvy64sA"] {
+        let unknown_feature = format!("obMatJos2AAAE{}", &nonce[NONCE_COOKIE_LEN..]);
+        assert_eq!(
+            auth.check_nonce(&unknown_feature, CLIENT, now),
+            NonceState::Invalid
+        );
+        // Tampered expiry / tag.
+        let mut bytes = payload_of(&nonce);
+        bytes[0] ^= 0x01;
+        assert_eq!(
+            auth.check_nonce(&with_payload(&bytes), CLIENT, now),
+            NonceState::Invalid
+        );
+        let mut bytes = payload_of(&nonce);
+        bytes[10] ^= 0x40;
+        assert_eq!(
+            auth.check_nonce(&with_payload(&bytes), CLIENT, now),
+            NonceState::Invalid
+        );
+        // Old-style nonce: the raw 22-character payload without the cookie.
+        let old_style = base64url_encode(&payload_of(&nonce));
+        assert_eq!(old_style.len(), 22);
+        assert_eq!(
+            auth.check_nonce(&old_style, CLIENT, now),
+            NonceState::Invalid
+        );
+        // Any 22-character nonce from the previous version is rejected too.
+        assert_eq!(
+            auth.check_nonce("f//499k954d6OL34oL9FSTvy64sA", CLIENT, now),
+            NonceState::Invalid
+        );
+        for garbage in [
+            "",
+            "not a nonce",
+            "AAAA",
+            "obMatJos2AAAD",
+            "obMatJos2AAADAAAA",
+        ] {
             assert_eq!(
                 auth.check_nonce(garbage, CLIENT, now),
                 NonceState::Invalid,
@@ -1377,6 +1727,525 @@ mod tests {
     }
 
     #[test]
+    fn short_term_supports_mi_sha256_and_selects_one_response_attribute() {
+        let short = Auth::short_term(vec![
+            user(),
+            User {
+                username: "other".to_string(),
+                password: "secret".to_string(),
+            },
+        ]);
+        let now = at(1_700_000_000);
+
+        // Only MESSAGE-INTEGRITY (HMAC-SHA1, key = password).
+        let frame = sign_request(
+            &[(ATTR_USERNAME, b"user".to_vec())],
+            b"pass",
+            KeyAlgorithm::Md5,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        let identity = short.verify(&frame, &message, CLIENT, now).unwrap();
+        assert_eq!(
+            identity,
+            Identity {
+                username: "user".to_string(),
+                key: b"pass".to_vec(),
+                integrity: KeyAlgorithm::Md5,
+            }
+        );
+        assert_eq!(short.response_integrity_overhead(&message), 24);
+        assert_single_integrity(
+            &seal(plain_response(), &identity),
+            KeyAlgorithm::Md5,
+            b"pass",
+        );
+
+        // Only MESSAGE-INTEGRITY-SHA256 (HMAC-SHA256, key = password bytes).
+        let frame = sign_request(
+            &[(ATTR_USERNAME, b"other".to_vec())],
+            b"secret",
+            KeyAlgorithm::Sha256,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        let identity = short.verify(&frame, &message, CLIENT, now).unwrap();
+        assert_eq!(identity.username, "other");
+        assert_eq!(identity.key, b"secret");
+        assert_eq!(identity.integrity, KeyAlgorithm::Sha256);
+        assert_eq!(short.response_integrity_overhead(&message), 36);
+        assert_single_integrity(
+            &seal(plain_response(), &identity),
+            KeyAlgorithm::Sha256,
+            b"secret",
+        );
+
+        // Both present: only MESSAGE-INTEGRITY-SHA256 is checked; a broken
+        // legacy MI does not matter, a broken MI-SHA256 always fails.
+        let base = request(&[(ATTR_USERNAME, b"user".to_vec())]);
+        let frame = append_raw_attribute(base.clone(), ATTR_MESSAGE_INTEGRITY, &[0_u8; 20]);
+        let frame = append_integrity_with(frame, b"pass", KeyAlgorithm::Sha256);
+        let message = protocol::parse(&frame).unwrap();
+        let identity = short.verify(&frame, &message, CLIENT, now).unwrap();
+        assert_eq!(identity.integrity, KeyAlgorithm::Sha256);
+        assert_eq!(short.response_integrity_overhead(&message), 36);
+        let response = seal(plain_response(), &identity);
+        assert_single_integrity(&response, KeyAlgorithm::Sha256, b"pass");
+
+        let frame = append_integrity_with(base, b"pass", KeyAlgorithm::Md5);
+        let frame = append_raw_attribute(frame, ATTR_MESSAGE_INTEGRITY_SHA256, &[0_u8; 32]);
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            short.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::Unauthorized)
+        );
+
+        // Missing USERNAME or missing both integrity attributes → 400.
+        let frame = sign_request(&[], b"pass", KeyAlgorithm::Md5);
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            short.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::BadRequest)
+        );
+        let frame = request(&[(ATTR_USERNAME, b"user".to_vec())]);
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            short.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::BadRequest)
+        );
+        // Unknown user / bad MAC → 401.
+        let frame = sign_request(
+            &[(ATTR_USERNAME, b"nobody".to_vec())],
+            b"pass",
+            KeyAlgorithm::Md5,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            short.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::Unauthorized)
+        );
+        let frame = sign_request(
+            &[(ATTR_USERNAME, b"user".to_vec())],
+            b"wrong",
+            KeyAlgorithm::Sha256,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            short.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn long_term_integrity_selection_matrix() {
+        let auth = auth();
+        let now = at(1_700_000_000);
+        let nonce = auth.issue_nonce(CLIENT, now);
+        let username = "user";
+        let realm = "example.org";
+        let md5_key = long_term_key(KeyAlgorithm::Md5, username, realm, "pass");
+        let sha_key = long_term_key(KeyAlgorithm::Sha256, username, realm, "pass");
+        let list = auth.password_algorithms_value();
+        let md5_alg = password_algorithm_value(KeyAlgorithm::Md5);
+        let sha_alg = password_algorithm_value(KeyAlgorithm::Sha256);
+
+        let legacy_attrs = |integrity: KeyAlgorithm, key: &[u8]| {
+            sign_request(
+                &[
+                    (ATTR_USERNAME, b"user".to_vec()),
+                    (ATTR_REALM, b"example.org".to_vec()),
+                    (ATTR_NONCE, nonce.as_bytes().to_vec()),
+                ],
+                key,
+                integrity,
+            )
+        };
+        let explicit_attrs = |algorithm: &[u8], integrity: KeyAlgorithm, key: &[u8]| {
+            sign_request(
+                &[
+                    (ATTR_USERNAME, b"user".to_vec()),
+                    (ATTR_REALM, b"example.org".to_vec()),
+                    (ATTR_NONCE, nonce.as_bytes().to_vec()),
+                    (ATTR_PASSWORD_ALGORITHMS, list.clone()),
+                    (ATTR_PASSWORD_ALGORITHM, algorithm.to_vec()),
+                ],
+                key,
+                integrity,
+            )
+        };
+
+        // Legacy (neither PASSWORD-* attribute): key is MD5-derived, response
+        // always uses MESSAGE-INTEGRITY regardless of the request attribute.
+        for (integrity, key) in [
+            (KeyAlgorithm::Md5, md5_key.clone()),
+            (KeyAlgorithm::Sha256, md5_key.clone()),
+        ] {
+            let frame = legacy_attrs(integrity, &key);
+            let message = protocol::parse(&frame).unwrap();
+            let identity = auth.verify(&frame, &message, CLIENT, now).unwrap();
+            assert_eq!(
+                identity,
+                Identity {
+                    username: username.to_string(),
+                    key: md5_key.clone(),
+                    integrity: KeyAlgorithm::Md5,
+                }
+            );
+            assert_eq!(auth.response_integrity_overhead(&message), 24);
+            assert_single_integrity(
+                &seal(plain_response(), &identity),
+                KeyAlgorithm::Md5,
+                &md5_key,
+            );
+        }
+
+        // Explicit negotiation: key follows PASSWORD-ALGORITHM, response always
+        // uses MESSAGE-INTEGRITY-SHA256 over that same key.
+        for (algorithm, algorithm_value, key) in [
+            (KeyAlgorithm::Md5, &md5_alg, &md5_key),
+            (KeyAlgorithm::Sha256, &sha_alg, &sha_key),
+        ] {
+            for integrity in [KeyAlgorithm::Md5, KeyAlgorithm::Sha256] {
+                let frame = explicit_attrs(algorithm_value, integrity, key);
+                let message = protocol::parse(&frame).unwrap();
+                let identity = auth.verify(&frame, &message, CLIENT, now).unwrap();
+                assert_eq!(
+                    identity,
+                    Identity {
+                        username: username.to_string(),
+                        key: key.clone(),
+                        integrity: KeyAlgorithm::Sha256,
+                    },
+                    "KDF {algorithm:?}, request integrity {integrity:?}"
+                );
+                assert_eq!(auth.response_integrity_overhead(&message), 36);
+                assert_single_integrity(
+                    &seal(plain_response(), &identity),
+                    KeyAlgorithm::Sha256,
+                    key,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_term_dual_integrity_only_checks_sha256_and_answers_with_one_attribute() {
+        let auth = auth();
+        let now = at(1_700_000_000);
+        let nonce = auth.issue_nonce(CLIENT, now);
+        let md5_key = long_term_key(KeyAlgorithm::Md5, "user", "example.org", "pass");
+        let base = request(&[
+            (ATTR_USERNAME, b"user".to_vec()),
+            (ATTR_REALM, b"example.org".to_vec()),
+            (ATTR_NONCE, nonce.as_bytes().to_vec()),
+        ]);
+
+        // Legacy request with a broken MI and a valid MI-SHA256 (MD5-derived key):
+        // only MI-SHA256 is checked → authenticated, response is legacy MI only.
+        let frame = append_raw_attribute(base.clone(), ATTR_MESSAGE_INTEGRITY, &[0_u8; 20]);
+        let frame = append_integrity_with(frame, &md5_key, KeyAlgorithm::Sha256);
+        let message = protocol::parse(&frame).unwrap();
+        let identity = auth.verify(&frame, &message, CLIENT, now).unwrap();
+        assert_eq!(identity.integrity, KeyAlgorithm::Md5);
+        assert_eq!(auth.response_integrity_overhead(&message), 24);
+        assert_single_integrity(
+            &seal(plain_response(), &identity),
+            KeyAlgorithm::Md5,
+            &md5_key,
+        );
+
+        // Valid MI + broken MI-SHA256 → 401 (MI alone is not consulted).
+        let frame = append_integrity_with(base, &md5_key, KeyAlgorithm::Md5);
+        let frame = append_raw_attribute(frame, ATTR_MESSAGE_INTEGRITY_SHA256, &[0_u8; 32]);
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            auth.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn long_term_bid_down_rules_return_bad_request() {
+        let auth = auth();
+        let now = at(1_700_000_000);
+        let nonce = auth.issue_nonce(CLIENT, now);
+        let list = auth.password_algorithms_value();
+        let sha_key = long_term_key(KeyAlgorithm::Sha256, "user", "example.org", "pass");
+        let verify = |extra: &[(u16, Vec<u8>)], key: &[u8], integrity: KeyAlgorithm| {
+            let mut attributes = vec![
+                (ATTR_USERNAME, b"user".to_vec()),
+                (ATTR_REALM, b"example.org".to_vec()),
+                (ATTR_NONCE, nonce.as_bytes().to_vec()),
+            ];
+            attributes.extend_from_slice(extra);
+            let frame = sign_request(&attributes, key, integrity);
+            let message = protocol::parse(&frame).unwrap();
+            auth.verify(&frame, &message, CLIENT, now)
+        };
+        let sha_alg = password_algorithm_value(KeyAlgorithm::Sha256);
+        let md5_alg = password_algorithm_value(KeyAlgorithm::Md5);
+
+        // Only PASSWORD-ALGORITHM (missing PASSWORD-ALGORITHMS).
+        assert_eq!(
+            verify(
+                &[(ATTR_PASSWORD_ALGORITHM, sha_alg.clone())],
+                &sha_key,
+                KeyAlgorithm::Sha256
+            ),
+            Err(Rejection::BadRequest)
+        );
+        // Only PASSWORD-ALGORITHMS (missing PASSWORD-ALGORITHM).
+        assert_eq!(
+            verify(
+                &[(ATTR_PASSWORD_ALGORITHMS, list.clone())],
+                &sha_key,
+                KeyAlgorithm::Sha256
+            ),
+            Err(Rejection::BadRequest)
+        );
+        // PASSWORD-ALGORITHMS content differs from what the server advertised.
+        assert_eq!(
+            verify(
+                &[
+                    (ATTR_PASSWORD_ALGORITHMS, vec![0, 2, 0, 0]),
+                    (ATTR_PASSWORD_ALGORITHM, sha_alg.clone()),
+                ],
+                &sha_key,
+                KeyAlgorithm::Sha256
+            ),
+            Err(Rejection::BadRequest)
+        );
+        // Unknown algorithm / malformed PASSWORD-ALGORITHM values.
+        for malformed in [
+            vec![0, 3, 0, 0],             // unknown algorithm id
+            vec![0, 2],                   // truncated header
+            vec![0, 2, 0, 1],             // parameters length 1 without bytes
+            vec![0, 2, 0, 0, 1, 2, 3, 4], // trailing bytes not covered by length
+        ] {
+            assert_eq!(
+                verify(
+                    &[
+                        (ATTR_PASSWORD_ALGORITHMS, list.clone()),
+                        (ATTR_PASSWORD_ALGORITHM, malformed),
+                    ],
+                    &sha_key,
+                    KeyAlgorithm::Sha256
+                ),
+                Err(Rejection::BadRequest)
+            );
+        }
+        // Sanity: matching list + MD5 algorithm is accepted (explicit MD5 path).
+        assert!(
+            verify(
+                &[
+                    (ATTR_PASSWORD_ALGORITHMS, list.clone()),
+                    (ATTR_PASSWORD_ALGORITHM, md5_alg),
+                ],
+                &long_term_key(KeyAlgorithm::Md5, "user", "example.org", "pass"),
+                KeyAlgorithm::Md5
+            )
+            .is_ok()
+        );
+
+        // Algorithm outside the advertised list: `--auth-require-sha256` only
+        // advertises SHA256, so an explicit MD5 request is a 400.
+        let sha_only = Auth::long_term(
+            "example.org".to_string(),
+            b"nonce-secret".to_vec(),
+            vec![user()],
+            Duration::from_secs(DEFAULT_NONCE_LIFETIME),
+            true,
+        );
+        let sha_nonce = sha_only.issue_nonce(CLIENT, now);
+        let frame = sign_request(
+            &[
+                (ATTR_USERNAME, b"user".to_vec()),
+                (ATTR_REALM, b"example.org".to_vec()),
+                (ATTR_NONCE, sha_nonce.as_bytes().to_vec()),
+                (
+                    ATTR_PASSWORD_ALGORITHMS,
+                    sha_only.password_algorithms_value(),
+                ),
+                (
+                    ATTR_PASSWORD_ALGORITHM,
+                    password_algorithm_value(KeyAlgorithm::Md5),
+                ),
+            ],
+            &long_term_key(KeyAlgorithm::Md5, "user", "example.org", "pass"),
+            KeyAlgorithm::Md5,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            sha_only.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::BadRequest)
+        );
+        // A list from another configuration is a mismatch, still 400.
+        let frame = sign_request(
+            &[
+                (ATTR_USERNAME, b"user".to_vec()),
+                (ATTR_REALM, b"example.org".to_vec()),
+                (ATTR_NONCE, sha_nonce.as_bytes().to_vec()),
+                (ATTR_PASSWORD_ALGORITHMS, list),
+                (ATTR_PASSWORD_ALGORITHM, sha_alg),
+            ],
+            &long_term_key(KeyAlgorithm::Sha256, "user", "example.org", "pass"),
+            KeyAlgorithm::Sha256,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            sha_only.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::BadRequest)
+        );
+    }
+
+    #[test]
+    fn require_sha256_rejects_legacy_md5_and_accepts_explicit_sha256() {
+        let sha_only = Auth::long_term(
+            "example.org".to_string(),
+            b"nonce-secret".to_vec(),
+            vec![user()],
+            Duration::from_secs(DEFAULT_NONCE_LIFETIME),
+            true,
+        );
+        let now = at(1_700_000_000);
+        let nonce = sha_only.issue_nonce(CLIENT, now);
+
+        // Legacy MD5 request (no PASSWORD-*): refused with 401, not 400.
+        let frame = sign_request(
+            &[
+                (ATTR_USERNAME, b"user".to_vec()),
+                (ATTR_REALM, b"example.org".to_vec()),
+                (ATTR_NONCE, nonce.as_bytes().to_vec()),
+            ],
+            &long_term_key(KeyAlgorithm::Md5, "user", "example.org", "pass"),
+            KeyAlgorithm::Md5,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            sha_only.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::Unauthorized)
+        );
+
+        // Explicit SHA256 negotiation authenticates and answers with MI-SHA256.
+        let sha_key = long_term_key(KeyAlgorithm::Sha256, "user", "example.org", "pass");
+        let list = sha_only.password_algorithms_value();
+        for integrity in [KeyAlgorithm::Md5, KeyAlgorithm::Sha256] {
+            let frame = sign_request(
+                &[
+                    (ATTR_USERNAME, b"user".to_vec()),
+                    (ATTR_REALM, b"example.org".to_vec()),
+                    (ATTR_NONCE, nonce.as_bytes().to_vec()),
+                    (ATTR_PASSWORD_ALGORITHMS, list.clone()),
+                    (
+                        ATTR_PASSWORD_ALGORITHM,
+                        password_algorithm_value(KeyAlgorithm::Sha256),
+                    ),
+                ],
+                &sha_key,
+                integrity,
+            );
+            let message = protocol::parse(&frame).unwrap();
+            let identity = sha_only.verify(&frame, &message, CLIENT, now).unwrap();
+            assert_eq!(identity.integrity, KeyAlgorithm::Sha256);
+            assert_eq!(identity.key, sha_key);
+            assert_single_integrity(
+                &seal(plain_response(), &identity),
+                KeyAlgorithm::Sha256,
+                &sha_key,
+            );
+        }
+    }
+
+    #[test]
+    fn long_term_check_order_matches_rfc8489() {
+        let short = Auth::long_term(
+            "example.org".to_string(),
+            b"nonce-secret".to_vec(),
+            vec![user()],
+            Duration::from_secs(1),
+            false,
+        );
+        let now = at(1_700_000_000);
+        let later = now + Duration::from_secs(2);
+        let nonce = short.issue_nonce(CLIENT, now);
+        let md5_key = long_term_key(KeyAlgorithm::Md5, "user", "example.org", "pass");
+        let verify = |attributes: &[(u16, Vec<u8>)], key: &[u8], when: SystemTime| {
+            let frame = seal(
+                request(attributes),
+                &Identity {
+                    username: String::new(),
+                    key: key.to_vec(),
+                    integrity: KeyAlgorithm::Md5,
+                },
+            );
+            let message = protocol::parse(&frame).unwrap();
+            short.verify(&frame, &message, CLIENT, when)
+        };
+        let base = |realm: &str, nonce: &str, username: &str| {
+            vec![
+                (ATTR_USERNAME, username.as_bytes().to_vec()),
+                (ATTR_REALM, realm.as_bytes().to_vec()),
+                (ATTR_NONCE, nonce.as_bytes().to_vec()),
+            ]
+        };
+
+        // Missing NONCE → 400.
+        assert_eq!(
+            verify(
+                &[
+                    (ATTR_USERNAME, b"user".to_vec()),
+                    (ATTR_REALM, b"example.org".to_vec()),
+                ],
+                &md5_key,
+                now
+            ),
+            Err(Rejection::BadRequest)
+        );
+        // Invalid nonce → 401 (even when bid-down attributes are malformed).
+        let mut invalid_bid_down = base("example.org", "not-a-nonce", "user");
+        invalid_bid_down.push((
+            ATTR_PASSWORD_ALGORITHM,
+            password_algorithm_value(KeyAlgorithm::Md5),
+        ));
+        assert_eq!(
+            verify(&invalid_bid_down, &md5_key, now),
+            Err(Rejection::Unauthorized)
+        );
+        // Bid-down failure precedes realm/identity/MAC/438: malformed attributes
+        // on an expired nonce still yield 400.
+        let mut bad_bid_down = base("other.example", &nonce, "user");
+        bad_bid_down.push((
+            ATTR_PASSWORD_ALGORITHM,
+            password_algorithm_value(KeyAlgorithm::Md5),
+        ));
+        assert_eq!(
+            verify(&bad_bid_down, &md5_key, later),
+            Err(Rejection::BadRequest)
+        );
+        // Wrong realm → 401.
+        assert_eq!(
+            verify(&base("other.example", &nonce, "user"), &md5_key, now),
+            Err(Rejection::Unauthorized)
+        );
+        // Unknown user → 401 (even on an expired nonce).
+        assert_eq!(
+            verify(&base("example.org", &nonce, "nobody"), &md5_key, later),
+            Err(Rejection::Unauthorized)
+        );
+        // Expired nonce + wrong MAC → 401 (MAC is checked before staleness).
+        let wrong_key = long_term_key(KeyAlgorithm::Md5, "user", "example.org", "wrong");
+        assert_eq!(
+            verify(&base("example.org", &nonce, "user"), &wrong_key, later),
+            Err(Rejection::Unauthorized)
+        );
+        // Expired nonce + valid MAC → 438.
+        assert_eq!(
+            verify(&base("example.org", &nonce, "user"), &md5_key, later),
+            Err(Rejection::StaleNonce)
+        );
+        // Valid nonce + valid MAC → authenticated.
+        assert!(verify(&base("example.org", &nonce, "user"), &md5_key, now).is_ok());
+    }
+
+    #[test]
     fn base64_matches_rfc4648_padding_rules() {
         // The standard alphabet (not the nonce's URL-safe one): the TURN REST
         // API password is consumed by coturn and by `turnutils_uclient -W`.
@@ -1389,6 +2258,33 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_encode(&[0xfb, 0xff]), "+/8=");
         assert_eq!(base64_encode(&[0x00, 0x01, 0x02, 0x03, 0x04]), "AAECAwQ=");
+    }
+
+    #[test]
+    fn base64url_matches_rfc4648() {
+        // RFC 4648 §10, with `+/` replaced by `-_` and no padding.
+        assert_eq!(base64url_encode(b""), "");
+        assert_eq!(base64url_encode(b"f"), "Zg");
+        assert_eq!(base64url_encode(b"fo"), "Zm8");
+        assert_eq!(base64url_encode(b"foo"), "Zm9v");
+        assert_eq!(base64url_encode(b"foob"), "Zm9vYg");
+        assert_eq!(base64url_encode(b"fooba"), "Zm9vYmE");
+        assert_eq!(base64url_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64url_encode(&[0xfb, 0xff]), "-_8");
+        for text in [
+            b"".as_slice(),
+            b"f",
+            b"fo",
+            b"foo",
+            b"foobar",
+            &[0xfb, 0xff, 0x00],
+        ] {
+            assert_eq!(base64url_decode(&base64url_encode(text)).unwrap(), text);
+        }
+        // Padding, foreign characters and `n % 4 == 1` are rejected.
+        for bad in ["Zg==", "Zm9v+", "Zm9v/", "AAAAA"] {
+            assert!(base64url_decode(bad).is_none(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1419,31 +2315,23 @@ mod tests {
         assert_eq!(rest_username_expiry("99999999999999999999999:x"), None);
     }
 
-    /// Long-term request carrying `USERNAME`/`REALM`/`NONCE` and a MAC made
-    /// with `key` — the shape both the stored-user and REST paths verify.
+    /// Long-term legacy request carrying `USERNAME`/`REALM`/`NONCE` and a MAC
+    /// made with `key` — the shape the stored-user REST legacy tests verify.
     fn long_term_request(
         username: &str,
         nonce: &str,
         key: Vec<u8>,
         algorithm: KeyAlgorithm,
     ) -> Vec<u8> {
-        let transaction_id = TransactionId([0x5a; 12]);
-        let mut body = Vec::new();
-        protocol::push_attribute(&mut body, ATTR_USERNAME, username.as_bytes());
-        protocol::push_attribute(&mut body, ATTR_REALM, b"example.org");
-        protocol::push_attribute(&mut body, ATTR_NONCE, nonce.as_bytes());
-        protocol::push_attribute(&mut body, 0x0019, &[17, 0, 0, 0]);
-        let frame = protocol::encode_message(
-            protocol::message_type(0x0003, protocol::MessageClass::Request),
-            &transaction_id,
-            &body,
-        );
-        seal(
-            frame,
-            &Identity {
-                username: username.to_string(),
-                keys: vec![(algorithm, key)],
-            },
+        sign_request(
+            &[
+                (ATTR_USERNAME, username.as_bytes().to_vec()),
+                (ATTR_REALM, b"example.org".to_vec()),
+                (ATTR_NONCE, nonce.as_bytes().to_vec()),
+                (0x0019, vec![17, 0, 0, 0]),
+            ],
+            &key,
+            algorithm,
         )
     }
 
@@ -1477,12 +2365,7 @@ mod tests {
             &transaction_id,
             &body,
         );
-        let adjusted = (frame.len() - HEADER_LEN + KeyAlgorithm::Md5.attribute_size()) as u16;
-        frame[2..4].copy_from_slice(&adjusted.to_be_bytes());
-        let mac = hmac_sha1(key, &frame);
-        frame.extend_from_slice(&ATTR_MESSAGE_INTEGRITY.to_be_bytes());
-        frame.extend_from_slice(&(mac.len() as u16).to_be_bytes());
-        frame.extend_from_slice(&mac);
+        frame = append_integrity_with(frame, key, KeyAlgorithm::Md5);
         for (attr_type, value) in tail {
             protocol::push_attribute(&mut frame, *attr_type, value);
         }
@@ -1498,9 +2381,9 @@ mod tests {
         let nonce = auth.issue_nonce(CLIENT, now);
         let key = long_term_key(KeyAlgorithm::Md5, "user", "example.org", "pass");
 
-        // Forged USERNAME / REALM / NONCE / PASSWORD-ALGORITHM (an unknown
-        // algorithm, too) after MESSAGE-INTEGRITY: the valid prefix still
-        // authenticates as `user` with MD5.
+        // Forged USERNAME / REALM / NONCE / PASSWORD-ALGORITHM(S) (an unknown
+        // algorithm too) after MESSAGE-INTEGRITY: the valid prefix still
+        // authenticates as `user` with the legacy MD5 branch.
         let frame = long_term_request_with_tail(
             "user",
             "example.org",
@@ -1510,6 +2393,7 @@ mod tests {
                 (ATTR_REALM, b"evil.example"),
                 (ATTR_NONCE, b"not-a-nonce"),
                 (ATTR_PASSWORD_ALGORITHM, &[0, 3, 0, 0]),
+                (ATTR_PASSWORD_ALGORITHMS, &[0, 3, 0, 0]),
                 (0x0033, b"\x01\x02\x03\x04"),
             ],
             &key,
@@ -1519,9 +2403,11 @@ mod tests {
             auth.verify(&frame, &message, CLIENT, now),
             Ok(Identity {
                 username: "user".to_string(),
-                keys: vec![(KeyAlgorithm::Md5, key.clone())],
+                key: key.clone(),
+                integrity: KeyAlgorithm::Md5,
             })
         );
+        assert_eq!(auth.response_integrity_overhead(&message), 24);
         // ...and the forged unknown comprehension-required attribute is not
         // reported to the 420 decision either.
         assert!(protocol::unknown_attributes(message.body).is_empty());
@@ -1545,43 +2431,6 @@ mod tests {
             auth.verify(&frame, &message, CLIENT, now),
             Err(Rejection::BadRequest)
         );
-
-        // RFC 8489 dual integrity: MESSAGE-INTEGRITY followed by
-        // MESSAGE-INTEGRITY-SHA256 is still recognized and both verify.
-        let transaction_id = TransactionId([0x5c; 12]);
-        let mut body = Vec::new();
-        protocol::push_attribute(&mut body, ATTR_USERNAME, b"user");
-        protocol::push_attribute(&mut body, ATTR_REALM, b"example.org");
-        protocol::push_attribute(&mut body, ATTR_NONCE, nonce.as_bytes());
-        let frame = protocol::encode_message(
-            protocol::message_type(0x0003, protocol::MessageClass::Request),
-            &transaction_id,
-            &body,
-        );
-        let sha_key = long_term_key(KeyAlgorithm::Sha256, "user", "example.org", "pass");
-        let frame = seal(
-            frame,
-            &Identity {
-                username: "user".to_string(),
-                keys: vec![
-                    (KeyAlgorithm::Md5, key.clone()),
-                    (KeyAlgorithm::Sha256, sha_key.clone()),
-                ],
-            },
-        );
-        let message = protocol::parse(&frame).unwrap();
-        assert_eq!(
-            auth.verify(&frame, &message, CLIENT, now),
-            Ok(Identity {
-                username: "user".to_string(),
-                keys: vec![(KeyAlgorithm::Md5, key), (KeyAlgorithm::Sha256, sha_key)],
-            })
-        );
-        assert_eq!(integrity_overhead(&message), 24 + 36);
-    }
-
-    fn at(seconds: u64) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(seconds)
     }
 
     #[test]
@@ -1592,16 +2441,14 @@ mod tests {
         let username = "1700000600:alice";
         let password = rest_password(b"turn-test-secret", username);
         let key = long_term_key(KeyAlgorithm::Md5, username, "example.org", &password);
-        let frame = long_term_request(username, &nonce, key, KeyAlgorithm::Md5);
+        let frame = long_term_request(username, &nonce, key.clone(), KeyAlgorithm::Md5);
         let message = protocol::parse(&frame).unwrap();
         assert_eq!(
             auth.verify(&frame, &message, CLIENT, now),
             Ok(Identity {
                 username: username.to_string(),
-                keys: vec![(
-                    KeyAlgorithm::Md5,
-                    long_term_key(KeyAlgorithm::Md5, username, "example.org", &password)
-                )],
+                key,
+                integrity: KeyAlgorithm::Md5,
             })
         );
 
@@ -1690,56 +2537,19 @@ mod tests {
     #[test]
     fn rest_missing_nonce_is_still_a_bad_request() {
         let auth = rest_auth();
-        let transaction_id = TransactionId([0x11; 12]);
-        let mut body = Vec::new();
-        protocol::push_attribute(&mut body, ATTR_USERNAME, b"1700000600:alice");
-        protocol::push_attribute(&mut body, ATTR_REALM, b"example.org");
-        let frame = protocol::encode_message(
-            protocol::message_type(0x0003, protocol::MessageClass::Request),
-            &transaction_id,
-            &body,
+        let request = sign_request(
+            &[
+                (ATTR_USERNAME, b"1700000600:alice".to_vec()),
+                (ATTR_REALM, b"example.org".to_vec()),
+            ],
+            &[0x11; 16],
+            KeyAlgorithm::Md5,
         );
-        // MI present (so this is not the "no credentials at all" 401), NONCE
-        // absent: a malformed long-term request is a 400.
-        let frame = seal(
-            frame,
-            &Identity {
-                username: "1700000600:alice".to_string(),
-                keys: vec![(KeyAlgorithm::Md5, vec![0x11; 16])],
-            },
-        );
-        let message = protocol::parse(&frame).unwrap();
+        let message = protocol::parse(&request).unwrap();
         assert_eq!(
-            auth.verify(&frame, &message, CLIENT, at(1_700_000_000)),
+            auth.verify(&request, &message, CLIENT, at(1_700_000_000)),
             Err(Rejection::BadRequest)
         );
-    }
-
-    #[test]
-    fn base64url_matches_rfc4648() {
-        // RFC 4648 §10, with `+/` replaced by `-_` and no padding.
-        assert_eq!(base64url_encode(b""), "");
-        assert_eq!(base64url_encode(b"f"), "Zg");
-        assert_eq!(base64url_encode(b"fo"), "Zm8");
-        assert_eq!(base64url_encode(b"foo"), "Zm9v");
-        assert_eq!(base64url_encode(b"foob"), "Zm9vYg");
-        assert_eq!(base64url_encode(b"fooba"), "Zm9vYmE");
-        assert_eq!(base64url_encode(b"foobar"), "Zm9vYmFy");
-        assert_eq!(base64url_encode(&[0xfb, 0xff]), "-_8");
-        for text in [
-            b"".as_slice(),
-            b"f",
-            b"fo",
-            b"foo",
-            b"foobar",
-            &[0xfb, 0xff, 0x00],
-        ] {
-            assert_eq!(base64url_decode(&base64url_encode(text)).unwrap(), text);
-        }
-        // Padding, foreign characters and `n % 4 == 1` are rejected.
-        for bad in ["Zg==", "Zm9v+", "Zm9v/", "AAAAA"] {
-            assert!(base64url_decode(bad).is_none(), "{bad:?}");
-        }
     }
 
     #[test]
@@ -1761,17 +2571,17 @@ mod tests {
 
     #[test]
     fn sealing_keeps_padding_last_and_stays_verifiable() {
-        // RFC 5780 §7.6 says PADDING is the last attribute; RFC 5389 §10.2.2
-        // wants an integrity attribute on the answer. Both must hold at once.
+        // RFC 5780 §7.6 says PADDING is the last attribute; RFC 8489 §9.2.4
+        // wants exactly one integrity attribute on the answer. Both must hold
+        // at once.
+        let key = long_term_key(KeyAlgorithm::Md5, "user", "example.org", "pass");
         let identity = Identity {
             username: "user".to_string(),
-            keys: vec![(
-                KeyAlgorithm::Md5,
-                long_term_key(KeyAlgorithm::Md5, "user", "example.org", "pass"),
-            )],
+            key: key.clone(),
+            integrity: KeyAlgorithm::Md5,
         };
         let transaction_id = TransactionId([0x33; 12]);
-        let peer: std::net::SocketAddr = "198.51.100.7:5000".parse().unwrap();
+        let peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
         let plain = protocol::binding_success_response(&protocol::SuccessResponse {
             transaction_id: &transaction_id,
             peer,
@@ -1786,12 +2596,16 @@ mod tests {
             .map(|attribute| attribute.attr_type)
             .collect();
         assert_eq!(types.last(), Some(&protocol::ATTR_PADDING));
+        assert_eq!(
+            types
+                .iter()
+                .filter(|&&kind| kind == ATTR_MESSAGE_INTEGRITY
+                    || kind == ATTR_MESSAGE_INTEGRITY_SHA256)
+                .count(),
+            1
+        );
         assert!(types.contains(&ATTR_MESSAGE_INTEGRITY));
-        assert!(verify_integrity(
-            &sealed,
-            &identity.keys[0].1,
-            KeyAlgorithm::Md5
-        ));
+        assert!(verify_integrity(&sealed, &identity.key, KeyAlgorithm::Md5));
         let padding = protocol::attributes(message.body)
             .find(|attribute| attribute.attr_type == protocol::ATTR_PADDING)
             .expect("PADDING");
@@ -1809,6 +2623,7 @@ mod tests {
         let transaction_id = TransactionId([0x5a; 12]);
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let response = auth.unauthorized(&transaction_id, 0x0001, CLIENT, now);
+        assert_eq!(response.len(), auth.challenge_len());
         let message = protocol::parse(&response).unwrap();
         assert_eq!(
             protocol::message_class(message.msg_type),
@@ -1827,17 +2642,26 @@ mod tests {
                 ATTR_PASSWORD_ALGORITHMS
             ]
         );
+        let nonce = attribute(message.body, ATTR_NONCE).expect("NONCE");
+        let nonce = std::str::from_utf8(nonce).unwrap();
+        assert_eq!(nonce.len(), NONCE_LENGTH);
+        assert!(nonce.starts_with(NONCE_COOKIE));
         let code = protocol::attributes(message.body)
             .find(|attribute| attribute.attr_type == protocol::ATTR_ERROR_CODE)
             .map(|attribute| u16::from(attribute.value[2]) * 100 + u16::from(attribute.value[3]))
             .unwrap();
         assert_eq!(code, ERROR_UNAUTHORIZED);
-        // 438 carries a *fresh* nonce next to the realm (RFC 5389 §10.2.2).
-        let stale = auth.stale_nonce(&transaction_id, 0x0001, CLIENT, now);
+        // 438 carries a *fresh* nonce next to the realm (RFC 8489 §9.2.4).
+        let later = now + Duration::from_secs(1);
+        let stale = auth.stale_nonce(&transaction_id, 0x0001, CLIENT, later);
         let message = protocol::parse(&stale).unwrap();
-        let nonce = attribute(message.body, ATTR_NONCE).expect("NONCE");
+        let fresh_nonce = attribute(message.body, ATTR_NONCE).expect("NONCE");
+        let fresh_nonce = std::str::from_utf8(fresh_nonce).unwrap();
+        assert_ne!(fresh_nonce, nonce);
+        assert_eq!(fresh_nonce.len(), NONCE_LENGTH);
+        assert!(fresh_nonce.starts_with(NONCE_COOKIE));
         assert_eq!(
-            auth.check_nonce(std::str::from_utf8(nonce).unwrap(), CLIENT, now),
+            auth.check_nonce(fresh_nonce, CLIENT, later),
             NonceState::Valid
         );
         assert!(attribute(message.body, ATTR_REALM).is_some());
@@ -1845,14 +2669,14 @@ mod tests {
         // can rebuild the MAC with the algorithm the server will accept.
         let algorithms = attribute(message.body, ATTR_PASSWORD_ALGORITHMS);
         assert_eq!(algorithms, Some([0, 1, 0, 0, 0, 2, 0, 0].as_slice()));
-        // Short-term 401 has no realm / nonce to offer.
+        // Short-term 401 has no realm / nonce / algorithms to offer.
         let short = Auth::short_term(vec![user()]);
         let response = short.unauthorized(&transaction_id, 0x0001, CLIENT, now);
         let message = protocol::parse(&response).unwrap();
         assert!(
-            protocol::attributes(message.body)
-                .all(|attribute| attribute.attr_type != ATTR_NONCE
-                    && attribute.attr_type != ATTR_REALM)
+            protocol::attributes(message.body).all(|attribute| attribute.attr_type != ATTR_NONCE
+                && attribute.attr_type != ATTR_REALM
+                && attribute.attr_type != ATTR_PASSWORD_ALGORITHMS)
         );
     }
 

@@ -10,13 +10,13 @@
 ## 0. 结论（先说）
 
 1. **四方对手全绿**：coturn/`turnutils_stunclient`、pion/stun v3.1.7、webrtc-rs `stun` 0.17.3、
-   `stun-types` 2.0.5，加自研探针的鉴权全流程 —— 共 **42 项子用例 / 204 条断言**
+   `stun-types` 2.0.5，加自研探针的鉴权全流程 —— 共 **42 项子用例 / 219 条断言**
    （19 probe + 7 pion + 8 webrtc + 5 coturn + 1 stun-types + 1 rfc5769 + 1 auth；
-   断言数 = 各日志 `ok:` 行合计：probe 114【含 `auth` 项 15 条】+ pion 40 + webrtc 44 + coturn 6）。
+   断言数 = 各日志 `ok:` 行合计：probe 129【含 `auth` 项 28 条】+ pion 40 + webrtc 44 + coturn 6）。
    本轮 probe 新增 `fingerprint` / `fingerprint-drop` / `alternate` 三项，见 §13；
-   `auth` 项（长期凭据 401 → MESSAGE-INTEGRITY → 200，独立实现算 key/MAC）见 §14。
+   `auth` 项（长期凭据 401 → legacy MI / 显式 MI-SHA256 → 200、bid-down 400、nonce cookie/端口绑定，独立实现算 key/MAC）见 §14。
    口径说明：冷复核给的「224」是**旧**口径（把解码里的结构性前置条件也当成 `ok:` 断言）；
-   按 B2 把这类前置条件改成只在失败时输出后，可复核的 `ok:` 行是 204
+   按 B2 把这类前置条件改成只在失败时输出后，可复核的 `ok:` 行是 219
    （`grep -a -h '^ok:' $RSTUN_INTEROP_DIR/logs/*.log | wc -l`）。
 2. **RFC 5769 四段标准字节全部通过**（§2.1 请求 / §2.2 IPv4 响应 / §2.3 IPv6 响应 / §2.4 长凭证请求），
    并且 §2.2/§2.3 我们能**逐字节重建**同样的 `XOR-MAPPED-ADDRESS`。
@@ -41,7 +41,7 @@ bash script/lab/rstun-interop.sh webrtc-stun     # Rust 第三方（webrtc-rs）
 bash script/lab/rstun-interop.sh coturn          # coturn 双向
 bash script/lab/rstun-interop.sh stun-types      # dev-dep 双向
 bash script/lab/rstun-interop.sh rfc5769         # RFC 5769 向量
-bash script/lab/rstun-interop.sh auth   # 长期凭据鉴权（401 → MESSAGE-INTEGRITY → 200）
+bash script/lab/rstun-interop.sh auth   # 长期凭据鉴权（401 → legacy MI / 显式 MI-SHA256 → 200）
 bash script/lab/rstun-interop.sh fuzz --fuzz-seconds 600
 bash script/lab/rstun-interop.sh ci              # 本地复现 CI 矩阵步骤
 bash script/lab/rstun-interop.sh all             # 除 fuzz/ci 外全部（含 auth）
@@ -378,7 +378,7 @@ ls /tmp/opencode/rstun-interop/logs
 `--alternate-server --alternate-allow-anonymous`（显式 legacy 匿名 opt-in）/
 `--check-fingerprint` / `--check-fingerprint --fingerprint-action drop`），新增 3 项子用例。
 判据都是**外部可观察行为**（响应字节、错误码、是否静默），不依赖服务端内部状态。
-严格模式（需鉴权、按请求所用 MI/MI-SHA256 签名、同址族筛选）由 `cargo test` 覆盖。
+严格模式（需鉴权、按单一完整性属性规则签名——legacy → `MI` / 显式协商 → `MI-SHA256`、同址族筛选）由 `cargo test` 覆盖。
 
 | 子用例 | 配置 | 断言 | 结论 |
 | --- | --- | --- | --- |
@@ -416,11 +416,17 @@ ok: 300 仍从入口 socket 回（重定向优先于 CHANGE-REQUEST）
 > `server_error_for` 的映射表 + Linux 上 `RESPONSE-PORT 0` 的真实 `send_to` 失败 e2e 提供
 > （`cargo test`，见 README「协议闭环」）。
 
-## 14. 鉴权新增项（`auth`：长期凭据 401 → MESSAGE-INTEGRITY → 200）
+## 14. 鉴权新增项（`auth`：长期凭据 401 → legacy MI / 显式 MI-SHA256 → 200）
 
-任务 `.trellis/tasks/11-19-rstun-auth`。探针**自己**用 `hashlib` / `hmac` 算
-`MD5(user:realm:pass)` 与 HMAC-SHA1（不调用被测实现的任何代码），所以「服务端接受了它」
-与「它能验服务端的响应」是两条独立断言。
+任务 `.trellis/tasks/11-19-rstun-auth` 与 `.trellis/tasks/12-20-rfc8489-auth-compliance`。
+探针**自己**用 `hashlib` / `hmac` 算 `MD5(user:realm:pass)` / `SHA256(user:realm:pass)` 与
+HMAC-SHA1 / HMAC-SHA256（不调用被测实现的任何代码），所以「服务端接受了它」与「它能验服务端的
+响应」是两条独立断言。当前覆盖：35 字符 `obMatJos2AAAD` nonce（cookie + 安全特性 0x000003）、
+legacy MD5 + `MESSAGE-INTEGRITY` → 200 且响应只带 `MESSAGE-INTEGRITY`、显式
+`PASSWORD-ALGORITHMS` + `PASSWORD-ALGORITHM=SHA256` + `MESSAGE-INTEGRITY-SHA256` → 200 且响应
+只带 `MESSAGE-INTEGRITY-SHA256`、bid-down 负例（缺列表/缺算法/列表不一致/未知算法）→ 400、
+错口令 → 401、`USERHASH` 32 字节 → 200 / 16 字节 → 401、同源 IP 不同源端口 nonce 不同且
+交叉复用 → 401。
 
 ```bash
 bash script/lab/rstun-interop.sh auth
@@ -433,23 +439,37 @@ bash script/lab/rstun-interop.sh auth
 ok: 无凭据 → 0x0111 = 0x0111
 ok: ERROR-CODE = 401 Unauthorized
 ok: 401 带 REALM = example.org
-ok: 401 带 22 字符的无状态 NONCE
+ok: 401 带 35 字符的无状态 NONCE（nonce cookie + 22 字符 payload）
+ok: NONCE 以 obMatJos2AAAD 开头（nonce cookie + 24 位安全特性 0x000003）
 ok: 401 带 PASSWORD-ALGORITHMS（MD5 + SHA256）
 ok: 响应类型 0x0101 = 0x0101
 ok: transaction id 原样回显
-ok: 200 带 MESSAGE-INTEGRITY（§10.2.2）
+ok: legacy MD5+MI 请求 → 200 且响应只带 MESSAGE-INTEGRITY
 ok: 响应的 HMAC-SHA1 可被独立实现验证
+ok: 响应类型 0x0101 = 0x0101
+ok: transaction id 原样回显
+ok: 显式 SHA256 协商 + MI-SHA256 → 200 且响应只带 MESSAGE-INTEGRITY-SHA256
+ok: 响应的 HMAC-SHA256 可被独立实现验证
+ok: 缺 PASSWORD-ALGORITHMS → 400（bid-down）
+ok: 缺 PASSWORD-ALGORITHM → 400（bid-down）
+ok: PASSWORD-ALGORITHMS 与服务端广告不一致 → 400（bid-down）
+ok: 未知 PASSWORD-ALGORITHM → 400（bid-down）
 ok: 错口令 → 401
 ok: USERHASH = 完整 SHA-256（32 字节）
 ok: 响应类型 0x0101 = 0x0101
 ok: transaction id 原样回显
-ok: USERHASH（32 字节）请求 → 200，且响应可被独立验签
+ok: USERHASH（32 字节）+ 显式 SHA256 → 200 且响应只带 MI-SHA256
+ok: USERHASH 响应可被独立实现验证
 ok: 16 字节 USERHASH → 401（长度不是 32）
-info: 401 挑战 = 96 字节；错口令的重试得到 96 字节的 401
+ok: 同一 IP 不同源端口得到不同的 NONCE
+ok: 第二个 NONCE 同样以 obMatJos2AAAD 开头
+ok: 另一源端口复用 NONCE → 401
+info: 401 挑战 = 108 字节；错口令 401 = 108 字节；16 字节 USERHASH 401 = 108 字节
 ```
 
 `USERHASH` 两行覆盖复核 B1：32 字节（RFC 8489 §14.4）→ 200；16 字节截断值 → 401
-（服务端不再自洽于「截断前缀」这一错误约定）。
+（服务端不再自洽于「截断前缀」这一错误约定）。bid-down 与 nonce 端口绑定覆盖 RFC 8489
+§9.2.1/§9.2.4/§18.1：`401` 挑战为 108 字节（35 字符 nonce），失败挑战本身不签名。
 
 **`stun-types` 方向（`cargo test`，`tests_interop`）**：第三方 crate 用
 `LongTermKeyCredentials::make_key()` + `add_message_integrity()` 签一条请求 → 我们的服务端

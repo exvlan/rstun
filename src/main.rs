@@ -326,8 +326,9 @@ struct Args {
     #[arg(long, value_name = "SECONDS")]
     nonce_lifetime: Option<u64>,
 
-    /// long-term only: refuse PASSWORD-ALGORITHM=MD5 (401 unless the client
-    /// uses SHA256). Needs --realm
+    /// long-term only: refuse legacy MD5 credentials (401 unless the client
+    /// uses SHA256); an explicit PASSWORD-ALGORITHM=MD5 is not advertised and
+    /// gets 400, while explicit SHA256 negotiation is accepted. Needs --realm
     #[arg(long)]
     auth_require_sha256: bool,
 
@@ -2465,9 +2466,9 @@ fn has_mapped_address(
     context.mapped_address || addresses.is_some()
 }
 
-/// Seal an answer with the request's integrity key(s), if the request was
-/// authenticated (RFC 5389 §10.2.2: "the response MUST contain a
-/// MESSAGE-INTEGRITY attribute").
+/// Seal an answer with the authenticated request's single integrity attribute
+/// (`identity.integrity`; RFC 8489 §9.1.3/§9.2.4: a response carries at most
+/// one of `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256`).
 ///
 /// `None` is the unauthenticated path — and the byte-frozen default — so the
 /// helper is a no-op there. The one answer this cannot cover is `500`: it is
@@ -2602,7 +2603,7 @@ fn decide(
             // `HEADER_LEN + body.len()` is the declared frame: a UDP datagram
             // may carry trailing junk, and the MAC covers only the frame.
             let frame = &datagram[..protocol::HEADER_LEN + message.body.len()];
-            let outcome = auth.verify(frame, &message, peer.ip(), now);
+            let outcome = auth.verify(frame, &message, peer, now);
             auth.count(&outcome);
             match outcome {
                 Ok(identity) => {
@@ -2625,7 +2626,7 @@ fn decide(
                         rejection,
                         &message.transaction_id,
                         BINDING_METHOD,
-                        peer.ip(),
+                        peer,
                         now,
                     )));
                 }
@@ -2635,8 +2636,10 @@ fn decide(
 
     // Strict `--alternate-server` (default): RFC 5389 §15.6 / RFC 8489 §14.8
     // only allow `300 Try Alternate` for an authenticated request, and the
-    // response must be protected by the same integrity attribute(s) the request
-    // used. It still wins over RFC 5780 routing attributes and 420.
+    // response must be protected by the selected single integrity attribute
+    // (legacy -> MESSAGE-INTEGRITY, explicit negotiation ->
+    // MESSAGE-INTEGRITY-SHA256). It still wins over RFC 5780 routing
+    // attributes and 420.
     if !context.alternate_allow_anonymous
         && identity.is_some()
         && let Some(server) = context.alternate_server
@@ -2769,21 +2772,19 @@ fn decide(
             padding,
         },
         // Leave room for the attributes appended after `PADDING` (RFC 5780
-        // §7.6 keeps it last): `auth::seal` inserts the integrity attribute(s)
-        // before it and `--fingerprint` appends `FINGERPRINT` after it. Without
+        // §7.6 keeps it last): `auth::seal` inserts the single selected
+        // integrity attribute before it and `--fingerprint` appends
+        // `FINGERPRINT` after it. Without
         // this reserve a near-maximum `PADDING` would leave no bytes for the
         // fingerprint (and could overflow `seal`'s 16-bit length).
-        identity.as_ref().map_or(0, |identity| {
-            identity
-                .keys
-                .iter()
-                .map(|(algorithm, _)| algorithm.attribute_size())
-                .sum::<usize>()
-        }) + response_fingerprint_overhead(context),
+        identity
+            .as_ref()
+            .map_or(0, |identity| identity.integrity.attribute_size())
+            + response_fingerprint_overhead(context),
     );
     // RFC 5389 §10.2.2 / RFC 8489 §9.2.4: *every* answer to an authenticated
-    // request (200 / 420 / 400) carries the integrity attribute(s) the request
-    // used. Added *after* the frozen default shape, so an unauthenticated
+    // request (200 / 420 / 400) carries the selected single integrity
+    // attribute. Added *after* the frozen default shape, so an unauthenticated
     // deployment emits exactly the pre-auth bytes.
     let bytes = seal_answer(bytes, identity.as_ref());
     if from == local && to == peer {
@@ -3042,11 +3043,10 @@ fn reflect_guard(
         inbound.transport,
         context,
     );
-    let integrity_reserve = if context.auth.is_some() {
-        auth::integrity_overhead(message)
-    } else {
-        0
-    };
+    let integrity_reserve = context
+        .auth
+        .as_ref()
+        .map_or(0, |auth| auth.response_integrity_overhead(message));
     let success = protocol::binding_success_response_reserved(
         &protocol::SuccessResponse {
             transaction_id: &message.transaction_id,
@@ -3090,7 +3090,7 @@ fn reflect_guard(
                     server,
                 )
                 .len()
-                    + auth::integrity_overhead(message)
+                    + integrity_reserve
                     + response_fingerprint_overhead(context);
                 let challenge = context.auth.as_ref().map_or(0, |auth| {
                     auth.challenge_len() + response_fingerprint_overhead(context)
@@ -6680,7 +6680,7 @@ mod tests {
             .auth
             .as_ref()
             .unwrap()
-            .issue_nonce(peer.ip(), SystemTime::now());
+            .issue_nonce(peer, SystemTime::now());
         let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
         let signed = authenticated_request(
             TEST_TRANSACTION,
@@ -6710,7 +6710,7 @@ mod tests {
         assert_eq!(code, 420);
         assert_eq!(unknown, vec![0x00, 0x03]);
         assert!(
-            auth::verify_integrity(&response, &identity.keys[0].1, auth::KeyAlgorithm::Md5),
+            auth::verify_integrity(&response, &identity.key, auth::KeyAlgorithm::Md5),
             "the 420 must be signed with the request's key"
         );
     }
@@ -6811,7 +6811,7 @@ mod tests {
             .auth
             .as_ref()
             .unwrap()
-            .issue_nonce(peer.ip(), SystemTime::now());
+            .issue_nonce(peer, SystemTime::now());
         let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
         let request = request_with_attributes(
             TEST_TRANSACTION,
@@ -6821,7 +6821,7 @@ mod tests {
                 (protocol::ATTR_NONCE, nonce.as_bytes()),
             ],
         );
-        let signed = auth::append_integrity(request, &identity.keys[0].1);
+        let signed = auth::append_integrity(request, &identity.key);
         let signed = append_attribute(signed, 0x0033);
         let response = success_bytes(
             decide(
@@ -6836,7 +6836,7 @@ mod tests {
         );
         assert_binding_success(&response, TEST_TRANSACTION, peer);
         assert!(
-            auth::verify_integrity(&response, &identity.keys[0].1, auth::KeyAlgorithm::Md5),
+            auth::verify_integrity(&response, &identity.key, auth::KeyAlgorithm::Md5),
             "the 200 must be signed with the request's key"
         );
     }
@@ -8446,8 +8446,7 @@ mod tests {
         let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
         let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
         // A nonce issued two hours ago has already expired (default lifetime 1h).
-        let stale_nonce =
-            auth.issue_nonce(peer.ip(), SystemTime::now() - Duration::from_secs(7200));
+        let stale_nonce = auth.issue_nonce(peer, SystemTime::now() - Duration::from_secs(7200));
         let context = ServerContext {
             auth: Some(auth),
             respond_fingerprint: true,
@@ -8480,7 +8479,7 @@ mod tests {
         let auth = long_term_auth(false);
         let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
         let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
-        let nonce = auth.issue_nonce(peer.ip(), SystemTime::now());
+        let nonce = auth.issue_nonce(peer, SystemTime::now());
         let context = ServerContext {
             auth: Some(auth),
             respond_fingerprint: true,
@@ -8498,7 +8497,7 @@ mod tests {
                 (protocol::ATTR_PADDING, &[0_u8; 8]),
             ],
         );
-        let signed = auth::append_integrity(frame, &identity.keys[0].1);
+        let signed = auth::append_integrity(frame, &identity.key);
         let response = success_bytes(guarded(
             &signed,
             &peer.to_string(),
@@ -8516,7 +8515,7 @@ mod tests {
         );
         assert!(auth::verify_integrity(
             &response,
-            &identity.keys[0].1,
+            &identity.key,
             auth::KeyAlgorithm::Md5
         ));
         assert_response_fingerprint(&response);
@@ -8527,7 +8526,7 @@ mod tests {
         let auth = long_term_auth(false);
         let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
         let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
-        let nonce = auth.issue_nonce(peer.ip(), SystemTime::now());
+        let nonce = auth.issue_nonce(peer, SystemTime::now());
         let context = ServerContext {
             auth: Some(auth),
             alternate_server: Some("192.0.2.9:3478".parse().unwrap()),
@@ -8555,7 +8554,7 @@ mod tests {
         assert!(attribute_types(&response).contains(&protocol::ATTR_MESSAGE_INTEGRITY));
         assert!(auth::verify_integrity(
             &response,
-            &identity.keys[0].1,
+            &identity.key,
             auth::KeyAlgorithm::Md5
         ));
         assert_response_fingerprint(&response);
@@ -8867,7 +8866,8 @@ mod tests {
         };
         let identity = auth::Identity {
             username: "u".to_string(),
-            keys: vec![(auth::KeyAlgorithm::Md5, b"pass".to_vec())],
+            key: b"pass".to_vec(),
+            integrity: auth::KeyAlgorithm::Md5,
         };
         let padding = vec![0_u8; 65496];
         let frame = request_with_attributes(
@@ -8877,7 +8877,7 @@ mod tests {
                 (protocol::ATTR_PADDING, padding.as_slice()),
             ],
         );
-        let signed = auth::append_integrity(frame, &identity.keys[0].1);
+        let signed = auth::append_integrity(frame, &identity.key);
         assert_eq!(signed.len(), HEADER_LEN + 65532);
         let response = success_bytes(guarded(
             &signed,
@@ -8895,7 +8895,7 @@ mod tests {
         assert_response_fingerprint(&response);
         assert!(auth::verify_integrity(
             &response,
-            &identity.keys[0].1,
+            &identity.key,
             auth::KeyAlgorithm::Md5
         ));
         let types = attribute_types(&response);
@@ -8914,6 +8914,84 @@ mod tests {
             .value
             .len();
         assert_eq!(echoed_padding, 65432);
+
+        // Long-term explicit negotiation answers MI-SHA256 (36B) even when the
+        // request was signed with legacy MI (24B). With a compact realm the
+        // response is larger than the maximum-size request, so its PADDING is
+        // clamped for the 36B integrity attribute + FINGERPRINT reserve.
+        let long_auth = auth::Auth::long_term(
+            "r".to_string(),
+            b"nonce-secret".to_vec(),
+            vec![auth::User {
+                username: "u".to_string(),
+                password: "pass".to_string(),
+            }],
+            Duration::from_secs(auth::DEFAULT_NONCE_LIFETIME),
+            false,
+        );
+        let nonce = long_auth.issue_nonce(peer, SystemTime::now());
+        let context = ServerContext {
+            auth: Some(long_auth),
+            respond_fingerprint: true,
+            plan: Some(rfc5780::Plan::new(
+                local,
+                "127.0.0.2".parse().unwrap(),
+                3479,
+            )),
+            ..ServerContext::default()
+        };
+        let key = auth::long_term_key(auth::KeyAlgorithm::Sha256, "u", "r", "pass");
+        let list = [0_u8, 1, 0, 0, 0, 2, 0, 0];
+        let algorithm = [0_u8, 2, 0, 0];
+        let long_padding = vec![0_u8; 65428];
+        let frame = request_with_attributes(
+            [0xe7; 12],
+            &[
+                (protocol::ATTR_USERNAME, b"u"),
+                (protocol::ATTR_REALM, b"r"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &list),
+                (protocol::ATTR_PASSWORD_ALGORITHM, &algorithm),
+                (protocol::ATTR_PADDING, long_padding.as_slice()),
+            ],
+        );
+        let signed = auth::append_integrity_with(frame, &key, auth::KeyAlgorithm::Md5);
+        assert_eq!(signed.len(), HEADER_LEN + 65532);
+        let response = success_bytes(guarded(
+            &signed,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(response.len(), HEADER_LEN + 65532);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([response[2], response[3]])),
+            65532
+        );
+        assert!(response_is_encodable(&response));
+        assert_response_fingerprint(&response);
+        assert!(auth::verify_integrity(
+            &response,
+            &key,
+            auth::KeyAlgorithm::Sha256
+        ));
+        let types = attribute_types(&response);
+        assert_eq!(
+            &types[types.len() - 3..],
+            &[
+                protocol::ATTR_MESSAGE_INTEGRITY_SHA256,
+                protocol::ATTR_PADDING,
+                protocol::ATTR_FINGERPRINT
+            ]
+        );
+        let message = protocol::parse(&response).unwrap();
+        let echoed_padding = protocol::attributes(message.body)
+            .find(|attribute| attribute.attr_type == protocol::ATTR_PADDING)
+            .expect("PADDING attribute")
+            .value
+            .len();
+        assert_eq!(echoed_padding, 65420);
     }
 
     #[test]
@@ -8988,7 +9066,7 @@ mod tests {
         let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
         let socket = Arc::new(udp_socket("127.0.0.1:0".parse().unwrap()).unwrap());
         let local = socket.local_addr().unwrap();
-        let nonce = auth_impl.issue_nonce(peer.ip(), SystemTime::now());
+        let nonce = auth_impl.issue_nonce(peer, SystemTime::now());
         let context = ServerContext {
             auth: Some(auth_impl),
             udp: vec![(local, socket)],
@@ -9301,7 +9379,7 @@ mod tests {
             .auth
             .as_ref()
             .unwrap()
-            .issue_nonce(peer.ip(), SystemTime::now());
+            .issue_nonce(peer, SystemTime::now());
         let signed = authenticated_request(
             TEST_TRANSACTION,
             &[
@@ -9330,7 +9408,7 @@ mod tests {
         assert_eq!(error_attribute_types(&response).0, 300);
         assert!(auth::verify_integrity(
             &response,
-            &identity.keys[0].1,
+            &identity.key,
             auth::KeyAlgorithm::Md5
         ));
         let message = protocol::parse(&response).unwrap();
@@ -9356,7 +9434,8 @@ mod tests {
         };
         let identity = auth::Identity {
             username: "user".to_string(),
-            keys: vec![(auth::KeyAlgorithm::Md5, b"pass".to_vec())],
+            key: b"pass".to_vec(),
+            integrity: auth::KeyAlgorithm::Md5,
         };
         let signed = authenticated_request(
             TEST_TRANSACTION,
@@ -9369,19 +9448,24 @@ mod tests {
         assert_eq!(error_attribute_types(&response).0, 300);
         assert!(auth::verify_integrity(
             &response,
-            &identity.keys[0].1,
+            &identity.key,
             auth::KeyAlgorithm::Md5
         ));
 
-        // RFC 8489 MESSAGE-INTEGRITY-SHA256: the 300 is signed with the same
-        // algorithm the request used, not downgraded to MD5.
+        // RFC 8489 explicit negotiation: the 300 is answered with a single
+        // MESSAGE-INTEGRITY-SHA256, not downgraded to MD5.
         let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Sha256);
+        let mut algorithm = Vec::new();
+        algorithm.extend_from_slice(&auth::PASSWORD_ALGORITHM_SHA256.to_be_bytes());
+        algorithm.extend_from_slice(&0_u16.to_be_bytes());
         let signed = authenticated_request(
             TEST_TRANSACTION,
             &[
                 (protocol::ATTR_USERNAME, b"user"),
                 (protocol::ATTR_REALM, b"example.org"),
                 (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &[0, 1, 0, 0, 0, 2, 0, 0]),
+                (protocol::ATTR_PASSWORD_ALGORITHM, &algorithm),
             ],
             &identity,
         );
@@ -9399,13 +9483,20 @@ mod tests {
         assert_eq!(error_attribute_types(&response).0, 300);
         assert!(auth::verify_integrity(
             &response,
-            &identity.keys[0].1,
+            &identity.key,
             auth::KeyAlgorithm::Sha256
         ));
-        assert!(
-            attribute_types(&response).contains(&protocol::ATTR_MESSAGE_INTEGRITY_SHA256),
-            "the 300 must use the request's integrity attribute"
+        let types = attribute_types(&response);
+        assert_eq!(
+            types
+                .iter()
+                .filter(|&&attr| attr == protocol::ATTR_MESSAGE_INTEGRITY
+                    || attr == protocol::ATTR_MESSAGE_INTEGRITY_SHA256)
+                .count(),
+            1,
+            "the 300 must carry exactly one integrity attribute"
         );
+        assert!(types.contains(&protocol::ATTR_MESSAGE_INTEGRITY_SHA256));
     }
 
     #[test]
@@ -9448,7 +9539,7 @@ mod tests {
             .auth
             .as_ref()
             .unwrap()
-            .issue_nonce(v6_peer.ip(), SystemTime::now());
+            .issue_nonce(v6_peer, SystemTime::now());
         let signed = authenticated_request(
             TEST_TRANSACTION,
             &[
@@ -9472,7 +9563,7 @@ mod tests {
         assert_binding_success(&response, TEST_TRANSACTION, v6_peer);
         assert!(auth::verify_integrity(
             &response,
-            &identity.keys[0].1,
+            &identity.key,
             auth::KeyAlgorithm::Md5
         ));
         assert!(
@@ -9515,7 +9606,7 @@ mod tests {
         assert_eq!(admission_of(&context).counters().reflect_rejected, 0);
 
         // Strict mode with authentication: the same credential-less probe would
-        // actually get the 96-byte 401, so the guard's estimate (the upper bound
+        // actually get the 108-byte 401, so the guard's estimate (the upper bound
         // of signed 300 and challenge) must reject it with a 400.
         let strict = ServerContext {
             alternate_server: Some(server),
@@ -9536,7 +9627,7 @@ mod tests {
                 assert_eq!(
                     error_details(&bytes).0,
                     400,
-                    "96 > allowed(28) = 72 -> refuse with a 40-byte 400"
+                    "108 > allowed(28) = 76 -> refuse with a 40-byte 400"
                 );
                 assert_eq!(bytes.len(), 40);
             }
@@ -10763,7 +10854,7 @@ mod tests {
         assert!(attribute_types(&success).contains(&protocol::ATTR_MESSAGE_INTEGRITY));
         assert!(auth::verify_integrity(
             &success,
-            &identity.keys[0].1,
+            &identity.key,
             auth::KeyAlgorithm::Md5
         ));
 
@@ -10877,7 +10968,7 @@ mod tests {
         assert!(attribute_types(&success).contains(&protocol::ATTR_MESSAGE_INTEGRITY));
         assert!(auth::verify_integrity(
             &success,
-            &identity.keys[0].1,
+            &identity.key,
             auth::KeyAlgorithm::Md5
         ));
 
@@ -10907,6 +10998,16 @@ mod tests {
             .expect("NONCE")
             .value;
         std::str::from_utf8(nonce).unwrap().to_string()
+    }
+
+    fn integrity_types(response: &[u8]) -> Vec<u16> {
+        attribute_types(response)
+            .into_iter()
+            .filter(|attr| {
+                *attr == protocol::ATTR_MESSAGE_INTEGRITY
+                    || *attr == protocol::ATTR_MESSAGE_INTEGRITY_SHA256
+            })
+            .collect()
     }
 
     /// A Binding request carrying `attributes`, sealed with `algorithm` — the
@@ -10941,10 +11042,8 @@ mod tests {
     ) -> auth::Identity {
         auth::Identity {
             username: username.to_string(),
-            keys: vec![(
-                algorithm,
-                auth::long_term_key(algorithm, username, "example.org", password),
-            )],
+            key: auth::long_term_key(algorithm, username, "example.org", password),
+            integrity: algorithm,
         }
     }
 
@@ -11048,7 +11147,7 @@ mod tests {
             .expect("a success answer to a signed request is signed");
         assert!(auth::verify_integrity(
             &response,
-            &identity.keys[0].1,
+            &identity.key,
             auth::KeyAlgorithm::Md5
         ));
         assert_eq!(mac.value.len(), 20);
@@ -11171,7 +11270,7 @@ mod tests {
             .auth
             .as_ref()
             .unwrap()
-            .issue_nonce(peer.ip(), SystemTime::now());
+            .issue_nonce(peer, SystemTime::now());
         let signed = authenticated_request(
             TEST_TRANSACTION,
             &[
@@ -11234,7 +11333,7 @@ mod tests {
             .auth
             .as_ref()
             .unwrap()
-            .issue_nonce(peer.ip(), SystemTime::now());
+            .issue_nonce(peer, SystemTime::now());
         let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
         let code_of = |attributes: &[(u16, &[u8])]| {
             let request = authenticated_request(TEST_TRANSACTION, attributes, &identity);
@@ -11313,11 +11412,11 @@ mod tests {
 
     #[test]
     fn auth_makes_the_reflection_estimate_cover_the_401() {
-        // M1: a 28-byte RESPONSE-PORT probe under ratio 2.0 allows 60 bytes.
-        // Without `--realm` the guard predicts the 56-byte success (SOFTWARE
-        // omitted, MI added) and would answer; with authentication on the
-        // actual answer to *this* (credential-less) request is the 96-byte 401,
-        // so the estimate must be the challenge, not the success.
+        // M1: a 28-byte RESPONSE-PORT probe under ratio 2.0 allows 76 bytes.
+        // Without `--realm` the guard predicts the small success and would
+        // answer; with authentication on the actual answer to *this*
+        // (credential-less) request is the 108-byte 401, so the estimate must
+        // be the challenge, not the success.
         let context = ServerContext {
             auth: Some(long_term_auth(false)),
             ..guarded_context(reflect_policy(20, limit::DEFAULT_REFLECT_RATIO))
@@ -11334,7 +11433,7 @@ mod tests {
                 assert_eq!(
                     error_details(&bytes).0,
                     400,
-                    "96 > allowed(28) = 60 → refuse with a 40-byte 400"
+                    "108 > allowed(28) = 76 → refuse with a 40-byte 400"
                 );
                 assert_eq!(bytes.len(), 40);
             }
@@ -11354,9 +11453,9 @@ mod tests {
             .auth
             .as_ref()
             .unwrap()
-            .issue_nonce(peer.ip(), SystemTime::now());
+            .issue_nonce(peer, SystemTime::now());
         let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
-        let key = identity.keys[0].1.clone();
+        let key = identity.key.clone();
 
         let answer = |extra: &[(u16, &[u8])]| {
             let mut attributes = vec![
@@ -11429,19 +11528,22 @@ mod tests {
             .auth
             .as_ref()
             .unwrap()
-            .issue_nonce(peer.ip(), SystemTime::now());
+            .issue_nonce(peer, SystemTime::now());
 
-        // 1) PASSWORD-ALGORITHM=SHA256 + MESSAGE-INTEGRITY-SHA256.
+        // 1) PASSWORD-ALGORITHM=SHA256 + matching PASSWORD-ALGORITHMS +
+        //    MESSAGE-INTEGRITY-SHA256.
         let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Sha256);
         let mut algorithm = Vec::new();
         algorithm.extend_from_slice(&auth::PASSWORD_ALGORITHM_SHA256.to_be_bytes());
         algorithm.extend_from_slice(&0_u16.to_be_bytes());
+        let algorithms = [0, 1, 0, 0, 0, 2, 0, 0];
         let signed = authenticated_request(
             TEST_TRANSACTION,
             &[
                 (protocol::ATTR_USERNAME, b"user"),
                 (protocol::ATTR_REALM, b"example.org"),
                 (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &algorithms),
                 (protocol::ATTR_PASSWORD_ALGORITHM, &algorithm),
             ],
             &identity,
@@ -11460,7 +11562,7 @@ mod tests {
         assert_binding_success(&response, TEST_TRANSACTION, peer);
         assert!(auth::verify_integrity(
             &response,
-            &identity.keys[0].1,
+            &identity.key,
             auth::KeyAlgorithm::Sha256
         ));
 
@@ -11475,6 +11577,7 @@ mod tests {
                 (protocol::ATTR_USERHASH, &hash),
                 (protocol::ATTR_REALM, b"example.org"),
                 (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &algorithms),
                 (protocol::ATTR_PASSWORD_ALGORITHM, &algorithm),
             ],
             &identity,
@@ -11501,6 +11604,7 @@ mod tests {
                 (protocol::ATTR_USERHASH, &short_hash),
                 (protocol::ATTR_REALM, b"example.org"),
                 (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &algorithms),
                 (protocol::ATTR_PASSWORD_ALGORITHM, &algorithm),
             ],
             &identity,
@@ -11526,6 +11630,7 @@ mod tests {
                 (protocol::ATTR_USERHASH, &[0_u8; 32]),
                 (protocol::ATTR_REALM, b"example.org"),
                 (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &algorithms),
                 (protocol::ATTR_PASSWORD_ALGORITHM, &algorithm),
             ],
             &identity,
@@ -11553,7 +11658,7 @@ mod tests {
             .auth
             .as_ref()
             .unwrap()
-            .issue_nonce(peer.ip(), SystemTime::now());
+            .issue_nonce(peer, SystemTime::now());
 
         let signed = authenticated_request(
             TEST_TRANSACTION,
@@ -11598,14 +11703,19 @@ mod tests {
             .to_vec();
         assert_eq!(algorithms, vec![0, 2, 0, 0]);
 
-        // SHA256 still authenticates under the same switch.
+        // Explicit SHA256 negotiation still authenticates under the switch.
         let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Sha256);
+        let mut algorithm = Vec::new();
+        algorithm.extend_from_slice(&auth::PASSWORD_ALGORITHM_SHA256.to_be_bytes());
+        algorithm.extend_from_slice(&0_u16.to_be_bytes());
         let signed = authenticated_request(
             TEST_TRANSACTION,
             &[
                 (protocol::ATTR_USERNAME, b"user"),
                 (protocol::ATTR_REALM, b"example.org"),
                 (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &[0, 2, 0, 0]),
+                (protocol::ATTR_PASSWORD_ALGORITHM, &algorithm),
             ],
             &identity,
         );
@@ -11621,6 +11731,12 @@ mod tests {
             .unwrap(),
         );
         assert_binding_success(&response, TEST_TRANSACTION, peer);
+        assert!(attribute_types(&response).contains(&protocol::ATTR_MESSAGE_INTEGRITY_SHA256));
+        assert!(auth::verify_integrity(
+            &response,
+            &identity.key,
+            auth::KeyAlgorithm::Sha256
+        ));
     }
 
     #[test]
@@ -11649,7 +11765,8 @@ mod tests {
         // A bare `--auth-user`-style 401 has no realm/nonce to offer.
         let identity = auth::Identity {
             username: "user".to_string(),
-            keys: vec![(auth::KeyAlgorithm::Md5, b"wrong".to_vec())],
+            key: b"wrong".to_vec(),
+            integrity: auth::KeyAlgorithm::Md5,
         };
         let signed = authenticated_request(
             TEST_TRANSACTION,
@@ -11674,7 +11791,8 @@ mod tests {
         // The short-term key is the password itself (RFC 5389 §15.4).
         let identity = auth::Identity {
             username: "user".to_string(),
-            keys: vec![(auth::KeyAlgorithm::Md5, b"pass".to_vec())],
+            key: b"pass".to_vec(),
+            integrity: auth::KeyAlgorithm::Md5,
         };
         let signed = authenticated_request(
             TEST_TRANSACTION,
@@ -11693,6 +11811,546 @@ mod tests {
             .unwrap(),
         );
         assert_binding_success(&response, TEST_TRANSACTION, peer);
+    }
+
+    #[test]
+    fn short_term_mi_sha256_answers_with_only_mi_sha256() {
+        let context = ServerContext {
+            respond_fingerprint: true,
+            ..with_auth(auth::Auth::short_term(vec![auth::User {
+                username: "user".to_string(),
+                password: "pass".to_string(),
+            }]))
+        };
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+
+        // RFC 8489 §9.1.3: request with MESSAGE-INTEGRITY-SHA256 → answer with
+        // the matching single attribute, no legacy MESSAGE-INTEGRITY and no
+        // USERNAME.
+        let identity = auth::Identity {
+            username: "user".to_string(),
+            key: b"pass".to_vec(),
+            integrity: auth::KeyAlgorithm::Sha256,
+        };
+        let signed = authenticated_request(
+            TEST_TRANSACTION,
+            &[(protocol::ATTR_USERNAME, b"user")],
+            &identity,
+        );
+        let response = success_bytes(guarded(
+            &signed,
+            &peer.to_string(),
+            &local.to_string(),
+            Transport::Udp,
+            &context,
+        ));
+        assert_binding_success(&response, TEST_TRANSACTION, peer);
+        assert_eq!(
+            integrity_types(&response),
+            vec![protocol::ATTR_MESSAGE_INTEGRITY_SHA256]
+        );
+        assert!(auth::verify_integrity(
+            &response,
+            b"pass",
+            auth::KeyAlgorithm::Sha256
+        ));
+        assert!(
+            attribute_types(&response)
+                .iter()
+                .all(|attr| *attr != protocol::ATTR_USERNAME),
+            "responses must not carry USERNAME"
+        );
+        // `--fingerprint` stays last with MI-SHA256 before it.
+        let types = attribute_types(&response);
+        assert_eq!(
+            &types[types.len() - 2..],
+            &[
+                protocol::ATTR_MESSAGE_INTEGRITY_SHA256,
+                protocol::ATTR_FINGERPRINT
+            ]
+        );
+
+        // Bad MAC → 401 (unsigned), missing integrity → 400 (unsigned).
+        let wrong = auth::Identity {
+            username: "user".to_string(),
+            key: b"wrong".to_vec(),
+            integrity: auth::KeyAlgorithm::Sha256,
+        };
+        let signed = authenticated_request(
+            TEST_TRANSACTION,
+            &[(protocol::ATTR_USERNAME, b"user")],
+            &wrong,
+        );
+        let response = success_bytes(
+            decide(
+                &signed,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_eq!(error_attribute_types(&response).0, 401);
+        assert!(integrity_types(&response).is_empty());
+
+        let incomplete =
+            request_with_attributes(TEST_TRANSACTION, &[(protocol::ATTR_USERNAME, b"user")]);
+        let response = success_bytes(
+            decide(
+                &incomplete,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_eq!(error_attribute_types(&response).0, 400);
+        assert!(integrity_types(&response).is_empty());
+    }
+
+    #[test]
+    fn cli_auth_file_multi_user_short_term_mi_sha256() {
+        let path = std::env::temp_dir().join(format!(
+            "rstun-auth-file-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            "# multi-user short-term\nalice:secret42\nbob:hunter2\n",
+        )
+        .unwrap();
+        let cli = Cli::try_parse_from([
+            "rstun",
+            "server",
+            "--auth-file",
+            path.to_str().expect("utf-8 temp path"),
+        ])
+        .unwrap();
+        let Command::Server(args) = cli.command;
+        let auth = build_auth(&args)
+            .expect("valid auth-file configuration")
+            .expect("short-term auth");
+        let _ = std::fs::remove_file(&path);
+
+        let context = with_auth(auth);
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        // The second user in the file must authenticate with its own password
+        // and a single MESSAGE-INTEGRITY-SHA256 answer.
+        let identity = auth::Identity {
+            username: "bob".to_string(),
+            key: b"hunter2".to_vec(),
+            integrity: auth::KeyAlgorithm::Sha256,
+        };
+        let signed = authenticated_request(
+            TEST_TRANSACTION,
+            &[(protocol::ATTR_USERNAME, b"bob")],
+            &identity,
+        );
+        let response = success_bytes(
+            decide(
+                &signed,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_binding_success(&response, TEST_TRANSACTION, peer);
+        assert_eq!(
+            integrity_types(&response),
+            vec![protocol::ATTR_MESSAGE_INTEGRITY_SHA256]
+        );
+        assert!(auth::verify_integrity(
+            &response,
+            &identity.key,
+            auth::KeyAlgorithm::Sha256
+        ));
+    }
+
+    #[test]
+    fn long_term_explicit_negotiation_bid_down_and_nonce_binding() {
+        let context = with_auth(long_term_auth(false));
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let other_port: SocketAddr = "198.51.100.9:5001".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+
+        // Challenge: 35-character cookie-prefixed NONCE + PASSWORD-ALGORITHMS.
+        let challenge = success_bytes(
+            decide(
+                &binding_request(TEST_TRANSACTION),
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_eq!(error_attribute_types(&challenge).0, 401);
+        let nonce = nonce_of(&challenge);
+        assert_eq!(nonce.len(), auth::NONCE_LENGTH);
+        assert!(nonce.starts_with("obMatJos2AAAD"));
+        let list: Vec<u8> = {
+            let message = protocol::parse(&challenge).unwrap();
+            let value = protocol::attributes(message.body)
+                .find(|attribute| attribute.attr_type == auth::ATTR_PASSWORD_ALGORITHMS)
+                .expect("PASSWORD-ALGORITHMS")
+                .value;
+            value.to_vec()
+        };
+        assert_eq!(list, vec![0, 1, 0, 0, 0, 2, 0, 0]);
+        let sha_alg = [0, 2, 0, 0];
+        let md5_alg = [0, 1, 0, 0];
+        let md5_identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let sha_identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Sha256);
+
+        // Legacy MD5+MI request (no PASSWORD-*) → 200 signed with MESSAGE-INTEGRITY.
+        let legacy = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+            ],
+            &md5_identity,
+        );
+        let response = success_bytes(
+            decide(
+                &legacy,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_binding_success(&response, TEST_TRANSACTION, peer);
+        assert_eq!(
+            integrity_types(&response),
+            vec![protocol::ATTR_MESSAGE_INTEGRITY]
+        );
+        assert!(auth::verify_integrity(
+            &response,
+            &md5_identity.key,
+            auth::KeyAlgorithm::Md5
+        ));
+
+        // Explicit SHA256 negotiation + MI-SHA256 → 200 signed MI-SHA256 only.
+        let explicit_sha = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &list),
+                (protocol::ATTR_PASSWORD_ALGORITHM, &sha_alg),
+            ],
+            &sha_identity,
+        );
+        let response = success_bytes(
+            decide(
+                &explicit_sha,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_binding_success(&response, TEST_TRANSACTION, peer);
+        assert_eq!(
+            integrity_types(&response),
+            vec![protocol::ATTR_MESSAGE_INTEGRITY_SHA256]
+        );
+        assert!(auth::verify_integrity(
+            &response,
+            &sha_identity.key,
+            auth::KeyAlgorithm::Sha256
+        ));
+
+        // Explicit MD5 negotiation + legacy MI request: response is still the
+        // single MESSAGE-INTEGRITY-SHA256, computed with the MD5-derived key.
+        let explicit_md5 = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &list),
+                (protocol::ATTR_PASSWORD_ALGORITHM, &md5_alg),
+            ],
+            &md5_identity,
+        );
+        let response = success_bytes(
+            decide(
+                &explicit_md5,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_binding_success(&response, TEST_TRANSACTION, peer);
+        assert_eq!(
+            integrity_types(&response),
+            vec![protocol::ATTR_MESSAGE_INTEGRITY_SHA256]
+        );
+        assert!(auth::verify_integrity(
+            &response,
+            &md5_identity.key,
+            auth::KeyAlgorithm::Sha256
+        ));
+
+        // Bid-down failures: 400 (unsigned), never 401 or a downgraded success.
+        let mismatch = [0, 2, 0, 0];
+        let unknown = [0, 3, 0, 0];
+        let malformed = [0, 2, 0, 1];
+        type Case<'a> = (&'a [(u16, &'a [u8])], &'a auth::Identity);
+        let cases: [Case<'_>; 5] = [
+            (
+                &[(protocol::ATTR_PASSWORD_ALGORITHM, &sha_alg)],
+                &sha_identity,
+            ),
+            (&[(auth::ATTR_PASSWORD_ALGORITHMS, &list)], &sha_identity),
+            (
+                &[
+                    (auth::ATTR_PASSWORD_ALGORITHMS, &mismatch),
+                    (protocol::ATTR_PASSWORD_ALGORITHM, &sha_alg),
+                ],
+                &sha_identity,
+            ),
+            (
+                &[
+                    (auth::ATTR_PASSWORD_ALGORITHMS, &list),
+                    (protocol::ATTR_PASSWORD_ALGORITHM, &unknown),
+                ],
+                &sha_identity,
+            ),
+            (
+                &[
+                    (auth::ATTR_PASSWORD_ALGORITHMS, &list),
+                    (protocol::ATTR_PASSWORD_ALGORITHM, &malformed),
+                ],
+                &sha_identity,
+            ),
+        ];
+        for (extra, identity) in cases {
+            let mut attributes = vec![
+                (protocol::ATTR_USERNAME, b"user".as_slice()),
+                (protocol::ATTR_REALM, b"example.org".as_slice()),
+                (protocol::ATTR_NONCE, nonce.as_bytes() as &[u8]),
+            ];
+            attributes.extend_from_slice(extra);
+            let request = authenticated_request(TEST_TRANSACTION, &attributes, identity);
+            let response = success_bytes(
+                decide(
+                    &request,
+                    peer,
+                    local,
+                    Transport::Udp,
+                    &context,
+                    TEST_SOFTWARE,
+                )
+                .unwrap(),
+            );
+            let (code, types) = error_attribute_types(&response);
+            assert_eq!(code, 400, "bid-down failure must be 400");
+            assert!(integrity_types(&response).is_empty());
+            assert!(!types.contains(&protocol::ATTR_NONCE));
+        }
+
+        // NONCE binds the source port: another port gets a different nonce and
+        // cannot reuse the first one (401).
+        let challenge_other_port = success_bytes(
+            decide(
+                &binding_request(TEST_TRANSACTION),
+                other_port,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        let other_nonce = nonce_of(&challenge_other_port);
+        assert_ne!(other_nonce, nonce);
+        let cross_port = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &list),
+                (protocol::ATTR_PASSWORD_ALGORITHM, &sha_alg),
+            ],
+            &sha_identity,
+        );
+        let response = success_bytes(
+            decide(
+                &cross_port,
+                other_port,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_eq!(error_attribute_types(&response).0, 401);
+
+        // Ordering: expired nonce + valid MAC → 438 (unsigned); expired nonce
+        // + wrong MAC → 401.
+        let auth_impl = context.auth.as_ref().unwrap();
+        let expired = auth_impl.issue_nonce(peer, SystemTime::now() - Duration::from_secs(7200));
+        let expired_valid = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, expired.as_bytes()),
+            ],
+            &md5_identity,
+        );
+        let response = success_bytes(
+            decide(
+                &expired_valid,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        let (code, types) = error_attribute_types(&response);
+        assert_eq!(code, 438);
+        assert!(integrity_types(&response).is_empty());
+        assert!(types.contains(&protocol::ATTR_NONCE));
+        assert!(types.contains(&protocol::ATTR_REALM));
+        assert!(types.contains(&auth::ATTR_PASSWORD_ALGORITHMS));
+
+        let wrong_identity = long_term_identity("user", "wrong", auth::KeyAlgorithm::Md5);
+        let expired_wrong = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, expired.as_bytes()),
+            ],
+            &wrong_identity,
+        );
+        let response = success_bytes(
+            decide(
+                &expired_wrong,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_eq!(error_attribute_types(&response).0, 401);
+        assert!(integrity_types(&response).is_empty());
+    }
+
+    #[test]
+    fn authenticated_420_and_400_use_a_single_integrity_attribute() {
+        let context = ServerContext {
+            respond_fingerprint: true,
+            ..with_auth(long_term_auth(false))
+        };
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let nonce = context
+            .auth
+            .as_ref()
+            .unwrap()
+            .issue_nonce(peer, SystemTime::now());
+        let list = [0, 1, 0, 0, 0, 2, 0, 0];
+        let sha_alg = [0, 2, 0, 0];
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Sha256);
+
+        // 420 authenticated with explicit negotiation → only MI-SHA256.
+        let signed = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &list),
+                (protocol::ATTR_PASSWORD_ALGORITHM, &sha_alg),
+                (0x7f01, b"\xde\xad"),
+            ],
+            &identity,
+        );
+        let response = success_bytes(guarded(
+            &signed,
+            &peer.to_string(),
+            &local.to_string(),
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(error_attribute_types(&response).0, 420);
+        assert_eq!(
+            integrity_types(&response),
+            vec![protocol::ATTR_MESSAGE_INTEGRITY_SHA256]
+        );
+        assert!(auth::verify_integrity(
+            &response,
+            &identity.key,
+            auth::KeyAlgorithm::Sha256
+        ));
+        assert_response_fingerprint(&response);
+
+        // 400 (PADDING + RESPONSE-PORT) authenticated with explicit negotiation.
+        let frame = request_with_attributes(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (auth::ATTR_PASSWORD_ALGORITHMS, &list),
+                (protocol::ATTR_PASSWORD_ALGORITHM, &sha_alg),
+                (protocol::ATTR_RESPONSE_PORT, b"\x00\x50"),
+                (protocol::ATTR_PADDING, b"\x00\x00\x00\x00"),
+            ],
+        );
+        let signed = auth::append_integrity_with(frame, &identity.key, auth::KeyAlgorithm::Sha256);
+        let response = success_bytes(guarded(
+            &signed,
+            &peer.to_string(),
+            &local.to_string(),
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(error_attribute_types(&response).0, 400);
+        assert_eq!(
+            integrity_types(&response),
+            vec![protocol::ATTR_MESSAGE_INTEGRITY_SHA256]
+        );
+        assert!(auth::verify_integrity(
+            &response,
+            &identity.key,
+            auth::KeyAlgorithm::Sha256
+        ));
+        assert_response_fingerprint(&response);
     }
 
     #[test]

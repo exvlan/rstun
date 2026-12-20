@@ -19,15 +19,16 @@
 | `Binding Request` + `CHANGE-REQUEST`（仅 UDP，且落在四 socket 之一）                                | 从**被请求的那个 socket** 发出响应（换 IP / 换端口 / 两者），仍带 `XOR-MAPPED-ADDRESS` + `MAPPED-ADDRESS` + `RESPONSE-ORIGIN` + `OTHER-ADDRESS`；UDP 上落在没有第二地址/端口的 socket（未启 `--alt-listen`/联邦，或普通 `--listen`/`--listen-v6`、联邦非环地址）时按 RFC 5780 §6 回 `420` + `UNKNOWN-ATTRIBUTES` 列出 `CHANGE-REQUEST`（0x0003） |
 | `Binding Request` + `RESPONSE-PORT`（仅 UDP）                                                       | 响应**发往**「请求的源 IP + `RESPONSE-PORT` 端口」：只改**目的端口**，**源 IP/源端口不变**（仍从收到请求的 socket 发出，`RESPONSE-ORIGIN` 也仍是它）；端口无需已绑定，任意 `0–65535` 都照发 |
 | 落在**普通监听地址**上的 `Binding Request`（多 `--listen` 里非 primary 的地址、全部 `--listen-v6`） | 普通 5389 响应（`XOR-MAPPED-ADDRESS` + `SOFTWARE`）：**不带** `RESPONSE-ORIGIN`/`OTHER-ADDRESS`；UDP 上的 `CHANGE-REQUEST` 回 `420` + `UNKNOWN-ATTRIBUTES(0x0003)`（TCP 上仍忽略并沿原连接回 200）                                                  |
-| `Binding Request`（**配置了凭据**，无 `MESSAGE-INTEGRITY` / 口令错 / 用户未知 / realm 不符）          | `401 Unauthorized` + `REALM` + `NONCE` + `PASSWORD-ALGORITHMS`（长期凭据；短期凭据只有 `ERROR-CODE`）                                                                                       |
-| 同上，且 `NONCE` 是本服务签发但已过期                                                               | `438 Stale Nonce` + 新 `NONCE` + `REALM`（RFC 5389 §10.2.2）                                                                                                                               |
-| 同上，且凭据有效                                                                                    | 普通 200，并带与请求同算法的 `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256`                                                                                                              |
-| `Binding Request` + `PADDING`（RFC 5780 §7.6）                                                      | 响应**带同样长度**的 `PADDING`（永远不超过请求长度），用于 MTU / 分片探测；`PADDING` 恒为最后一个属性（启用 `--fingerprint`/鉴权时 `FINGERPRINT`/`MESSAGE-INTEGRITY` 追加在其后；超大 `PADDING` 会为它们预留字节，见下方）                                            |
+| `Binding Request`（**配置了凭据**，无完整性属性 / 口令错 / 用户未知 / realm 不符 / nonce 无效）    | `401 Unauthorized`（长期凭据带 `REALM` + `NONCE(35 字符，nonce cookie + payload)` + `PASSWORD-ALGORITHMS`；短期凭据只有 `ERROR-CODE`）；失败响应**不签名**。nonce 无效包含 cookie/安全特性/广告算法列表/源 `IP:port` 不匹配与旧 22 字符格式 |
+| 同上，且长期请求带 `PASSWORD-ALGORITHMS` / `PASSWORD-ALGORITHM` 但违反 bid-down 校验（缺任一、列表与服务端广告不一致、算法未知/畸形/不在列表） | `400 Bad Request`（RFC 8489 §9.2.1/§9.2.4；不降级、不返回 401 挑战）                                                                                                             |
+| 同上，且 `NONCE` 是本服务签发但已过期（且 MAC 正确）                                                | `438 Stale Nonce` + 新 `NONCE` + `REALM` + `PASSWORD-ALGORITHMS`（RFC 8489 §9.2.4）；过期但 MAC 不符先回 `401`                                                                                  |
+| 同上，且凭据有效                                                                                    | 普通 200，只带**一个**完整性属性：短期与请求的完整性属性匹配（`MI-SHA256` 或 `MI`）；长期 legacy（无 `PASSWORD-*`）回 `MESSAGE-INTEGRITY`，显式协商（`PASSWORD-*`）回 `MESSAGE-INTEGRITY-SHA256`；响应不带 `USERNAME` |
+| `Binding Request` + `PADDING`（RFC 5780 §7.6）                                                      | 响应**带同样长度**的 `PADDING`（永远不超过请求长度），用于 MTU / 分片探测；`PADDING` 恒为最后一个属性（启用 `--fingerprint` 时 `FINGERPRINT` 追加在其后；鉴权时单一 `MESSAGE-INTEGRITY`/`MESSAGE-INTEGRITY-SHA256` 插入在 `PADDING` 之前；超大 `PADDING` 会为它们预留字节，见下方）                                            |
 | `Binding Request` + `RESPONSE-PORT` + `PADDING`                                                     | `400 Bad Request`（RFC 5780 §6："the server MUST return an error response of type 400"；§7.5 `MUST NOT process` 与 §10 `are rejected` 同指这条）                                            |
 | `Binding Request` + 未知的 **comprehension-required** 属性（如 `0x0033`）                           | `420 Unknown Attribute`（`0x0111`）+ `ERROR-CODE 420` + `UNKNOWN-ATTRIBUTES`（`0x000A`，每个类型 2 字节，值长度恰为 `2×N`；不足 4 字节的由通用 TLV padding 补齐且**不计入** Length，§15.9） |
 | 其它 method 的 **request**（如 TURN `Allocate` `0x003`，且**未开** `--turn`）                                         | 该 method **自己的** `400 Bad Request` 错误响应（`<method> Error Response 400`，RFC 5389 §7.3.1）。开 `--turn` 时 TURN 方法由 TURN 状态机处理（见「[TURN](turn.md)」）                            |
 | `Binding Request` + `FINGERPRINT`（**`--check-fingerprint` 开启**）                                  | 合法 → 普通 200；CRC 不符 → `400`（`--fingerprint-action drop` 时静默丢弃并计数）；**不在末位 → 一律 `400`**。默认关闭：不开开关时 `FINGERPRINT` 照旧被忽略，字节与 `26.410.100` 一致 |
-| **任意** `Binding Request`（**默认严格模式**：配置了 `--alternate-server <ip:port>` 且已配置鉴权）            | 只有**通过鉴权**的请求回 `300 Try Alternate` + `ALTERNATE-SERVER`（`0x8023`，明文地址布局），并用请求所用的完整性属性签名；目标与请求源**同址族**才发（不同族不发 300，继续普通 Binding）；**重定向优先于 RFC 5780 与 420**（带 `CHANGE-REQUEST`/`RESPONSE-PORT`/未知必需属性也回 300）；未认证请求按鉴权分支回 400/401/438；非 Binding 方法仍是 400 |
+| **任意** `Binding Request`（**默认严格模式**：配置了 `--alternate-server <ip:port>` 且已配置鉴权）            | 只有**通过鉴权**的请求回 `300 Try Alternate` + `ALTERNATE-SERVER`（`0x8023`，明文地址布局），并按 RFC 8489 §9.2.4 的单一完整性属性规则签名（legacy 无 `PASSWORD-*` → `MESSAGE-INTEGRITY`，显式合法协商 → `MESSAGE-INTEGRITY-SHA256`）；目标与请求源**同址族**才发（不同族不发 300，继续普通 Binding）；**重定向优先于 RFC 5780 与 420**（带 `CHANGE-REQUEST`/`RESPONSE-PORT`/未知必需属性也回 300）；未认证请求按鉴权分支回 400/401/438；非 Binding 方法仍是 400 |
 | **任意** `Binding Request`（显式 `--alternate-server` + `--alternate-allow-anonymous`）                     | 保留旧行为：鉴权**之前**对所有 Binding 请求回**未签名**的 `300` + `ALTERNATE-SERVER`（仍做同址族筛选；优先于 RFC 5780 与 420）。这是与 RFC 5389 §15.6 / RFC 8489 §14.8 MUST 冲突的**已知偏离**，默认关闭 |
 | `Binding Request` 在 `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256` 之后又带其它属性（见下方「MI 之后属性」） | 按 RFC 5389 §15.4 / RFC 8489 §9 **忽略**这些属性（例外：MI 后的 `MESSAGE-INTEGRITY-SHA256` 与 `FINGERPRINT`；无 MI 时 MI-SHA256 之后只保留 `FINGERPRINT`）——不触发 420、不参与鉴权查找、`PADDING`/`RESPONSE-PORT`/`CHANGE-REQUEST` 也不生效 |
 | 内部失败（`send_to` 失败，且错误不属于客户端地址问题）                                              | `500 Server Error`（固定文案、固定 **40 字节**），`io::Error` 细节只进日志；即使开了 `--fingerprint` 也**不追加** `FINGERPRINT` |
@@ -63,18 +64,18 @@
 | --- | --- | --- |
 | **RFC 5389** | 服务端全行为 | Binding、`XOR-MAPPED-ADDRESS`、`SOFTWARE`（可用 `--no-software-attribute` 省略）、`MAPPED-ADDRESS`（普通路径可选；RFC 5780 路径必带）、`ERROR-CODE`（300/400/401/420/438/500）、`UNKNOWN-ATTRIBUTES`、`FINGERPRINT`（`--check-fingerprint` 校验请求；`--fingerprint` 在 Binding 响应输出）、`ALTERNATE-SERVER`（`--alternate-server`：默认严格，仅认证请求且签名/同址族）、`MESSAGE-INTEGRITY` 后属性忽略、**鉴权 §10**（短期 / 长期凭据，`--auth-user` / `--realm`，默认关闭）。**登记偏离**：`--alternate-allow-anonymous` 允许匿名未签名 300（§15.6 MUST 要求凭据+MI）；`500` 不签名/不追加 `FINGERPRINT`；`FINGERPRINT` 的响应输出/TURN 边界见「协议闭环」 |
 | **RFC 5780** | 全量（UDP + TCP 映射） | `MAPPED-ADDRESS` + `XOR-MAPPED-ADDRESS`、`CHANGE-REQUEST`（无 plan/非 plan socket 的 UDP 请求回 420）、`RESPONSE-ORIGIN` / `OTHER-ADDRESS`（单实例四 UDP + 四 TCP；`OTHER-ADDRESS` 可达）、`RESPONSE-PORT` / `PADDING`（§3.1 映射可走 TCP，§3.2 过滤测试仅 UDP；集群 `--alt-peer` 联邦仅 UDP、成员各自只绑一个 IP、联邦 TCP 不返回 5780 属性） |
-| **RFC 8489** | 鉴权扩展 | `MESSAGE-INTEGRITY-SHA256` / `PASSWORD-ALGORITHM(S)` 协商 / `USERHASH`（§14.4，32 字节，无 `USERNAME` 的长凭证）；`PASSWORD-ALGORITHM` 缺省按 MD5 派生（coturn 兼容）；`MESSAGE-INTEGRITY` 后属性忽略（保留 MI-SHA256 / FINGERPRINT 例外，§9）。**未实现** nonce cookie / security-feature 位（见「未实现（有意）」） |
+| **RFC 8489** | 鉴权扩展 | 短期 `MESSAGE-INTEGRITY-SHA256`（§9.1，响应只回与请求匹配的单一完整性属性）；长期 `MESSAGE-INTEGRITY-SHA256` / `PASSWORD-ALGORITHM(S)` 协商 / `USERHASH`（§14.4，32 字节，无 `USERNAME` 的长凭证）；长期响应按 §9.2.4 选择单一完整性属性（legacy → `MI`，显式协商 → `MI-SHA256`）；nonce cookie（`obMatJos2` + 24 位安全特性，勘误 6290 位序）与源 `IP:port`/广告算法列表绑定（§9.2/§18.1）；`PASSWORD-ALGORITHMS` bid-down 校验失败 → 400（§9.2.1/§9.2.4）；`PASSWORD-ALGORITHM` 缺省按 MD5 派生（coturn 兼容）；`MESSAGE-INTEGRITY` 后属性忽略（保留 MI-SHA256 / FINGERPRINT 例外，§9）。**未实现** 完整 RFC 8265 OpaqueString/PRECIS Unicode 规范化（按 UTF-8 字节原样使用，见「未实现（有意）」） |
 | **RFC 8445（ICE）** | 属性容忍 | `PRIORITY` / `USE-CANDIDATE` / `ICE-CONTROLLING` / `ICE-CONTROLLED` 不触发 420；**开鉴权后**无凭据的 ICE 探测会收到 401（见「鉴权」） |
 
 ## 错误码矩阵
 
 | 码 | 触发 | 备注 |
 | --- | --- | --- |
-| `300` | 默认严格模式：已配置 `--alternate-server` 且请求通过鉴权（目标与源同址族） | 带 `ALTERNATE-SERVER` + 请求所用完整性属性的签名；**不带** `XOR-MAPPED-ADDRESS`；优先于 RFC 5780 与 420；未认证请求回 401/400/438；目标不同址族时不发 300 |
-| `400` | 非 Binding 方法；`PADDING` + `RESPONSE-PORT`；`FINGERPRINT` 不在末位 / 值不匹配（默认）；**凭据请求缺必需属性**（短期：`USERNAME`/`MESSAGE-INTEGRITY`；长期：`REALM`/`NONCE`/`USERNAME` 与 `USERHASH` 两者皆缺） | 不带 `UNKNOWN-ATTRIBUTES`；**只表示"消息不完整"**，值错一律 401 |
-| `401` | 配置了凭据但请求未通过鉴权（无 `MESSAGE-INTEGRITY`、错口令、未知用户、`USERHASH` 长度≠32、realm 不符、nonce 不是本服务签发的、`--auth-require-sha256` 下用了 MD5） | 长期凭据时带 `REALM` + `NONCE` + `PASSWORD-ALGORITHMS`；短期凭据只有 `ERROR-CODE` |
-| `420` | 请求带未知 comprehension-required 属性（`MI` 之后的忽略）；或 UDP `CHANGE-REQUEST` 落在没有 alternate 地址/端口的 socket（未启 `--alt-listen`/联邦或普通 socket） | 带 `2N` 字节的 `UNKNOWN-ATTRIBUTES`（含 `CHANGE-REQUEST` 0x0003）；**在鉴权之后**（未认证客户端探测不到这张表）；已认证请求的 420 **带 MI** |
-| `438` | nonce 是本服务签发的但已过期（`--nonce-lifetime`） | 带新 `NONCE` + `REALM` + `PASSWORD-ALGORITHMS`（RFC 8489 §9.2.4 对 401/438 同样要求） |
+| `300` | 默认严格模式：已配置 `--alternate-server` 且请求通过鉴权（目标与源同址族） | 带 `ALTERNATE-SERVER` + **单一**完整性属性签名（legacy 请求 → `MI`，显式协商 → `MI-SHA256`）；**不带** `XOR-MAPPED-ADDRESS`；优先于 RFC 5780 与 420；未认证请求回 401/400/438；目标不同址族时不发 300 |
+| `400` | 非 Binding 方法；`PADDING` + `RESPONSE-PORT`；`FINGERPRINT` 不在末位 / 值不匹配（默认）；**凭据请求缺必需属性**（短期：`USERNAME` 或两种完整性属性；长期：`REALM`/`NONCE`/`USERNAME` 与 `USERHASH` 两者皆缺）；**长期 bid-down 校验失败**（`PASSWORD-*` 缺一、列表与签发 nonce 时广告值不一致、算法未知/畸形/不在列表） | 不带 `UNKNOWN-ATTRIBUTES`；**只表示"消息不完整/协商被篡改"**，值错（身份/MAC/nonce）一律 401；400 不签名 |
+| `401` | 配置了凭据但请求未通过鉴权（无完整性属性、错口令、未知用户、`USERHASH` 长度≠32、realm 不符、nonce 不是本服务签发的/被篡改/特性或算法列表不符/源端口不符/旧格式、MAC 不符、`--auth-require-sha256` 拒绝 MD5） | 长期凭据时带 `REALM` + `NONCE(35 字符)` + `PASSWORD-ALGORITHMS`；短期凭据只有 `ERROR-CODE`；失败响应不签名 |
+| `420` | 请求带未知 comprehension-required 属性（`MI` 之后的忽略）；或 UDP `CHANGE-REQUEST` 落在没有 alternate 地址/端口的 socket（未启 `--alt-listen`/联邦或普通 socket） | 带 `2N` 字节的 `UNKNOWN-ATTRIBUTES`（含 `CHANGE-REQUEST` 0x0003）；**在鉴权之后**（未认证客户端探测不到这张表）；已认证请求的 420 **带单一完整性属性**（`MI` 或 `MI-SHA256`） |
+| `438` | nonce 是本服务签发的但已过期（`--nonce-lifetime`；MAC 必须正确，过期且 MAC 错先回 401） | 带新 `NONCE` + `REALM` + `PASSWORD-ALGORITHMS`（RFC 8489 §9.2.4 对 401/438 同样要求）；不签名 |
 | `500` | 响应编码不变量被破坏、`send_to` 失败、内部不可恢复错误 | 固定文案 `Server Error`，固定 **40 字节**，不泄露 `io::Error`；**不签名**（在 `decide` 之下、identity 已不可得，已登记） |
 
 `--check-fingerprint` / `--fingerprint` / `--no-software-attribute` / `--alternate-server` 四个开关**默认关闭**：
@@ -136,11 +137,11 @@ SOFTWARE、FINGERPRINT、ICE 簇、鉴权簇、420、`PADDING`、`RESPONSE-PORT`
 - 开启后，`decide_guarded` 决策路径的所有成功/错误响应（Binding 的 200、300、400、401、420、438，
   以及反射防护产出的 400；不支持方法时该 method 自己的 `<method> Error Response 400`）在全部
   属性/签名/`PADDING` 完成之后追加 `FINGERPRINT (0x8028)`，保证它是**最后一个属性**：认证响应
-  顺序为 `… MESSAGE-INTEGRITY [PADDING] FINGERPRINT`（符合 RFC 8489 §9 的 MI 后例外），HMAC
-  覆盖范围与校验逻辑不变。
+  顺序为 `… MESSAGE-INTEGRITY(-SHA256) [PADDING] FINGERPRINT`（符合 RFC 8489 §9 的 MI 后例外；
+  认证响应只带一个完整性属性），HMAC 覆盖范围与校验逻辑不变。
 - 超大 `PADDING`（接近 `u16::MAX`）时响应编码器会为之后追加的属性预留字节（`--fingerprint` 的
   8 字节，以及认证响应的 `MESSAGE-INTEGRITY`/`MESSAGE-INTEGRITY-SHA256`）：`PADDING` 被 clamp 到
-  仍能编码的长度，响应末尾仍带有效 `FINGERPRINT`；反射防护估算用同一预留路径，估算=实发。
+  仍能编码的长度，响应末尾仍带有效 `FINGERPRINT`；反射防护的完整性估算取保守上界（畸形/被篡改的 `PASSWORD-*` 请求实际回未签名 400，估算可高于实发但不会低估），合法认证路径的预留与实发一致。
   `append_fingerprint` 只处理结构合法（长度与头部 `Length` 一致、4 字节对齐、尚无末位
   `FINGERPRINT`）的帧，畸形帧原样返回（不“修复”）。
 - CRC 规则与请求侧相同：头部 `Message Length` 先加 8（已计入 FINGERPRINT），CRC 覆盖该属性之前的
@@ -148,7 +149,7 @@ SOFTWARE、FINGERPRINT、ICE 簇、鉴权簇、420、`PADDING`、`RESPONSE-PORT`
 - **`500 Server Error` 不追加**：它在 `decide` 之下的编码/发送失败路径产生，保持固定 40 字节
   （`Server Error` 文案）；**TURN 响应不追加**：TURN 状态机自有响应构造，`--fingerprint` 只覆盖
   `decide_guarded` 决策路径（见 [TURN](turn.md)）。
-- 反射防护的估算与实发一致（开启时每个候选响应 +8 字节）：28 字节 `--alt-listen` 探针 68+8=76
+- 反射防护的估算与实发对齐（开启时每个候选响应 +8 字节；鉴权完整性按保守上界，畸形 bid-down 400 未签名可能高估）：28 字节 `--alt-listen` 探针 68+8=76
   仍在默认 `allowed(28)=76` 内；40 字节探针 88+8=96 超过 `allowed(40)=88`，按真实估算拒绝（回调
   `--reflect-ratio` / `--allow` 调整），`rate-limit.md` 有边界表。
 - `--check-fingerprint` 与 `--fingerprint` 组合：合法请求指纹 → 200 + 响应指纹；错误/非末位请求
@@ -170,8 +171,9 @@ SOFTWARE、FINGERPRINT、ICE 簇、鉴权簇、420、`PADDING`、`RESPONSE-PORT`
   + 用户，或短期 `--auth-user`/`--auth-pass` + 可选 `--auth-file`），
   未配置时**启动失败**（文案提示补凭据或显式 `--alternate-allow-anonymous`；配置校验先于
   端口绑定）。只有**通过鉴权**的
-  Binding 请求会得到 `300 Try Alternate` + `ALTERNATE-SERVER`，响应按请求使用的完整性属性
-  （`MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256`）签名；未认证请求按鉴权分支回 400/401/438。
+  Binding 请求会得到 `300 Try Alternate` + `ALTERNATE-SERVER`，响应按 RFC 8489 §9.2.4 的单一
+  完整性属性规则签名（legacy 无 `PASSWORD-*` → `MESSAGE-INTEGRITY`，显式合法协商 →
+  `MESSAGE-INTEGRITY-SHA256`）；未认证请求按鉴权分支回 400/401/438。
 - `ALTERNATE-SERVER` 必须与请求源 **IP 同址族**：目标不同址族时**不发 300**（记 debug 日志），
   继续普通 Binding 处理（不会生成违反 RFC 5389 §15.11 / RFC 8489 §10 的跨族属性）。
 - 300 仍优先于 RFC 5780 路由属性与 420（对通过鉴权的请求）：`CHANGE-REQUEST` / `RESPONSE-PORT`
@@ -181,12 +183,13 @@ SOFTWARE、FINGERPRINT、ICE 簇、鉴权簇、420、`PADDING`、`RESPONSE-PORT`
   RFC 8489 §14.8 MUST（请求须带有效凭据与完整性，响应须受完整性保护）冲突的已知偏离**，
   仅用于兼容无法提供凭据的重定向客户端；默认关闭。
 - 响应大小：未签名 IPv4 **56 字节**（20 头 + 24 `ERROR-CODE` + 12 地址），IPv6 68 字节；
-  严格模式签名后按请求的完整性属性再加 24（`MESSAGE-INTEGRITY`）或 36（`MESSAGE-INTEGRITY-SHA256`）
-  字节；响应固定不含 `SOFTWARE`/`PADDING`。反射防护对带重定向属性的请求估算严格模式 300 时取
-  「签名后的 300」与「401 挑战」的较大者（匿名模式按未签名 300）。非重定向请求（20 字节普通
-  Binding）不在比例规则防护域：严格模式无凭据得 **96 字节 401（4.80×）**、通过鉴权得 **80 字节
-  （MI）/ 92 字节（MI-SHA256）签名 300**，匿名 opt-in 得 **56 字节（2.80×）** —— 与其它
-  「非重定向应答」同属已知放大面，靠每源 IP 令牌桶兜底（见「反射防护」的边界与已知项）。
+  严格模式签名后按单一响应完整性属性再加 24（legacy 请求回 `MESSAGE-INTEGRITY`）或 36（显式
+  协商回 `MESSAGE-INTEGRITY-SHA256`）字节；响应固定不含 `SOFTWARE`/`PADDING`。反射防护对带
+  重定向属性的请求估算严格模式 300 时取「签名后的 300」与「401 挑战」的较大者（匿名模式按
+  未签名 300）。非重定向请求（20 字节普通 Binding）不在比例规则防护域：严格模式无凭据得
+  **108 字节 401（5.40×）**、通过鉴权得 **80 字节（MI）/ 92 字节（MI-SHA256）签名 300**，
+  匿名 opt-in 得 **56 字节（2.80×）** —— 与其它「非重定向应答」同属已知放大面，靠每源 IP
+  令牌桶兜底（见「反射防护」的边界与已知项）。
 
 **`500 Server Error`**（RFC 5389 §15.6）
 
@@ -217,13 +220,14 @@ TURN 侧能做的都已经做了（UDP/TCP/`turns:`/DTLS 中继、REST 临时凭
   `--rest-secret` 可以共享（nonce 与 REST 凭据都是无状态的）。
 - 鉴权的**服务端状态**部分：没有用户数据库、没有按 realm 路由、没有 nonce 黑名单
   （nonce 无状态，靠 HMAC + 过期时间；要吊销就换 `--auth-secret`）。
-- **nonce 的绑定范围**：只有 `HMAC(secret, expiry|client_ip)`，**不绑源端口**、不含
-  nonce cookie，也不实现 RFC 8489 §9.2.3 的 `NONCE`/`SECURITY-FEATURE` 位
-  （`0x80`/`0x40`）。影响：同一 NAT 出口后的两台客户端在同一 IP 上可互换 nonce；
-  没有防重放的一次性 nonce（靠短 `--nonce-lifetime` 缩小窗口）。跨实例互认只需要
-  共享 `--auth-secret`。
-- 不实现 SASLprep：`--auth-pass` / `--auth-file` 里的口令按原样使用（ASCII 部署足够；
-  非 ASCII 口令请先自行 SASLprep）。`--auth-file` **只去掉行尾 `CR/LF`**，口令里的
+- **nonce 绑定**：`NONCE` 为 35 字符 = `obMatJos2` + 4 字符安全特性（`0x000003` → `AAAD`）+ 22
+  字符 base64url payload（5 字节 expiry + 11 字节 tag）。tag 绑定服务端安全特性、源
+  `IP:port`、广告算法列表，因此同一 IP 不同源端口不可互换、配置变更后旧 nonce 失效（401）；
+  仍无服务端状态、跨共享 `--auth-secret` 的实例互认。**不做** nonce 黑名单/一次性 nonce（靠短
+  `--nonce-lifetime` 缩小窗口）。升级后旧版 22 字符 nonce 一律失效，合规客户端收到 401 自动重试。
+- 不做完整的 RFC 8265 `OpaqueString`/PRECIS Unicode 规范化：RFC 8489 的口径已从 SASLprep 改为
+  OpaqueString，本实现当前按 UTF-8 字节原样使用 `--auth-user`/`--auth-pass`/`--auth-file` 与
+  `REALM`；非 ASCII 凭据需客户端先规范化。`--auth-file` **只去掉行尾 `CR/LF`**，口令里的
   首尾空格是数据、不会被 trim。
 - 鉴权开启时 `500 Server Error` **不签名**：它在 `decide` 之下的编码/发送失败路径上产生，
   那里拿不到本次请求的 identity；客户端应按「内部错误」处理而不是验签。

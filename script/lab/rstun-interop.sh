@@ -86,8 +86,10 @@ list_items() {
   rfc5769      RFC 5769 §2.1–§2.4 测试向量 + §2.1–§2.3 的 FINGERPRINT CRC
                （cargo test：tests_interop::rfc5769，5 条）。
   auth         鉴权（RFC 5389 §10.2 / RFC 8489 §9.2）长期凭据全流程：无凭据 → 401
-               （REALM/NONCE/PASSWORD-ALGORITHMS）、带独立算出的 MESSAGE-INTEGRITY →
-               200 且响应可被探针验签、错口令 → 401。起一个 `--realm` 实例。
+               （REALM/NONCE(35 字符，obMatJos2AAAD)/PASSWORD-ALGORITHMS）、legacy MD5+MI →
+               200（响应只带 MI）、显式 PASSWORD-* + MI-SHA256 → 200（响应只带 MI-SHA256）、
+               bid-down 负例 → 400、错口令/16 字节 USERHASH → 401、不同源端口 nonce 不复用。
+               起一个 `--realm` 实例。
   fuzz         `cargo +nightly fuzz run parse`，默认 600 秒，日志落 $RSTUN_INTEROP_DIR。
   ci           本地复现 CI 步骤：单测 + UDP/TCP/IPv6 冒烟 + workflow YAML 解析 +
                运行期零新增依赖（cargo tree 无 exvlan-*）。
@@ -339,23 +341,26 @@ item_webrtc_stun() {
 }
 
 item_auth() {
-  log "== auth：长期凭据（401 挑战 → MESSAGE-INTEGRITY → 200，RFC 5389 §10.2 / RFC 8489 §9.2）"
+  log "== auth：长期凭据（401 挑战 → legacy MI / 显式 MI-SHA256 → 200，RFC 5389 §10.2 / RFC 8489 §9.2）"
   local address="127.0.0.1:$((PORT + 12))"
   local users="$WORK/auth-users"
   mkdir -p "$WORK"
   printf 'user:pass\n' >"$users"
   # `--rate-limit` 不是为了这条测试，而是照 README 的要求演示「开鉴权必配限速」：
-  # 401 是唯一比请求大 3-5 倍的响应。
-  start_rstun probe-auth --listen "$address" --realm example.org \
+  # 401 是唯一比请求大 3-6 倍的响应。
+  # Keep the server log under its own name: `run_probe auth` writes
+  # `probe-auth.log` in `item_probe`, and sharing that file would overwrite the
+  # probe assertions (and skew the documented assertion counts).
+  start_rstun probe-auth-server --listen "$address" --realm example.org \
     --auth-secret interop-secret --auth-file "$users" --rate-limit
   # 就绪探测用 auth-long-term 自己：`basic` 会拿到 401，永远等不到「成功响应」。
   if ! wait_ready_mode auth-long-term "$address"; then
-    fail_item "auth/长期凭据" "服务未就绪（看 $LOG_DIR/probe-auth.log）"
+    fail_item "auth/长期凭据" "服务未就绪（看 $LOG_DIR/probe-auth-server.log）"
     return
   fi
   if python3 "$PROBE" auth-long-term --server "$address" >"$LOG_DIR/probe-auth-long-term.log" 2>&1; then
     cat "$LOG_DIR/probe-auth-long-term.log"
-    ok_item "auth/长期凭据（401 → MI → 200 + 响应可验签）"
+    ok_item "auth/长期凭据（401 → legacy MI / 显式 MI-SHA256 → 200 + bid-down 400 + nonce 绑定）"
   else
     fail_item "auth/长期凭据" "见 $LOG_DIR/probe-auth-long-term.log"
   fi
