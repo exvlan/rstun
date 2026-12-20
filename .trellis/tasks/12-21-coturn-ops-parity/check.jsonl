@@ -1,0 +1,10 @@
+{"file": ".trellis/tasks/12-21-coturn-ops-parity/prd.md", "reason": "逐项核对需求、互斥矩阵、非目标与验收标准"}
+{"file": ".trellis/tasks/12-21-coturn-ops-parity/design.md", "reason": "核对实现与设计的启动校验/运行时分流/测试一致性"}
+{"file": ".trellis/tasks/12-21-coturn-ops-parity/implement.md", "reason": "核对改动点、真实连接测试、文档与全量回归"}
+{"file": ".trellis/tasks/12-21-coturn-ops-parity/research/coturn-ops-probe.md", "reason": "核对 coturn 对照语义与映射是否被正确实现/记录"}
+{"file": ".trellis/spec/backend/auth.md", "reason": "核对匿名 Binding/TURN 鉴权隔离、顺序与默认 401/438 不回归"}
+{"file": ".trellis/spec/backend/turn.md", "reason": "核对 no-stun 各传输、DTLS cookieless 例外、no-udp 与 TURN 不回归"}
+{"file": ".trellis/spec/backend/ops.md", "reason": "核对新 flag/env/启动校验先于绑定/listener 计数/默认行为不变"}
+{"file": ".trellis/spec/backend/abuse-guard.md", "reason": "核对反射估算、限速/准入与 ignored 统计口径"}
+{"file": ".trellis/spec/backend/protocol-errors.md", "reason": "核对 no-stun Binding 无响应、错误计数与字节冻结"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "核对验收命令、测试稳定性与文档门禁"}
