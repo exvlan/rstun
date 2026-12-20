@@ -1,0 +1,12 @@
+{"file": ".trellis/tasks/12-20-rfc-should-edge-compat/prd.md", "reason": "本任务需求、边界与验收标准"}
+{"file": ".trellis/tasks/12-20-rfc-should-edge-compat/design.md", "reason": "CLI/经典帧/DTLS 500/认证长度与文档对齐设计"}
+{"file": ".trellis/tasks/12-20-rfc-should-edge-compat/implement.md", "reason": "实施顺序、改动点与验证命令"}
+{"file": ".trellis/spec/backend/protocol-errors.md", "reason": "现有协议错误/响应/冻结字节契约（需同步经典帧/DTLS 500/400 偏离口径）"}
+{"file": ".trellis/spec/backend/auth.md", "reason": "现有鉴权契约/检查顺序/边缘测试要求（需同步长度边界与 USERHASH）"}
+{"file": ".trellis/spec/backend/ops.md", "reason": "CLI/env/启动校验/运维契约（新增 rfc3489_compat 与启动校验）"}
+{"file": ".trellis/spec/backend/abuse-guard.md", "reason": "准入/限速/反射与默认冻结回归边界"}
+{"file": ".trellis/spec/backend/turn.md", "reason": "TURN DTLS 连接/响应路径与回归约束"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "质量门禁、测试稳定性与文档门禁"}
+{"file": ".trellis/spec/backend/index.md", "reason": "后端规范索引与跨文档边界"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-stun-standard-gap-analysis/research/stun-standard-gap-analysis.md", "reason": "RFC SHOULD/边缘兼容缺口来源与注意事项"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-stun-standard-gap-analysis/research/rfc-stun-gap-analysis.md", "reason": "逐项 RFC 5389/8489/5780 缺口证据与章节引用"}

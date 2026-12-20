@@ -1,0 +1,10 @@
+{"file": ".trellis/tasks/12-20-rfc-should-edge-compat/prd.md", "reason": "逐项核对需求、边界与验收标准"}
+{"file": ".trellis/tasks/12-20-rfc-should-edge-compat/design.md", "reason": "核对实现与设计的经典帧/DTLS/边界一致性"}
+{"file": ".trellis/tasks/12-20-rfc-should-edge-compat/implement.md", "reason": "核对改动点、测试矩阵、文档与回归"}
+{"file": ".trellis/spec/backend/protocol-errors.md", "reason": "核对协议错误/响应字节/默认冻结与经典帧契约"}
+{"file": ".trellis/spec/backend/auth.md", "reason": "核对鉴权顺序/长度边界/USERHASH/MI-SHA256 行为"}
+{"file": ".trellis/spec/backend/ops.md", "reason": "核对新 flag/env/互斥校验与默认行为不变"}
+{"file": ".trellis/spec/backend/abuse-guard.md", "reason": "核对准入/限速/反射与默认冻结不变"}
+{"file": ".trellis/spec/backend/turn.md", "reason": "核对 TURN DTLS 无 cookie 500 与正常路径未回归"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "核对验收命令、测试稳定性与文档门禁"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-stun-standard-gap-analysis/research/rfc-stun-gap-analysis.md", "reason": "核对 RFC 章节/偏离口径/边缘项是否按证据处理"}
