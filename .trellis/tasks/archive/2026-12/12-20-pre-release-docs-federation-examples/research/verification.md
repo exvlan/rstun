@@ -50,3 +50,10 @@ INFO rstun: rstun: RFC 5780 federation enabled (four-address ring via --alt-peer
 ```
 
 示例注释与 `contrib/README.md` 已注明本机端口被占用（例如系统 turnserver）时的处理方式。
+
+## 远端 CI（提交 `54ee691`）
+
+- CI run `50567276938`（https://github.com/exvlan/rstun/actions/runs/50567276938）：success
+  （含 version pins / helm 188 assertions / docs / ubuntu+macos+windows test / smoke / packaging）。
+- Docs run `50567276966`（https://github.com/exvlan/rstun/actions/runs/50567276966）：success。
+- Schedule guard run `50567277006`：success。
