@@ -5,12 +5,13 @@ name: CI
 #   smoke      native 二进制起服务，真发 20 字节 Binding Request（UDP + TCP）
 #   smoke-ipv6 单独验 `--listen-v6`（v6-only 绑定，可与 v4 同端口共存）
 #
-# 另有五条与平台无关的必需作业：
+# 另有六条与平台无关的必需作业：
 #   deny        供应链（cargo-deny：licenses / bans / sources；advisories 由 cargo audit 覆盖）
 #   docs        文档漂移（`script/ci/check-docs.sh` 比对 help 片段/参数名/指标名/链接）+ mdbook 构建
 #   version-pins 版本号 6 处钉死点（README/docker.md/k8s/compose/helm×2）必须等于 Cargo.toml
 #   packaging   crate 打包预检（`cargo package --list` 排除项 + `cargo publish --dry-run`）
 #   helm        chart 模板期护栏（`script/ci/check-helm.sh`：lint + 正例不变量 + 负例 + IPv6 字面量）
+#   examples    contrib K8s/Compose 示例校验（`script/ci/check-examples.sh`：PyYAML + docker compose config）
 #
 # 构建有两种 feature 组合，test 作业两种都跑：
 #   lean  `--no-default-features`  默认发布形态（STUN + TURN UDP/TCP + REST + 带宽）
@@ -234,6 +235,31 @@ jobs:
       # 所以 CI 里不会走到 skip 分支。
       - name: helm chart checks
         run: bash script/ci/check-helm.sh
+
+  # contrib 示例门禁：`check-examples.sh` 用 PyYAML 解析全部 `contrib/k8s/*.yaml`，
+  # 并用 `docker compose config --format json` 校验两个 Compose 示例与 RSTUN_* 插值。
+  # 必需作业：示例是用户直接抄走的部署描述，参数/密钥写入错误只有部署时才暴露。
+  # 脚本缺 PyYAML 或 docker compose 会 exit 2（不静默跳过），所以这里先把工具备齐。
+  examples:
+    name: contrib examples (k8s yaml + compose)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Ensure python3-yaml
+        run: |
+          set -euo pipefail
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-yaml
+          fi
+          python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
+
+      - name: Assert docker compose
+        run: docker compose version
+
+      - name: Contrib examples (check-examples)
+        run: bash script/ci/check-examples.sh
 
   # 打包预检：把「发版时才发现 crate 包坏了」提前到每次 PR。
   #   `cargo package --list` 断言排除项（fuzz/ 独立 workspace、tests/ 含一次性密钥夹具、

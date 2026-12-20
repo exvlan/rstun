@@ -60,5 +60,6 @@ relay 端口段要放行 **UDP 双向**（与 coturn 同理），并避开 `net.
 
 ## 能替代 coturn 吗？
 
-需要 TCP allocation（RFC 6062）、ACME 自动证书、多租户数据库时**不能**，请继续用 coturn。
+需要 ACME 自动证书、多租户数据库时**不能**，请继续用 coturn。TCP allocation（RFC 6062，
+`--turn-tcp-relay`，默认关）已支持出站与被动双向，不再是替代 coturn 的障碍。
 差异表见 [TURN · 与 coturn 的差异](turn.md#与-coturn-的差异)。

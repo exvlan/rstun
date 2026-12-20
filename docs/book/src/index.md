@@ -14,7 +14,7 @@ rstun server --listen 0.0.0.0:3478 --tcp
 
 ## 从哪里开始
 
-- [快速开始](quickstart.md) —— 四条安装路径 + 起服务 + 验证
+- [快速开始](quickstart.md) —— 安装、起服务与验证
 - [命令行](cli.md) —— `rstun --help` / `rstun server --help` 全量输出
 - [协议行为](protocol.md) —— 请求 → 响应表、RFC 覆盖、错误码矩阵
 - [鉴权](auth.md) / [RFC 5780](nat-discovery.md) / [抗滥用](rate-limit.md) / [TURN](turn.md)
@@ -23,5 +23,6 @@ rstun server --listen 0.0.0.0:3478 --tcp
 仓库首页（构建、发版、运维面、systemd、依赖面、License）：
 <https://github.com/exvlan/rstun>
 
-> **范围**：本服务只做小规模 STUN/TURN。**不做** TCP allocation（RFC 6062）、ACME/OCSP、
-> 租户/数据库/配置文件 —— 需要这些请用 coturn（差异表见 [TURN](turn.md#与-coturn-的差异)）。
+> **范围**：本服务只做小规模 STUN/TURN。RFC 6062 TCP allocation（`--turn-tcp-relay`，默认关）
+> 已支持出站与被动双向；**不做** ACME/OCSP、租户/数据库/配置文件 —— 需要这些请用 coturn
+> （差异表见 [TURN](turn.md#与-coturn-的差异)）。

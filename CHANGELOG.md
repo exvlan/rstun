@@ -5,6 +5,27 @@
 
 ## Unreleased
 
+### 发布前门禁与示例校验
+
+- **新增 contrib 示例门禁**：`script/ci/check-examples.sh` 用 PyYAML 解析全部
+  `contrib/k8s/*.yaml`（资源结构、`(kind, name)` 唯一、Deployment selector 不命中对方 Pod、
+  `hostNetwork` 必须 `strategy.type: Recreate`、plain/联邦示例关键参数/端口/健康监听/密钥注入），
+  并用 `docker compose config --format json` 校验 `contrib/docker/compose.yaml` 与
+  `compose-federation.yaml`（含 `RSTUN_IMAGE` / `RSTUN_*` 覆盖插值）；缺失工具 exit 2、断言失败
+  一次汇总 exit 1。`ci.yml` 新增独立的必需 `examples` 作业，`release-preflight.yml` 新增只读
+  `docs` / `helm` / `examples` 静态门禁并纳入 Summary PASS/FAIL 判定。
+- **plain K8s 多实例示例修复**：`contrib/k8s/multi-instance.yaml` 两个 Deployment 补
+  `strategy: { type: Recreate }`、`--health-listen 0.0.0.0:9100`（头部注释说明 9100 需节点防火墙
+  限源）与完整 Pod ports（`stun-udp`/`stun-tcp` 3478、`cluster-udp`/`cluster-tcp` 34970、
+  `health` 9100/TCP）；成员表、relay 段与 Secret 契约不变。
+- **文档修正**：`docs/book/src/index.md` / `faq.md` / `turn.md` 移除「不做 TCP allocation
+  （RFC 6062）」「需要 TCP allocation 不能替代 coturn」「RFC 6062 仅出站」等与实现矛盾的过期
+  说法（`--turn-tcp-relay` 已支持出站与被动双向）；安装路径不再写死数量。
+- **check-docs 覆盖扩展**：`script/ci/check-docs.sh` 扫描范围加入 `contrib/README.md`，非 rstun
+  flag 进 `ALLOW_NON_RSTUN` 并写理由；`contrib/README.md` 的集群参数简写改为具体参数名
+  （`--cluster-listen` / `--cluster-peer` / `--cluster-secret`）。
+  `.trellis/spec/backend/distribution.md`、`quality-gates.md` 与 README/contrib 文档同步。
+
 ### 文档与部署示例
 
 - **清理过期文档**：`README.md` 安装表的 Cargo 行去掉过期的「预发布，dev crate 已 yank，

@@ -39,7 +39,7 @@ CLI 分两级：`rstun server [flags]` 起服务（flag 语义自首个版本起
 
 ## 安装
 
-四条主路径（都只需要一个二进制；包管理器只发 **lean**，`turns:`/DTLS 用 `--features full`、
+主要安装路径（都只需要一个二进制；包管理器只发 **lean**，`turns:`/DTLS 用 `--features full`、
 Release 的 `rstun-full-*` 或镜像）：
 
 | 渠道 | 命令 | 说明 |
@@ -333,7 +333,8 @@ SIGTERM → 停止收新包（UDP 停 recv、TCP 停 accept、已有连接不再
 | `contrib/k8s/multi-instance-federation.yaml` | 两成员 K8s 联邦示例（`rstun-fed-a` / `rstun-fed-b`，`hostNetwork`、各自节点具体 IPv4 作为 `--listen`、`--alt-peer` 互指、共同 `--alt-port 3479`、同一成员表 `--cluster-peer`；需 26.410.111+ 镜像） |
 | `contrib/helm/` | 最小 chart（`listen` / `rfc5780` / `health` / `abuse` 都在 values 里），**不引第三方 chart 依赖** |
 
-清单里的参数与本文一致；校验方式见 `contrib/README.md`。
+清单里的参数与本文一致；K8s/Compose 示例可用 `bash script/ci/check-examples.sh` 校验（CI 的
+`examples` 作业与 `release-preflight` 都运行它），说明见 [`contrib/README.md`](contrib/README.md)。
 
 ### 更深一层：外部 STUN 探测
 

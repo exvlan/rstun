@@ -10,6 +10,8 @@
 - 修改 `.github/workflows/schedule-guard.yml`（定时作业的 staleness 守卫，见 §5.2）；
 - 修改 `contrib/helm/**`（模板 / `values.yaml` / `test/` 固件）或 `script/ci/check-helm.sh`、
   `.github/workflows/ci.yml` 的 `helm` job（chart 模板期护栏，见 §5.3）；
+- 修改 `contrib/{k8s,docker}/**`、`script/ci/check-examples.sh`、`ci.yml` 的 `examples` job
+  或 `release-preflight.yml` 的 `docs`/`helm`/`examples` 静态门禁（示例校验门禁，见 §5.5）；
 - 新增任何「会失败」的断言（基准阈值、混沌判据）。
 
 ## 2. Signatures
@@ -29,6 +31,9 @@
 | `cargo audit`（CI Linux test 作业）| 漏洞 → 失败；豁免清单见 `.cargo/audit.toml`（每条必须写依据与失效条件）。**`yanked` 视为硬失败**（脚本内 grep 文本输出）：`cargo audit` 默认只记 warning，而锁文件里钉已撤回版本会让 CI 与 `cargo install`/下游解析不一致 |
 | `check-helm.sh` | chart 模板期护栏回归：① `helm lint --strict` 六组 values；② 正例**渲染结果**断言（不含模板文本），含 RFC 5780 联邦正例（多成员环 / 单成员 / 部分参与）；③ 负例必须非 0 退出**且** stderr 含关键字（含联邦通用/单成员/多成员负例矩阵）；④ IPv6 字面量四正六负。`HELM` 环境变量覆盖二进制；`$HELM`→PATH 里的 `helm` 都找不到时 **SKIP + exit 0**（显式给了错的 `HELM` 则 exit 2，不静默跳过；脚本**不内置**任何机器路径）|
 | `ci.yml` 的 `helm` job | 独立作业（不依赖 test 矩阵）；`azure/setup-helm` 钉 **v3.16.4**（本地开发用 v4 → 每次 PR 顺带验证 v3 仍能渲染）；只跑 `bash script/ci/check-helm.sh` |
+| `check-examples.sh` | contrib 示例门禁：PyYAML 解析全部 `contrib/k8s/*.yaml`（结构合法、`(kind,name)` 唯一、Deployment selector 不命中对方 Pod、hostNetwork 必须 `strategy.type == Recreate`、plain/联邦示例关键参数/端口/健康监听/密钥注入）+ `docker compose config --format json`（`compose.yaml` / `compose-federation.yaml` 与 `RSTUN_IMAGE`/`RSTUN_*` 覆盖）；缺 `python3`/PyYAML/`docker compose` → **exit 2**（不静默 SKIP）；断言全部收集，失败 exit 1 并打印每条 `FAIL`，成功打印断言计数 |
+| `ci.yml` 的 `examples` job | 独立必需作业（不依赖 test 矩阵，ubuntu-24.04）：checkout 固定 SHA → 缺 PyYAML 时 apt 安装 `python3-yaml` → 断言 `docker compose version` → `bash script/ci/check-examples.sh` |
+| `release-preflight.yml` 静态门禁 | `docs`（`check-docs.sh`，允许内部 build lean 二进制）、`azure/setup-helm` 钉 v3.16.4 + `helm`（`check-helm.sh`）、`examples`（缺 PyYAML 时安装、断言 docker compose、`check-examples.sh`）；三步 `continue-on-error: true` 且纳入 Summary 表与 PASS/FAIL 判定（全 `success` 才 PASS）|
 | 守卫判据 | 只认 `event=schedule` 的运行；`age > max_age_days` 或 **0 次运行** → stale。手动 `workflow_dispatch` **不计入**（它产生的 run 不是 schedule）|
 
 ## 3. Contracts（数据与判据）
@@ -64,6 +69,9 @@
 | chart 模板期 `fail` 被删/失效（负例居然渲染成功） | `check-helm.sh` **exit 1**（负例断言的是「非零退出 + stderr 含关键字」两者）|
 | 正例渲染的不变量变了（Deployment/Service 数量、peer 列表、`--cluster-listen`、明文 secret 落进 `args`）| `check-helm.sh` exit 1，并打印「实际 vs 期望」|
 | 本地没装 helm、也没设 `HELM` | SKIP + **exit 0**（本地友好）；显式 `HELM=<错路径>` → **exit 2** |
+| `check-examples.sh` 缺少 `python3`/PyYAML/`docker compose` | 明确报错 + **exit 2**（不静默 SKIP；CI/preflight 负责准备工具并断言）|
+| `check-examples.sh` 断言失败（删 `Recreate`、改 `--alt-peer`、密钥进 compose command、重复 Deployment 名/selector 冲突、`RSTUN_*` 插值失效）| 一次收集全部失败并 **exit 1**，逐条打印 `FAIL`；CI `examples` / preflight `examples` 红 |
+| release-preflight `docs`/`helm`/`examples` 任一 outcome 非 `success` | Summary 判定 **FAIL**（整个 preflight 红）|
 
 ## 5. Good / Base / Bad
 
@@ -167,6 +175,22 @@
   relay 段 49152+）；Windows CI run `50509116945` 中两个集群用例在瞬时冲突窗口内 64 次
   `bind(0)` 重试全败、相邻用例 2 ms 后通过。
 
+### 5.5 contrib 示例校验门禁（2026-12-20 确立）
+
+- **事实**：`contrib/k8s/*.yaml` 与 `contrib/docker/compose*.yaml` 被用户直接 `kubectl apply` /
+  `docker compose up`；没有自动校验时，缺少 `strategy: Recreate`、`--health-listen` 绑回环、
+  联邦 `--alt-peer` 写反、密钥落进 compose command 这类问题都要等部署时才暴露。
+- **门禁**：`script/ci/check-examples.sh`（人工可复跑）+ `ci.yml` 的 `examples` 必需作业 +
+  release-preflight 的 `examples` 步骤（与 `docs`、`helm` 一起纳入 Summary verdict）。
+- **失败可见**：缺 `python3`/PyYAML/`docker compose` 是环境错误 **exit 2**（脚本不静默 SKIP）；
+  所有断言一次跑完并收集，任一失败 **exit 1** 并打印每条 `FAIL` 与总数；成功打印断言计数。
+- **断言面**：K8s 全局不变量（结构、`(kind,name)` 唯一、selector 不命中对方 Pod、hostNetwork
+  必须 `Recreate`）与示例语义（plain/fed 的参数、端口、health、成员表、relay 分片、secretKeyRef/
+  不进 args）；Compose 用 `config --format json` 校验 plain/federation 与 `RSTUN_IMAGE`/`RSTUN_*`
+  覆盖插值。断言只看解析/渲染后的数据，不 grep 模板文本。
+- **反证**：删 `Recreate`、改 `--alt-peer`、给 command 注入明文 secret、制造重复 Deployment 名
+  或 selector 冲突后必须 exit 1 且 FAIL 行能定位到具体示例/字段。
+
 ## 6. Tests Required（断言点）
 
 1. `rstun-load.sh`：未限速 100% 应答且 `dropped=0`；限速组放行 ≈ 理论值且 `rate_limited_ip>0`；放行请求 p99 与未限速同量级。
@@ -199,6 +223,11 @@
    六负（`[::]`/全零通配 →「通配」；`[1:2:3]`/`[::1::2]`/`[12345::1]`/`[:::]` →「不是合法的 IPv6 字面量」）。
    反证：删掉 `_helpers.tpl` 的 `requireIpv6` → 4 条红；把 `--cluster-listen` 写死 → 1 条红；
    helm v3.16.4 与 v4 各跑一遍都必须 188/188 绿；正例渲染失败时脚本必须**打印 helm 的错误首行并继续跑完其余断言**（不得静默中止）。
+7. `check-examples.sh`（当前 **279 条断言**，任一失败 exit 1）：正例 exit 0 并打印断言计数；
+   反证：删 `strategy: Recreate` / 改 `--alt-peer` / 给 compose command 注入明文 secret /
+   制造重复 Deployment 名称或 selector 冲突 / 破坏 `RSTUN_*` 插值 → exit 1 且 `FAIL` 行可定位；
+   缺 PyYAML 或 `docker compose` → exit 2。CI `examples` job 与 release-preflight
+   `docs`/`helm`/`examples` 步骤配置正确（action SHA 全 40 位、钉 v3.16.4、纳入 Summary verdict）。
 
 ## 7. Wrong vs Correct
 

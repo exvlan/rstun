@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# script/ci/check-docs.sh —— 文档与实现漂移检查（README + docs/book）
+# script/ci/check-docs.sh —— 文档与实现漂移检查（README + docs/book + contrib/README）
 #
-# 检查四件事，任一失败 → exit 1：
+# 检查四件事，任一失败 → exit 1（扫描 `docs/book/src/**/*.md`、仓库根 `*.md` 与
+# `contrib/README.md`）：
 #   1. help 片段：`docs/**/*.md` 里标了 `<!-- check-docs: help=main|server -->` 的 fenced block
 #      必须与真实二进制 `rstun --help` / `rstun server --help` **逐 token 一致**
 #      （逐 token 而不是逐行：clap 按终端宽度折行，行边界随 COLUMNS 变，token 序列不变）；
@@ -37,7 +38,7 @@ while [ $# -gt 0 ]; do
       BIN="$1"
       ;;
     -h | --help)
-      sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,/^set -euo pipefail$/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -180,6 +181,7 @@ ALLOW_NON_RSTUN = {
     "--all": "script/lab/rstun-interop.sh all",
     "--all-features": "cargo test/build",
     "--all-targets": "cargo clippy --all-targets",
+    "--assets": "script/ci/gen-brew.sh --assets <dir>（Release 资产目录；contrib/README.md）",
     "--build-arg": "docker build",
     "--bundle": "cosign sign-blob/verify-blob（docs/book/src/verify.md 的产物验证）",
     "--certificate-identity": "cosign verify-blob/verify 的 keyless 身份约束（逐字比较；docs/book/src/verify.md）",
@@ -187,15 +189,18 @@ ALLOW_NON_RSTUN = {
     "--certificate-oidc-issuer": "cosign verify-blob/verify 的 OIDC issuer 约束（docs/book/src/verify.md）",
     "--check": "cargo fmt --all -- --check",
     "--depth": "cargo tree",
-    "--dry-run": "cargo publish --dry-run（发版预检）",
+    "--dry-run": "cargo publish --dry-run（发版预检）/ kubectl apply --dry-run=client（contrib/README.md）",
     "--dtls": "script/lab/rstun-turn.sh --dtls",
     "--features": "cargo build/install",
-    "--ignore-certificate-errors-spki-list": "Chrome（docs/browser-acceptance.md 的证书信任步骤）",
-    "--format": "cargo tree --format '{p}'",
+    "--format": "cargo tree --format '{p}' / docker inspect --format / docker compose config --format json（contrib/README.md）",
     "--format-version": "cargo metadata --format-version",
+    "--from-literal": "kubectl create secret generic --from-literal（contrib/README.md 的 Secret 示例）",
+    "--home-dir": "useradd --home-dir（contrib/README.md 的 systemd 安装步骤）",
+    "--ignore-certificate-errors-spki-list": "Chrome（docs/browser-acceptance.md 的证书信任步骤）",
     "--name": "docker run --name",
     "--no-default-features": "cargo build/test（lean）",
     "--network": "docker run --network host",
+    "--now": "systemctl enable --now（contrib/README.md）",
     "--path": "cargo install --path",
     "--password-stdin": "docker login --password-stdin（docs/book/src/verify.md 的 ghcr 登录）",
     "--prerelease": "gh release create/edit（预发布标记；release.yml 与 CHANGELOG 的发布说明）",
@@ -203,7 +208,11 @@ ALLOW_NON_RSTUN = {
     "--ref": "gh workflow run --ref <tag>（发布演练/补发 crate、release-prep 从 tag 树构建）",
     "--release": "cargo build --release",
     "--rm": "docker run --rm",
+    "--set": "helm install/template --set（contrib/README.md 的 Helm 示例）",
+    "--shell": "useradd --shell（contrib/README.md 的 systemd 安装步骤）",
     "--source-port": "script/lab/rstun-turn-{lb,tcp-lb}.py（多实例 lab fake LB 的上游源端口池）",
+    "--strict": "helm lint --strict（contrib/README.md 的 Helm 校验说明）",
+    "--system": "useradd --system（contrib/README.md 的 systemd 安装步骤）",
     "--tls": "script/lab/rstun-turn.sh --tls",
     "--only": "script/lab/rstun-turn.sh --only <item>（lab 的单项选择）",
     "--family": "script/lab/rstun-turn-probe.py --family inet|inet6（探针的地址族）",
@@ -234,10 +243,21 @@ CONDITIONAL_METRICS = {
 }
 
 # ---- 文档文件清单 ----------------------------------------------------------
-# 扫描范围：文档站 + 仓库根的用户可见 markdown（README / SECURITY / CONTRIBUTING）。
+# 扫描范围：文档站 + 仓库根的用户可见 markdown（README / SECURITY / CONTRIBUTING）
+# + `contrib/README.md`（部署清单说明也面向用户，flag/链接同样会骗人）。
 # 仓库根的 `SECURITY.md` 里写着 `--check-fingerprint` 这类 flag，漂移了同样会骗用户。
 md_files = sorted(DOC_SRC.rglob("*.md"))
 md_files += [p for p in sorted(ROOT.glob("*.md")) if p.is_file()]
+contrib_readme = ROOT / "contrib/README.md"
+if contrib_readme.is_file():
+    md_files.append(contrib_readme)
+    has_contrib_readme = True
+else:
+    has_contrib_readme = False
+    fail(
+        "contrib/README.md 不存在 —— 它在 check-docs.sh 的扫描范围内（部署清单说明），"
+        "不能静默跳过"
+    )
 md_files = [p for p in md_files if p.is_file()]
 
 MARKER = re.compile(r"<!--\s*check-docs:\s*help=(main|server)\s*-->")
@@ -382,8 +402,9 @@ for path in md_files:
         if not (path.parent / inc).resolve().exists():
             fail(f"{rel(path)}: {{{{#include {inc}}}}} 指向的文件不存在")
 
-print(f"check-docs: 扫描 {len(md_files)} 个 markdown、{help_blocks} 个 help 片段、"
-      f"{len(defined_flags)} 个 flag、{len(metric_names)} 个指标")
+contrib_note = "含 contrib/README.md" if has_contrib_readme else "不含 contrib/README.md（缺失）"
+print(f"check-docs: 扫描 {len(md_files)} 个 markdown（{contrib_note}）、"
+      f"{help_blocks} 个 help 片段、{len(defined_flags)} 个 flag、{len(metric_names)} 个指标")
 if failures:
     print(f"\n✗ {len(failures)} 处漂移：", file=sys.stderr)
     for item in failures:

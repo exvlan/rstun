@@ -28,16 +28,26 @@
 | `docker/compose-federation.yaml` | 同机两实例 Compose 联邦示例（`127.0.0.2` / `127.0.0.1` 互指 `--alt-peer`、共同 `--alt-port 3479`、密钥走 `RSTUN_*` 环境变量；仅 loopback 演示） | `docker compose -f contrib/docker/compose-federation.yaml config` |
 | `k8s/deployment.yaml` | `hostNetwork` + UDP/TCP 3478 + `readinessProbe → /healthz` + 只读根文件系统 | `kubectl apply --dry-run=client -f contrib/k8s/` |
 | `k8s/service.yaml` | `LoadBalancer` + `externalTrafficPolicy: Local` | 同上 |
-| `k8s/multi-instance.yaml` | 两实例（`hostNetwork`、同端口不同节点）+ 跨实例 TURN 归属（`--cluster-*`、每实例 TCP relay 段） | `kubectl apply --dry-run=client -f contrib/k8s/` |
-| `k8s/multi-instance-federation.yaml` | 两成员 K8s RFC 5780 联邦示例（各自节点具体 IPv4 作 `--listen`、`--alt-peer` 互指、共同 `--alt-port 3479`、`--cluster-*` 同一成员表、密钥走 `RSTUN_*` 环境变量） | `kubectl apply --dry-run=client -f contrib/k8s/multi-instance-federation.yaml` |
+| `k8s/multi-instance.yaml` | 两实例（`hostNetwork`、同端口不同节点）+ 跨实例 TURN 归属（`--cluster-listen` / `--cluster-peer` / `--cluster-secret`、每实例 TCP relay 段） | `kubectl apply --dry-run=client -f contrib/k8s/` |
+| `k8s/multi-instance-federation.yaml` | 两成员 K8s RFC 5780 联邦示例（各自节点具体 IPv4 作 `--listen`、`--alt-peer` 互指、共同 `--alt-port 3479`、`--cluster-peer` 同一成员表、密钥走 `RSTUN_*` 环境变量） | `kubectl apply --dry-run=client -f contrib/k8s/multi-instance-federation.yaml` |
 | `helm/` | 最小 chart（`listen` / `rfc5780`（含集群 `federation`）/ `health` / `abuse` / `drainTimeoutSeconds` / `cluster.*` 在 values 里），**无第三方 chart 依赖**；`replicaCount > 1` 在**模板期直接 fail**（多副本必须每个成员一份部署） | `bash script/ci/check-helm.sh`（CI 的 `helm` job；含 lint + 正例/负例 + IPv6 字面量） |
 | `deb/nfpm.yaml` | `.deb` 打包配置（binary → `/usr/local/bin`、unit → `/lib/systemd/system`、文档 → `/usr/share/doc/rstun`），由 `script/ci/build-deb.sh` 渲染后调用 | `bash script/ci/build-deb.sh`（内含 `dpkg -c` + `systemd-analyze verify`） |
 | `deb/rstun.service` | **装完就能起来**的默认 unit（通配 3478 + `--tcp`），与上面的运维样例不同 | `systemd-analyze verify` |
 | `homebrew/rstun.rb` | Homebrew formula **模板**（发布时由 `script/ci/gen-brew.sh` 填版本 + sha256，推到 `exvlan/homebrew-rstun` tap） | `ruby -c` |
 
+示例的自动门禁是 `bash script/ci/check-examples.sh`：它用 PyYAML 解析全部 `contrib/k8s/*.yaml`
+（资源结构、`(kind, name)` 唯一、Deployment selector 不重叠、`hostNetwork` 必须
+`strategy: Recreate`，以及 plain/联邦示例的关键参数、端口、健康监听与密钥注入），并用
+`docker compose config --format json` 校验 `docker/compose.yaml` 与
+`docker/compose-federation.yaml`（含 `RSTUN_IMAGE` / `RSTUN_*` 覆盖插值）。它同时是 CI 的
+`examples` 作业与 `release-preflight` 的必需门禁；缺失 `python3`/PyYAML/`docker compose` 时
+直接 exit 2（不静默跳过）。表格里的 `kubectl apply --dry-run=client`、
+`docker compose ... config` 命令可在本地单独复跑。
+
 ## 多实例（`--cluster-listen`）
 
-多个实例分担同一批客户端时，TURN allocation 仍然只存在于创建它的进程里；`--cluster-*` 让任意
+多个实例分担同一批客户端时，TURN allocation 仍然只存在于创建它的进程里；`--cluster-listen` /
+`--cluster-peer` / `--cluster-secret` 让任意
 实例都能算出某个 5 元组的归属并转发（控制面走 TCP 长连，peer→client 字节按连接回推）。
 部署约束（细节见 [`docs/book/src/turn.md`](../docs/book/src/turn.md) 的「多实例」）：
 
@@ -153,7 +163,10 @@ kubectl get pods -l app.kubernetes.io/name=rstun -w      # 单实例 deployment.
 
 - `strategy: Recreate`：`hostNetwork` 下同一节点只能有一个 Pod 占 3478，滚动更新会抢端口。
 - `--health-listen=0.0.0.0:9100`：kubelet 从节点侧连 Pod，绑回环会 probe 失败。hostNetwork 下
-  这也意味着**节点 IP 的 9100 对同网段开放**，所以必须配限源规则（下面两条）。
+  这也意味着**节点 IP 的 9100 对同网段开放**，所以必须配限源规则（下面两条）。plain 多实例示例
+  `k8s/multi-instance.yaml` 的两个 Deployment 同样是 `strategy: Recreate` +
+  `--health-listen 0.0.0.0:9100`，并声明 `stun-udp`/`stun-tcp`（3478）、`cluster-udp`/`cluster-tcp`
+  （34970）与 `health`（9100/TCP）端口。
 - 没有云 LB 时把 Service 的 `type` 改成 `NodePort`，**保留** `externalTrafficPolicy: Local`。
 - RFC 5780 的 alt 端口（`--alt-port`，缺省 primary + 1）在清单里以注释形式给出：开启时同时放开
   deployment 的 `stun-alt-udp` 与 Service 的对应端口（helm 走 `rfc5780.altPort`，自动生成）。
@@ -400,7 +413,7 @@ rfc5780:
 - chart **目前不支持 volumes**：`--auth-file`、`--tls-cert`/`--tls-key` 需要文件挂载，
   得用自定义镜像或后续加 volumes 支持；多实例示例因此用 `--auth-user`/`--auth-pass`。
 - 默认镜像 tag 跟随 `values.yaml`/release-prep（版本号不写死在文档里，以 `contrib/helm/values.yaml`
-  为准）；`--cluster-*` 从
+  为准）；`--cluster-listen` / `--cluster-peer` / `--cluster-secret` 从
   `26.410.108+` 才有，RFC 5780 联邦（`--alt-peer`）需要 `26.410.111+` 或自行构建 main
   （`--set image.tag=<main 构建的 tag>`）。
 - 模板只校验可用性（自成员地址 == `--cluster-listen`、端口一致、TCP 段不重叠），**不校验
