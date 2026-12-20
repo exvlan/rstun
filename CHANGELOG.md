@@ -5,6 +5,23 @@
 
 ## Unreleased
 
+### lab 文档、K8s Service 注释与 check-docs 覆盖
+
+- **TURN lab 项数与联邦文档同步**：`docs/book/src/turn.md` 与 `script/lab/README.md` 的
+  `rstun-turn.sh` 验收项数从 28 更新为实际 30 项，补齐 `rfc5780-federation`（两实例互指环）与
+  `rfc5780-federation-ring`（三实例有向环 a→b→c→a，需 `127.0.0.3` 回环别名否则 SKIP）的项名、
+  `--only` 命令与说明；`docs/book/src/nat-discovery.md` 联邦章节补同样 lab 命令入口。
+- **K8s Service alt 端口注释**：`contrib/k8s/service.yaml` 补注释态 `stun-alt-udp`（3479/UDP，
+  `port: 3479`、`targetPort: stun-alt-udp`），与 `deployment.yaml` 的注释及 `contrib/README.md`
+  说明一致；默认不启用，YAML 解析结果不变。
+- **check-docs 覆盖扩展**：`script/ci/check-docs.sh` 扫描范围增加 `docs/interop-matrix.md`、
+  `docs/browser-acceptance.md`、`docs/perf.md`（共 22 个 markdown）；为这些文档中的非 rstun flag
+  （`--fuzz-seconds`、`--item`、`--list`、`--lt-cred-mech`、`--port`、`--concurrency`、`--duration`、
+  `--mode`、`--no-build`、`--rate`、`--sources`）补 `ALLOW_NON_RSTUN` 条目与理由；非指标
+  `rstun_*` 标识符（历史文档中记录的 CI 作业名 `rstun_matrix`、JSON 字段 `rstun_version`）进
+  `ALLOW_NON_METRIC_IDENTIFIERS` 白名单并写理由；同步
+  `.trellis/spec/backend/distribution.md` 与 `README.md` 的校验范围说明。
+
 ### 发布前门禁与示例校验
 
 - **新增 contrib 示例门禁**：`script/ci/check-examples.sh` 用 PyYAML 解析全部

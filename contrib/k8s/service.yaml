@@ -26,3 +26,9 @@ spec:
       port: 3478
       targetPort: stun-tcp
       protocol: TCP
+    # RFC 5780 的 alt 端口（--alt-port 3479）。默认不启用，所以这里注释掉：
+    # 开启 RFC 5780 时与 deployment.yaml 的 stun-alt-udp（3479/UDP）一并放开。
+    # - name: stun-alt-udp
+    #   port: 3479
+    #   targetPort: stun-alt-udp
+    #   protocol: UDP

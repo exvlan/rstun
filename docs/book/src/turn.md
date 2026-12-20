@@ -145,7 +145,7 @@ rstun server \
 验收：
 
 ```bash
-bash script/lab/rstun-turn.sh            # 28 项（lean 构建：tls/dtls/cert-reload/cert-poll 标 SKIP）
+bash script/lab/rstun-turn.sh            # 30 项（lean 构建：tls/dtls/cert-reload/cert-poll 标 SKIP）
                                          #   启动失败/中继/401+438/生命周期/441/RAF(-X 成功、
                                          #   -x 440)/DF(-g 中继 + tcpdump 记录 DF)/IPv6 relay/
                                          #   通配回环/permission 508/486/端口 508/
@@ -154,6 +154,8 @@ bash script/lab/rstun-turn.sh --tls      # 只跑 TLS（自动 --features full �
 bash script/lab/rstun-turn.sh --dtls     # 只跑 DTLS（自动 --features full；s_client -dtls1_2 + uclient -S 中继）
 bash script/lab/rstun-turn.sh --only cert-reload  # 证书热载（SIGHUP + 30s 轮询 + 坏材料保留旧证书）
 bash script/lab/rstun-turn.sh --only cert-poll    # --tls-cert-poll（0 = 仅 SIGHUP / 2s 轮询 / 无监听拒绝启动）
+bash script/lab/rstun-turn.sh --only rfc5780-federation       # 两实例互指环（`--alt-peer` a↔b，四路 CHANGE-REQUEST + 对端停机 500）
+bash script/lab/rstun-turn.sh --only rfc5780-federation-ring  # 三实例环 a→b→c→a（127.0.0.3 回环别名不可用时 SKIP）
 bash script/lab/rstun-turn.sh --tls --dtls   # 两项都跑
 bash script/lab/rstun-turn.sh --only df      # DONT-FRAGMENT 单项（需要 tcpdump 才有线上证据，否则退化）
 bash script/lab/rstun-turn.sh --only ipv6relay  # IPv6 relay 单项（无 ::1 时 SKIP）
@@ -210,6 +212,8 @@ bash script/lab/rstun-turn.sh --only multi-instance-tcp         # TCP 控制连�
 bash script/lab/rstun-turn.sh --only multi-instance-tcp-relay   # RFC 6062 出站 + 被动，两实例端口段不重叠
 bash script/lab/rstun-turn.sh --only multi-instance-tls         # turns: 经 TCP LB（需要 full 构建）
 bash script/lab/rstun-turn.sh --only multi-instance-dtls        # DTLS 经 sticky UDP LB（需要 full 构建）
+bash script/lab/rstun-turn.sh --only rfc5780-federation         # RFC 5780 联邦两实例互指环（--alt-peer a↔b，四路 CHANGE-REQUEST + 对端停机 500）
+bash script/lab/rstun-turn.sh --only rfc5780-federation-ring    # RFC 5780 联邦三实例环 a→b→c→a（127.0.0.3 回环别名不可用时 SKIP）
 ```
 
 ## 浏览器验收（`turns:`，人工）

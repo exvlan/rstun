@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# script/ci/check-docs.sh —— 文档与实现漂移检查（README + docs/book + contrib/README）
+# script/ci/check-docs.sh —— 文档与实现漂移检查（README + docs/book + docs/*.md + contrib/README）
 #
-# 检查四件事，任一失败 → exit 1（扫描 `docs/book/src/**/*.md`、仓库根 `*.md` 与
-# `contrib/README.md`）：
+# 检查四件事，任一失败 → exit 1（扫描 `docs/book/src/**/*.md`、仓库根 `*.md`、
+# `docs/{interop-matrix,browser-acceptance,perf}.md` 与 `contrib/README.md`）：
 #   1. help 片段：`docs/**/*.md` 里标了 `<!-- check-docs: help=main|server -->` 的 fenced block
 #      必须与真实二进制 `rstun --help` / `rstun server --help` **逐 token 一致**
 #      （逐 token 而不是逐行：clap 按终端宽度折行，行边界随 COLUMNS 变，token 序列不变）；
@@ -11,7 +11,8 @@
 #      走 `ALLOW_NON_RSTUN` 白名单，新增白名单必须写明理由）；
 #   3. 指标名：文档里出现的 `rstun_*` 必须由真实 `/metrics` 输出（启动实例时带 `--turn`，
 #      否则 TURN 指标族不出现）；只在 `turns:`/DTLS 部署里出现的证书指标走
-#      `CONDITIONAL_METRICS`（本检查器的实例不带 secure 监听，门禁由单测覆盖）；
+#      `CONDITIONAL_METRICS`（本检查器的实例不带 secure 监听，门禁由单测覆盖）；非指标
+#      标识符（CI job 名、JSON 字段）走 `ALLOW_NON_METRIC_IDENTIFIERS` 白名单并写理由；
 #   4. 链接：文档之间的相对链接与 `#锚点` 必须可达（README → docs 的摘要是由它守住的）。
 #
 # 用法：
@@ -188,29 +189,40 @@ ALLOW_NON_RSTUN = {
     "--certificate-identity-regexp": "cosign 的反例说明（spec 记录「禁用正则拼转义」的教训；docs/book/src/verify.md 未使用）",
     "--certificate-oidc-issuer": "cosign verify-blob/verify 的 OIDC issuer 约束（docs/book/src/verify.md）",
     "--check": "cargo fmt --all -- --check",
+    "--concurrency": "script/lab/rstun-load.sh --concurrency N（TCP 并发数；docs/perf.md）",
     "--depth": "cargo tree",
     "--dry-run": "cargo publish --dry-run（发版预检）/ kubectl apply --dry-run=client（contrib/README.md）",
     "--dtls": "script/lab/rstun-turn.sh --dtls",
+    "--duration": "script/lab/rstun-load.sh --duration N（压测时长；docs/perf.md）",
     "--features": "cargo build/install",
     "--format": "cargo tree --format '{p}' / docker inspect --format / docker compose config --format json（contrib/README.md）",
     "--format-version": "cargo metadata --format-version",
     "--from-literal": "kubectl create secret generic --from-literal（contrib/README.md 的 Secret 示例）",
+    "--fuzz-seconds": "script/lab/rstun-interop.sh fuzz --fuzz-seconds N（fuzz 时长；docs/interop-matrix.md）",
     "--home-dir": "useradd --home-dir（contrib/README.md 的 systemd 安装步骤）",
     "--ignore-certificate-errors-spki-list": "Chrome（docs/browser-acceptance.md 的证书信任步骤）",
+    "--item": "script/lab/rstun-interop.sh --item <items>（互操作单项选择；docs/interop-matrix.md）",
+    "--list": "script/lab/rstun-interop.sh --list（列项；docs/interop-matrix.md、script/lab/README.md）",
+    "--lt-cred-mech": "coturn turnserver --lt-cred-mech（docs/interop-matrix.md §14 的对照说明）",
+    "--mode": "script/lab/rstun-load.sh --mode udp|tcp（压测模式；docs/perf.md）",
     "--name": "docker run --name",
+    "--no-build": "script/lab/rstun-load.sh / rstun-turn.sh --no-build（复用已有二进制；docs/perf.md）",
     "--no-default-features": "cargo build/test（lean）",
     "--network": "docker run --network host",
     "--now": "systemctl enable --now（contrib/README.md）",
     "--path": "cargo install --path",
     "--password-stdin": "docker login --password-stdin（docs/book/src/verify.md 的 ghcr 登录）",
+    "--port": "script/lab/rstun-*.sh --port N（端口基准；docs/interop-matrix.md、script/lab/README.md）",
     "--prerelease": "gh release create/edit（预发布标记；release.yml 与 CHANGELOG 的发布说明）",
     "--platform": "docker build --platform",
+    "--rate": "script/lab/rstun-load.sh --rate N（目标速率；docs/perf.md）",
     "--ref": "gh workflow run --ref <tag>（发布演练/补发 crate、release-prep 从 tag 树构建）",
     "--release": "cargo build --release",
     "--rm": "docker run --rm",
     "--set": "helm install/template --set（contrib/README.md 的 Helm 示例）",
     "--shell": "useradd --shell（contrib/README.md 的 systemd 安装步骤）",
     "--source-port": "script/lab/rstun-turn-{lb,tcp-lb}.py（多实例 lab fake LB 的上游源端口池）",
+    "--sources": "script/lab/rstun-load.sh --sources N（多源数；docs/perf.md）",
     "--strict": "helm lint --strict（contrib/README.md 的 Helm 校验说明）",
     "--system": "useradd --system（contrib/README.md 的 systemd 安装步骤）",
     "--tls": "script/lab/rstun-turn.sh --tls",
@@ -242,12 +254,26 @@ CONDITIONAL_METRICS = {
     "rstun_turn_tls_cert_expires_seconds",
 }
 
+# 文档里出现、但不是 Prometheus 指标名的 `rstun_*` 标识符（CI job 名、JSON 字段等）。
+# 与指标名同样逐条写理由、不做通配，避免误伤真实指标名漂移。
+ALLOW_NON_METRIC_IDENTIFIERS = {
+    "rstun_matrix": "历史文档中记录的 CI 作业名（仅 docs/interop-matrix.md §8；当前仓库已无对应 workflow，非 /metrics 指标）",
+    "rstun_version": "rstun-load.sh JSON 输出字段（非 /metrics 指标；docs/perf.md）",
+}
+
 # ---- 文档文件清单 ----------------------------------------------------------
 # 扫描范围：文档站 + 仓库根的用户可见 markdown（README / SECURITY / CONTRIBUTING）
+# + `docs/{interop-matrix,browser-acceptance,perf}.md`（用户可见 GitHub 文档，已从 README/book 引用）
 # + `contrib/README.md`（部署清单说明也面向用户，flag/链接同样会骗人）。
 # 仓库根的 `SECURITY.md` 里写着 `--check-fingerprint` 这类 flag，漂移了同样会骗用户。
 md_files = sorted(DOC_SRC.rglob("*.md"))
 md_files += [p for p in sorted(ROOT.glob("*.md")) if p.is_file()]
+for docs_name in ("interop-matrix.md", "browser-acceptance.md", "perf.md"):
+    docs_path = ROOT / "docs" / docs_name
+    if docs_path.is_file():
+        md_files.append(docs_path)
+    else:
+        fail(f"docs/{docs_name} 不存在 —— 它在 check-docs.sh 的扫描范围内（用户可见文档）")
 contrib_readme = ROOT / "contrib/README.md"
 if contrib_readme.is_file():
     md_files.append(contrib_readme)
@@ -333,7 +359,7 @@ for path in md_files:
             "（若是 cargo/docker/脚本的参数，请加进 check-docs.sh 的 ALLOW_NON_RSTUN 并写理由）"
         )
     for name in sorted(set(re.findall(r"\brstun_[a-z][a-z0-9_]*[a-z0-9]\b", text))):
-        if name in metric_names or name in CONDITIONAL_METRICS:
+        if name in metric_names or name in CONDITIONAL_METRICS or name in ALLOW_NON_METRIC_IDENTIFIERS:
             continue
         fail(f"{rel(path)}: 提到了指标 `{name}`，但 `--turn` 实例的 /metrics 里没有")
 

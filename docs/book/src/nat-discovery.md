@@ -178,6 +178,13 @@ rstun server \
   `--cluster-peer` 地址解析，因此集群联邦要求每个成员的 `--cluster-peer` IP 与其
   `--listen` IP 相同（例如上面 `10.254.66.5` 同时用于两者）。
 
+Lab 验收（真实 socket + 真实集群握手，非 mock）：
+
+```bash
+bash script/lab/rstun-turn.sh --only rfc5780-federation        # 两实例互指环（127.0.0.1/127.0.0.2，四路 CHANGE-REQUEST + 对端停机 500）
+bash script/lab/rstun-turn.sh --only rfc5780-federation-ring   # 三实例环 a→b→c→a（127.0.0.3 回环别名不可用时 SKIP）
+```
+
 ### Kubernetes / Docker Compose 示例
 
 除 Helm chart 外，`contrib/` 还提供可直接抄用的二进制联邦示例：
