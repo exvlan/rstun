@@ -47,3 +47,9 @@ ls: 无法访问 '/tmp/opencode/rstun-turn': 没有那个文件或目录
 ls: 无法访问 '/tmp/opencode/rstun-lean-lto': 没有那个文件或目录
 ls: 无法访问 '/tmp/opencode/rstun-full-lto': 没有那个文件或目录
 ```
+
+## 远端 CI（提交 `d1000d0`）
+
+- CI run `50584902750`（https://github.com/exvlan/rstun/actions/runs/50584902750）：success。
+- Schedule guard run `50584902757`：success。
+- 本次仅改 workflow 文案，未命中 `docs.yml` paths（未触发 Docs，符合契约）。
