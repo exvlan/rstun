@@ -1,0 +1,10 @@
+{"file": ".trellis/tasks/12-20-rfc8489-auth-compliance/prd.md", "reason": "本任务需求、约束与验收标准"}
+{"file": ".trellis/tasks/12-20-rfc8489-auth-compliance/design.md", "reason": "nonce cookie/绑定、单完整性属性、bid-down 与检查顺序技术设计"}
+{"file": ".trellis/tasks/12-20-rfc8489-auth-compliance/implement.md", "reason": "实施顺序、改动点与验证命令"}
+{"file": ".trellis/spec/backend/auth.md", "reason": "现有鉴权契约/拒绝码/测试要求（需同步新语义）"}
+{"file": ".trellis/spec/backend/protocol-errors.md", "reason": "错误码顺序与 400/401/438 契约"}
+{"file": ".trellis/spec/backend/abuse-guard.md", "reason": "反射估算/签名预留与 challenge_len 一致性"}
+{"file": ".trellis/spec/backend/ops.md", "reason": "CLI/env 与运维契约（确认无新 flag/兼容说明）"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "质量门禁、测试稳定性与验证要求"}
+{"file": ".trellis/spec/backend/index.md", "reason": "后端规范索引与跨文档边界"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-stun-standard-gap-analysis/research/stun-standard-gap-analysis.md", "reason": "RFC 8489 鉴权缺口来源、优先级与候选摘要"}
