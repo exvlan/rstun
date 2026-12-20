@@ -29,7 +29,7 @@
 | 主题 | 规则 |
 | --- | --- |
 | 行为表唯一真源 | `docs/book/src/protocol.md`；README 只留 3–6 行摘要 + 链接。**禁止两处维护**（相同表格行 = 0）|
-| 文档站触发 | `docs.yml` 的 `paths` 必须含 `docs/book/**`、`README.md`、**`CHANGELOG.md`**（changelog 页 `{{#include}}`）、自身。**发版例外**：`release-prep` 的 release commit 由 `GITHUB_TOKEN` 推送，GitHub 不触发 push 类 workflow → `release-prep` 必须显式 `gh workflow run docs.yml --ref <branch>`；发布后验收核对 Pages 的 changelog/docker 页已显示新版本（2026-12-18 `26.410.109` 曾因漏刷停留在 `.108`）|
+| 文档站触发 | `docs.yml` 的 `paths` 必须含 `docs/book/**`、**`CHANGELOG.md`**（changelog 页 `{{#include}}`）、自身 `.github/workflows/docs.yml`。`README.md` **不要求**触发：`docs/book` 不 include README（仅外链 GitHub README 锚点），README 编辑不影响文档站构建。**发版例外**：`release-prep` 的 release commit 由 `GITHUB_TOKEN` 推送，GitHub 不触发 push 类 workflow → `release-prep` 必须显式 `gh workflow run docs.yml --ref <branch>`；发布后验收核对 Pages 的 changelog/docker 页已显示新版本（2026-12-18 `26.410.109` 曾因漏刷停留在 `.108`）|
 | Pages 权限 | 工作流级 `contents: read`；deploy 作业 `pages: write` + `id-token: write`；action 固定 SHA |
 | 包范围 | 只发 **lean** 的 brew/deb；full 走 Release `rstun-full-*` 与镜像（避免同版本两个包）|
 | deb 安装路径 | 二进制 `/usr/local/bin/rstun`（**有意选择**：不覆盖发行版包管理器；代价是 lintian E 级，已在 `contrib/README.md` 说明）|
@@ -48,7 +48,7 @@
 | 文档里 `--flag` 不存在 / help 片段与真实输出不一致 / 链接或锚点失效（含 `contrib/README.md`、`script/lab/README.md` 与 `docs/*.md`） | `check-docs.sh` exit 1 |
 | `check-examples.sh` 断言失败（如删 `Recreate`、改 `--alt-peer`、密钥进 compose command、重复 Deployment 名） | 一次收集全部失败并 exit 1，打印每条 `FAIL`；CI `examples` / preflight `examples` 步骤失败 |
 | 缺 `python3`/PyYAML/`docker compose` | `check-examples.sh` 明确报错并 exit 2（不静默 SKIP）；CI 负责先装 `python3-yaml` 并断言 `docker compose version` |
-| CI `examples` job 或 release-preflight `docs`/`helm`/`examples` 任一非 success | CI/preflight 失败（preflight Summary 判定 FAIL） |
+| CI `examples` job 或 release-preflight `docs`/`helm`/`examples`/`workflows` 任一非 success | CI/preflight 失败（preflight Summary 判定 FAIL） |
 | 发版 commit 由 `GITHUB_TOKEN` 推送，push 事件不触发 `docs.yml` | `release-prep` 显式 dispatch `docs.yml`；发布后核对 Pages changelog/docker 版本 |
 | 行为表**删一整行** | `check-docs.sh` **不报**（已知限制；真值由冻结测试 + 三套 lab 锁实现）。不得用行数断言替代 |
 | 散文里的默认值写错（不在 help 块内） | 无自动守卫（人工核对；当前已逐项核对正确）|

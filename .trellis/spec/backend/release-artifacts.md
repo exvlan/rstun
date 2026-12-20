@@ -56,7 +56,7 @@
 | 包可见性 | 新包默认 private：有凭证可拉、匿名 401 | 「我这边能 pull」误判 |
 | 动态链接 | linux 目标为 static-pie（musl）| 依赖宿主 glibc 版本 |
 | full 构建的 C 工具链 | Linux musl 目标必须装 `musl-tools` 且设 `CC_<triple>=musl-gcc`（full 的 `ring` 含 C 代码）| `cc-rs: failed to find <triple>-musl-gcc`，构建 exit 101 |
-| 发版前预检 | **发布前必须 `release-preflight.yml` 全绿**（pins / tests+clippy+fmt / interop all / TURN lean+full（含 frozen）/ SBOM / deb / brew 渲染 / `cargo publish --dry-run`）；只读、无 secret | 发版当天才发现打包或协议回归 |
+| 发版前预检 | **发布前必须 `release-preflight.yml` 全绿**（pins / tests+clippy+fmt / 静态门禁 docs+helm+examples+workflows / interop all / TURN lean+full（含 frozen）/ SBOM / deb / brew 渲染 / `cargo publish --dry-run`）；只读、无 secret | 发版当天才发现打包或协议回归 |
 | 发布后验收 | **发布后必须 `post-release-verify.yml` 全绿**（tap 同步之后）：资产命名与数量（13 核心 / 签名版 17）、四平台 zip 架构、`--version` 含 `<version>` 且 `+sha6` == tag 指向提交、两个 deb 的 Version/Architecture、tap formula 类体 + 3 个 sha256、镜像 amd64+arm64 manifest、**3 个 bundle 的身份 + `SHA256SUMS` 覆盖的 13 个哈希 + 镜像 digest 签名**；只读，`packages: read` 只为私有 ghcr 登录（验签不需要 `id-token`）| 「流水线绿了但用户下载到坏资产」 |
 | 资产数量 | 13 个核心资产（8 zip + 2 SBOM + `rstun.rb` + 2 deb）恒存在；`sign=true`（默认）时再加 **`SHA256SUMS` + 3 个 `.bundle` = 17**，`sign=false` 时 13。断言按 `sign` 分支写，不写死一个数 | 下游脚本按固定数量断言 → 发版后红；或少了 bundle 还宣布「已签名」|
 | 签名对象与覆盖 | 签 `SHA256SUMS` + 两份 SBOM（各一个 bundle）；`SHA256SUMS` 覆盖 **13 个核心资产的裸文件名哈希**（按文件名排序）。不逐个签二进制：签名数从 10 降到 1，字节由清单绑定 | 逐个签 → 验证成本高；只签二进制不签清单 → 「哪个文件属于这次发布」不可证 |
@@ -85,7 +85,7 @@
 ### 3.1 发版流程（自动路径 + 逃生口）
 
 ```
-release-preflight（只读：pins / tests / clippy / fmt / interop / TURN lean+full / SBOM / deb / brew / publish dry-run）
+release-preflight（只读：pins / tests / clippy / fmt / 静态门禁 docs+helm+examples+workflows / interop / TURN lean+full / SBOM / deb / brew / publish dry-run）
         ↓ 全绿
 release-prep（dry_run=true 先看 diff；dry_run=false：bump + CHANGELOG 收口 + 6 处钉死点 + commit + push + tag + dispatch release.yml + dispatch docs.yml）
         ↓

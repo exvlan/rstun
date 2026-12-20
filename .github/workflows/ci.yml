@@ -5,13 +5,14 @@ name: CI
 #   smoke      native 二进制起服务，真发 20 字节 Binding Request（UDP + TCP）
 #   smoke-ipv6 单独验 `--listen-v6`（v6-only 绑定，可与 v4 同端口共存）
 #
-# 另有六条与平台无关的必需作业：
+# 另有七条与平台无关的必需作业：
 #   deny        供应链（cargo-deny：licenses / bans / sources；advisories 由 cargo audit 覆盖）
 #   docs        文档漂移（`script/ci/check-docs.sh` 比对 help 片段/参数名/指标名/链接）+ mdbook 构建
 #   version-pins 版本号 6 处钉死点（README/docker.md/k8s/compose/helm×2）必须等于 Cargo.toml
 #   packaging   crate 打包预检（`cargo package --list` 排除项 + `cargo publish --dry-run`）
 #   helm        chart 模板期护栏（`script/ci/check-helm.sh`：lint + 正例不变量 + 负例 + IPv6 字面量）
 #   examples    contrib K8s/Compose 示例校验（`script/ci/check-examples.sh`：PyYAML + docker compose config）
+#   workflows   workflow 固定点（`script/ci/check-workflows.sh`：action SHA / mdbook / setup-helm / rust toolchain）
 #
 # 构建有两种 feature 组合，test 作业两种都跑：
 #   lean  `--no-default-features`  默认发布形态（STUN + TURN UDP/TCP + REST + 带宽）
@@ -260,6 +261,27 @@ jobs:
 
       - name: Contrib examples (check-examples)
         run: bash script/ci/check-examples.sh
+
+  # workflow 固定点门禁：action 必须钉 40 位 SHA，mdbook / setup-helm / rust toolchain
+  # 在多处 workflow 间必须一致（`script/ci/check-workflows.sh`）。
+  # 必需作业：漂移会让 CI 拉未固定的 action，或两处 workflow 用不同版本的构建工具。
+  workflows:
+    name: workflow pins (actions SHA + tool pins)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Ensure python3-yaml
+        run: |
+          set -euo pipefail
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-yaml
+          fi
+          python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
+
+      - name: Workflow pins (check-workflows)
+        run: bash script/ci/check-workflows.sh
 
   # 打包预检：把「发版时才发现 crate 包坏了」提前到每次 PR。
   #   `cargo package --list` 断言排除项（fuzz/ 独立 workspace、tests/ 含一次性密钥夹具、

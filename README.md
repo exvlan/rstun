@@ -114,8 +114,9 @@ cargo install rstun --features full       # crates.io（完整版）
 ### 发版：preflight → release-prep → release → post-release-verify
 
 发版前先跑一次**只读预检**（Actions → **Release preflight** → Run workflow，`version` 填同一个号）：
-版本钉死点 → 单测 + clippy + fmt（lean/full）→ 42 项互操作 → TURN lean + full（含 `frozen` 字节冻结）
-→ SBOM → deb → brew 渲染 → `cargo publish --dry-run`；任何一段没绿就先修，别发。
+版本钉死点 → 单测 + clippy + fmt（lean/full）→ 静态门禁（文档漂移 / Helm chart / contrib 示例 /
+workflow 固定点）→ 42 项互操作 → TURN lean + full（含 `frozen` 字节冻结）→ SBOM → deb → brew 渲染 →
+`cargo publish --dry-run`；任何一段没绿就先修，别发。
 
 预检全绿后用 **Release prep**（Actions → Release prep）一次性做完机械动作：bump `Cargo.toml` + 刷新
 `Cargo.lock` → `## Unreleased` 收口 → 6 处版本钉死点 → 自检 → commit + push → tag `rstun-v<version>` →

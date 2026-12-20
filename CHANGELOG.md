@@ -5,6 +5,27 @@
 
 ## Unreleased
 
+### 第五轮 workflow 固定点门禁与预检/docs 契约同步
+
+- **新增 workflow 固定点门禁**：`script/ci/check-workflows.sh` 校验全部
+  `.github/workflows/*.{yml,yaml}` 可解析为 mapping、job 级/step 级 `uses:` 必须钉 40 位小写
+  SHA（本地 `./` 放行）、`ci.yml`/`docs.yml` 的 mdbook `version`/`sha256` 固定点一致、
+  `azure/setup-helm` 在 `ci.yml`/`release-preflight.yml` 的 SHA 与 `with.version` 一致、
+  所有 `setup-rust-toolchain` 步骤的 `with.toolchain` 等于 `rust-toolchain.toml` 的 `channel`
+  （仅 `qa-scheduled.yml` 的 `fuzz` job 允许 `nightly`）；缺 PyYAML exit 2、断言失败汇总 exit 1。
+  `ci.yml` 新增独立必需 `workflows` 作业（ubuntu-24.04，准备 PyYAML 后运行）；顶部静态门禁
+  作业说明由「六条」更新为「七条」。
+- **release-preflight 静态门禁纳入 workflow 固定点**：段 2b 新增只读 `workflows` 步骤
+  （`continue-on-error: true`，自备 PyYAML），Summary env / PASS-FAIL verdict / 表格均纳入
+  `WORKFLOWS`（与 `docs`/`helm`/`examples` 一起判定）。
+- **发版预检描述同步**：`README.md` 与 `.trellis/spec/backend/release-artifacts.md` 的预检
+  链路补上静态门禁（文档漂移 / Helm chart / contrib 示例 / workflow 固定点）；同步
+  `.trellis/spec/backend/quality-gates.md`（§5.6 门禁契约、Signatures、错误矩阵、断言点数）。
+- **修正 `docs.yml` 触发契约**：`.trellis/spec/backend/distribution.md` 不再要求
+  `docs.yml` 的 `paths` 包含 `README.md`（`docs/book` 不 include README，仅外链 GitHub README
+  锚点，README 编辑不影响文档站构建）；保留 `docs/book/**`、`CHANGELOG.md`、`docs.yml` 自身
+  及发版显式 dispatch 例外。不改 `docs.yml`。
+
 ### 第四轮 lab README 门禁与 lab 脚本 help/auth 修正
 
 - **check-docs 纳入 lab README**：`script/ci/check-docs.sh` 扫描范围加入
