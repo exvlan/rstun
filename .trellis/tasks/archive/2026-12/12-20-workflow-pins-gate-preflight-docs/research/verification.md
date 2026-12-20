@@ -85,3 +85,13 @@ $ git diff --check
   新增 1 个可执行文件 `script/ci/check-workflows.sh`。
 - 未改 `src/**`、`contrib/helm/**`、`Cargo.toml`/`Cargo.lock`、6 处版本钉死点、`docs.yml`、
   `rust-toolchain.toml`；未执行预检/预演/发布动作。
+
+## 远端 CI（提交 `224ac81`）
+
+- CI run `50574389885`（https://github.com/exvlan/rstun/actions/runs/50574389885）：success；
+  新增 `workflow pins (actions SHA + tool pins)` job success，`docs`、`contrib examples`、
+  `helm chart`、`version pins`、`test` 矩阵、`packaging`、`deny` 等全部 success。
+- Docs run `50574390017`（https://github.com/exvlan/rstun/actions/runs/50574390017）：success。
+- Schedule guard run `50574389925`：success。
+- 注：`release-preflight.yml` 的新 `workflows` 步骤未在本次推送运行（preflight 为手动只读 dispatch）；
+  其 YAML 解析与 Summary WORKFLOWS 接线已本地/冷复核验证，待下次只读 preflight 实跑。
