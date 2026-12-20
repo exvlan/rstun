@@ -39,7 +39,8 @@ FAILED=()
 SERVER_PID=""
 
 usage() {
-  sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+  # The doc block is the comment header above `set -uo pipefail`.
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
 }
 
 while [[ $# -gt 0 ]]; do

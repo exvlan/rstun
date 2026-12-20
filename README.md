@@ -71,7 +71,7 @@ Release 的 `rstun-full-*` 或镜像）：
 默认关闭的三件事：鉴权、限速族、TURN —— 都不改变默认路径的响应字节
 （`protocol::tests::plain_response_bytes_are_frozen` 锁住）。文档与实现是否漂移由
 `bash script/ci/check-docs.sh` 检查（help 片段逐 token 比对、参数名/指标名存在性、README→docs 链接可达；
-扫描范围含 `docs/book/src/**`、仓库根 `*.md`、`contrib/README.md` 与 `docs/{interop-matrix,browser-acceptance,perf}.md`）。
+扫描范围含 `docs/book/src/**`、仓库根 `*.md`、`contrib/README.md`、`script/lab/README.md` 与 `docs/{interop-matrix,browser-acceptance,perf}.md`）。
 
 ## 构建与运行
 

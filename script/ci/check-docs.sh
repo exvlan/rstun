@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# script/ci/check-docs.sh —— 文档与实现漂移检查（README + docs/book + docs/*.md + contrib/README）
+# script/ci/check-docs.sh —— 文档与实现漂移检查（README + docs/book + docs/*.md + contrib/README + script/lab/README）
 #
 # 检查四件事，任一失败 → exit 1（扫描 `docs/book/src/**/*.md`、仓库根 `*.md`、
-# `docs/{interop-matrix,browser-acceptance,perf}.md` 与 `contrib/README.md`）：
+# `docs/{interop-matrix,browser-acceptance,perf}.md`、`contrib/README.md` 与 `script/lab/README.md`）：
 #   1. help 片段：`docs/**/*.md` 里标了 `<!-- check-docs: help=main|server -->` 的 fenced block
 #      必须与真实二进制 `rstun --help` / `rstun server --help` **逐 token 一致**
 #      （逐 token 而不是逐行：clap 按终端宽度折行，行边界随 COLUMNS 变，token 序列不变）；
@@ -202,27 +202,37 @@ ALLOW_NON_RSTUN = {
     "--home-dir": "useradd --home-dir（contrib/README.md 的 systemd 安装步骤）",
     "--ignore-certificate-errors-spki-list": "Chrome（docs/browser-acceptance.md 的证书信任步骤）",
     "--item": "script/lab/rstun-interop.sh --item <items>（互操作单项选择；docs/interop-matrix.md）",
+    "--json": "script/lab/rstun-load.sh --json（机器可读输出；script/lab/README.md）",
+    "--keep": "script/lab/rstun-{interop,abuse,load,turn,chaos}.sh --keep（保留临时工程与日志；script/lab/README.md）",
     "--list": "script/lab/rstun-interop.sh --list（列项；docs/interop-matrix.md、script/lab/README.md）",
     "--lt-cred-mech": "coturn turnserver --lt-cred-mech（docs/interop-matrix.md §14 的对照说明）",
     "--mode": "script/lab/rstun-load.sh --mode udp|tcp（压测模式；docs/perf.md）",
+    "--mtu": "script/lab/rstun-chaos.sh --mtu N（临时降 lo MTU 强制分片；script/lab/README.md）",
     "--name": "docker run --name",
     "--no-build": "script/lab/rstun-load.sh / rstun-turn.sh --no-build（复用已有二进制；docs/perf.md）",
     "--no-default-features": "cargo build/test（lean）",
     "--network": "docker run --network host",
     "--now": "systemctl enable --now（contrib/README.md）",
+    "--out": "script/lab/rstun-load.sh --out FILE（另存 JSON；script/lab/README.md）",
     "--path": "cargo install --path",
     "--password-stdin": "docker login --password-stdin（docs/book/src/verify.md 的 ghcr 登录）",
+    "--peer-down": "script/lab/rstun-turn-probe.py --peer-down（断言对端停机后回 500；script/lab/README.md）",
     "--port": "script/lab/rstun-*.sh --port N（端口基准；docs/interop-matrix.md、script/lab/README.md）",
     "--prerelease": "gh release create/edit（预发布标记；release.yml 与 CHANGELOG 的发布说明）",
     "--platform": "docker build --platform",
+    "--profile": "script/lab/rstun-load.sh --profile release|debug（被测二进制；script/lab/README.md）",
     "--rate": "script/lab/rstun-load.sh --rate N（目标速率；docs/perf.md）",
     "--ref": "gh workflow run --ref <tag>（发布演练/补发 crate、release-prep 从 tag 树构建）",
     "--release": "cargo build --release",
     "--rm": "docker run --rm",
+    "--server-arg": "script/lab/rstun-load.sh --server-arg ARG（追加服务端参数；script/lab/README.md）",
+    "--server-b": "script/lab/rstun-turn-probe.py --server-b（多成员联邦探针的 B 成员地址；script/lab/README.md）",
+    "--server-c": "script/lab/rstun-turn-probe.py --server-c（多成员联邦探针的 C 成员地址；script/lab/README.md）",
     "--set": "helm install/template --set（contrib/README.md 的 Helm 示例）",
     "--shell": "useradd --shell（contrib/README.md 的 systemd 安装步骤）",
     "--source-port": "script/lab/rstun-turn-{lb,tcp-lb}.py（多实例 lab fake LB 的上游源端口池）",
     "--sources": "script/lab/rstun-load.sh --sources N（多源数；docs/perf.md）",
+    "--sticky": "script/lab/rstun-turn-lb.py --sticky（按客户端固定后端；script/lab/README.md）",
     "--strict": "helm lint --strict（contrib/README.md 的 Helm 校验说明）",
     "--system": "useradd --system（contrib/README.md 的 systemd 安装步骤）",
     "--tls": "script/lab/rstun-turn.sh --tls",
@@ -264,7 +274,8 @@ ALLOW_NON_METRIC_IDENTIFIERS = {
 # ---- 文档文件清单 ----------------------------------------------------------
 # 扫描范围：文档站 + 仓库根的用户可见 markdown（README / SECURITY / CONTRIBUTING）
 # + `docs/{interop-matrix,browser-acceptance,perf}.md`（用户可见 GitHub 文档，已从 README/book 引用）
-# + `contrib/README.md`（部署清单说明也面向用户，flag/链接同样会骗人）。
+# + `contrib/README.md`（部署清单说明也面向用户，flag/链接同样会骗人）
+# + `script/lab/README.md`（lab 夹具用法说明同样面向用户）。
 # 仓库根的 `SECURITY.md` 里写着 `--check-fingerprint` 这类 flag，漂移了同样会骗用户。
 md_files = sorted(DOC_SRC.rglob("*.md"))
 md_files += [p for p in sorted(ROOT.glob("*.md")) if p.is_file()]
@@ -282,6 +293,16 @@ else:
     has_contrib_readme = False
     fail(
         "contrib/README.md 不存在 —— 它在 check-docs.sh 的扫描范围内（部署清单说明），"
+        "不能静默跳过"
+    )
+lab_readme = ROOT / "script/lab/README.md"
+if lab_readme.is_file():
+    md_files.append(lab_readme)
+    has_lab_readme = True
+else:
+    has_lab_readme = False
+    fail(
+        "script/lab/README.md 不存在 —— 它在 check-docs.sh 的扫描范围内（lab 夹具用法说明），"
         "不能静默跳过"
     )
 md_files = [p for p in md_files if p.is_file()]
@@ -433,7 +454,8 @@ for path in md_files:
             fail(f"{rel(path)}: {{{{#include {inc}}}}} 指向的文件不存在")
 
 contrib_note = "含 contrib/README.md" if has_contrib_readme else "不含 contrib/README.md（缺失）"
-print(f"check-docs: 扫描 {len(md_files)} 个 markdown（{contrib_note}）、"
+lab_note = "含 script/lab/README.md" if has_lab_readme else "不含 script/lab/README.md（缺失）"
+print(f"check-docs: 扫描 {len(md_files)} 个 markdown（{contrib_note}、{lab_note}）、"
       f"{help_blocks} 个 help 片段、{len(defined_flags)} 个 flag、{len(metric_names)} 个指标")
 if failures:
     print(f"\n✗ {len(failures)} 处漂移：", file=sys.stderr)

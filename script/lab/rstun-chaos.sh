@@ -10,7 +10,7 @@
 #
 # 用法：
 #   bash script/lab/rstun-chaos.sh                # 全部 6 例
-#   bash script/lab/rstun-chaos.sh --list         # 列用例名 + 说明
+#   bash script/lab/rstun-chaos.sh --list         # 列用例名（--help 看说明）
 #   bash script/lab/rstun-chaos.sh --only loss    # 只跑一例
 #   bash script/lab/rstun-chaos.sh --mtu 1500     # C3 额外把 lo MTU 降到 1500 以强制分片
 #   bash script/lab/rstun-chaos.sh --no-build     # 复用 target/release/rstun
@@ -65,7 +65,8 @@ MTU_SAVED=""
 ALL_CASES=(loss reorder mtu half-frame half-open turn-loss)
 
 usage() {
-  sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+  # The doc block is the comment header above `set -uo pipefail`.
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
 }
 
 while [[ $# -gt 0 ]]; do

@@ -15,7 +15,7 @@
 #   bash script/lab/rstun-interop.sh coturn
 #   bash script/lab/rstun-interop.sh stun-types
 #   bash script/lab/rstun-interop.sh rfc5769
-#   bash script/lab/rstun-interop.sh --item auth
+#   bash script/lab/rstun-interop.sh auth
 #   bash script/lab/rstun-interop.sh fuzz --fuzz-seconds 600
 #   bash script/lab/rstun-interop.sh ci
 #   bash script/lab/rstun-interop.sh all     # probe + pion + webrtc-stun + coturn + stun-types + rfc5769 + auth
@@ -62,7 +62,8 @@ ALL_ITEMS=(probe pion webrtc-stun coturn stun-types rfc5769 auth)
 FULL_ITEMS=("${ALL_ITEMS[@]}" fuzz ci)
 
 usage() {
-  sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+  # The doc block is the comment header above `set -uo pipefail`.
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
 }
 
 list_items() {
@@ -551,7 +552,7 @@ while [[ $# -gt 0 ]]; do
     --item=*) IFS=',' read -r -a parts <<<"${1#*=}"; ITEMS+=("${parts[@]}") ;;
     all) ITEMS+=("${ALL_ITEMS[@]}") ;;
     full) ITEMS+=("${FULL_ITEMS[@]}") ;;
-    probe|pion|webrtc-stun|coturn|stun-types|rfc5769|fuzz|ci) ITEMS+=("$1") ;;
+    probe|pion|webrtc-stun|coturn|stun-types|rfc5769|auth|fuzz|ci) ITEMS+=("$1") ;;
     *) echo "未知参数: $1（--list 看可用项）" >&2; exit 2 ;;
   esac
   shift

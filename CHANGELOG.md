@@ -5,6 +5,26 @@
 
 ## Unreleased
 
+### 第四轮 lab README 门禁与 lab 脚本 help/auth 修正
+
+- **check-docs 纳入 lab README**：`script/ci/check-docs.sh` 扫描范围加入
+  `script/lab/README.md`（缺失时显式 fail），扫描 markdown 总数为 23；lab 文档中的
+  多实例通配写法改为具体 flag（`--cluster-listen` / `--cluster-peer`），并为 lab 文档里的
+  非 rstun flag（`--json`、`--keep`、`--mtu`、`--out`、`--peer-down`、`--profile`、
+  `--server-arg`、`--server-b`、`--server-c`、`--sticky`）补 `ALLOW_NON_RSTUN` 理由；
+  同步 `README.md` 与 `.trellis/spec/backend/distribution.md`。
+- **interop 支持裸 `auth`**：`script/lab/rstun-interop.sh` 顶层支持裸 `auth`（`--item auth`
+  仍可用，未知项仍 exit 2）；`script/lab/README.md` 与 `docs/interop-matrix.md`、
+  脚本头部用法示例统一为裸 `auth`。
+- **lab 脚本 `--help`/`--list` 一致性**：`rstun-abuse.sh`、`rstun-interop.sh`、
+  `rstun-load.sh`、`rstun-chaos.sh` 的 `usage()` 改为与 `rstun-turn.sh` 相同的动态 awk
+  头部注释读取（`rstun-abuse.sh --help` 不再泄漏 `set -uo pipefail`）；
+  `rstun-chaos.sh` 的 `--list` 注释改为「列用例名（`--help` 看说明）」、
+  与只输出用例名的实际行为一致。
+- **TURN 文档去重**：`docs/book/src/turn.md` 合并重复的「成员必须服务**同一组端口**」
+  表述，保留 `--cluster-peer` 完全一致、三个 listen 端口逐项一致、`IP/netns` 区分与
+  端口不一致拒绝启动的全部约束语义。
+
 ### 发布前文档措辞与 lab/check-docs 小修
 
 - **去发布时点措辞**：`contrib/README.md`、`docs/book/src/nat-discovery.md`、

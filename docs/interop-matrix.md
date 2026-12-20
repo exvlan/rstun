@@ -41,7 +41,7 @@ bash script/lab/rstun-interop.sh webrtc-stun     # Rust 第三方（webrtc-rs）
 bash script/lab/rstun-interop.sh coturn          # coturn 双向
 bash script/lab/rstun-interop.sh stun-types      # dev-dep 双向
 bash script/lab/rstun-interop.sh rfc5769         # RFC 5769 向量
-bash script/lab/rstun-interop.sh --item auth   # 长期凭据鉴权（401 → MESSAGE-INTEGRITY → 200）
+bash script/lab/rstun-interop.sh auth   # 长期凭据鉴权（401 → MESSAGE-INTEGRITY → 200）
 bash script/lab/rstun-interop.sh fuzz --fuzz-seconds 600
 bash script/lab/rstun-interop.sh ci              # 本地复现 CI 矩阵步骤
 bash script/lab/rstun-interop.sh all             # 除 fuzz/ci 外全部（含 auth）
@@ -359,7 +359,7 @@ bash script/lab/rstun-interop.sh webrtc-stun
 bash script/lab/rstun-interop.sh coturn
 bash script/lab/rstun-interop.sh stun-types
 bash script/lab/rstun-interop.sh rfc5769
-bash script/lab/rstun-interop.sh --item auth
+bash script/lab/rstun-interop.sh auth
 
 # 3) fuzz 10 分钟
 bash script/lab/rstun-interop.sh fuzz --fuzz-seconds 600
@@ -420,7 +420,7 @@ ok: 300 仍从入口 socket 回（重定向优先于 CHANGE-REQUEST）
 与「它能验服务端的响应」是两条独立断言。
 
 ```bash
-bash script/lab/rstun-interop.sh --item auth
+bash script/lab/rstun-interop.sh auth
 # rstun --listen 127.0.0.1:34792 --realm example.org --auth-secret interop-secret \
 #       --auth-file <(echo user:pass) --rate-limit
 ```
