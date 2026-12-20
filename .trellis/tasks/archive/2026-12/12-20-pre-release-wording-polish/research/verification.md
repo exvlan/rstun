@@ -79,3 +79,9 @@ $ git diff --check
   `script/ci/check-docs.sh`、`script/lab/{README.md,rstun-interop.sh,rstun-turn.sh}`。
 - 未改 `src/**`、`contrib/helm/**`、`Cargo.toml`/`Cargo.lock`、6 处版本钉死点取值、`.github/**`；
   未执行预检/预演/正式发布动作。
+
+## 远端 CI（提交 `f5df811`）
+
+- CI run `50572116147`（https://github.com/exvlan/rstun/actions/runs/50572116147）：success；
+  `docs`、`contrib examples`、`helm chart`、`version pins`、`test` 矩阵、`packaging`、`deny` 等全部 success。
+- Docs run `50572116190`（https://github.com/exvlan/rstun/actions/runs/50572116190）：success。
