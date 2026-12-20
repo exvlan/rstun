@@ -77,8 +77,10 @@ TURN 复用同一套长期凭据，另有 `--rest-secret`（见 [TURN](turn.md)�
 
 **对既有能力的影响**
 
-- **ICE**：开鉴权后，无凭据的 ICE 连通性检查会收到 401（与 coturn 一致）。需要匿名 ICE 时
-  不要开鉴权 —— 这也是它默认关闭的原因。
+- **ICE**：开鉴权后，无凭据的 ICE 连通性检查会收到 401 —— 注意 **coturn 默认并不这样**：
+  coturn 需要额外开启 `--secure-stun` 才会对无凭据的 Binding 强制认证，默认匿名 Binding 仍回 200
+  （本服务是“配了凭据即对所有 Binding 强制认证”）。需要匿名 ICE 就不要开鉴权 —— 这也是它默认
+  关闭的原因。
 - **RFC 5780**：`CHANGE-REQUEST` / `RESPONSE-PORT` 与鉴权正交，带凭据即可正常使用；
   反射防护先于鉴权，所以小于门槛的重定向探针仍可能先被 400/静默丢弃。UDP 上
   `CHANGE-REQUEST` 落在无法换源的 socket 时按 RFC 5780 §6 回 `420` + `UNKNOWN-ATTRIBUTES`

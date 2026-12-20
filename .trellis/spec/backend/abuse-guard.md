@@ -17,8 +17,9 @@
 | 允许值 | `allowed = max(len_request × ratio, len_request + 48)`；默认 `ratio = 2.0` |
 | 最小请求 | `--reflect-min-request` 默认 `20`（STUN 帧最小长度；40 会误杀 28 字节真实探针）|
 | 管辖谓词 | `redirect_is_guarded(transport, message, local, context)`：**UDP** 且（有 `RESPONSE-PORT` 或（有 `CHANGE-REQUEST` 且 `context.changed_socket(local, request).is_some()`：该 socket 属于本地 `--alt-listen` plan 或启动校验通过的联邦 plan；无 plan/非 plan socket 的 CHANGE-REQUEST 走 420，不在防护域））|
-| 省略 SOFTWARE | 仅当 `redirect_is_guarded` 且 `len_request < 40`；普通 Binding、TCP、非 plan CHANGE-REQUEST（回 420）一律保留。集群联邦仅 UDP 参与 RFC 5780（联邦成员的 TCP Binding 不返回 5780 属性）|
-| 300 估算 | 严格模式 `max(300 + integrity_overhead(message), challenge_len())`；匿名 opt-in 模式未签名 300 实际长度；目标与源不同址族时按普通成功/挑战估算 |
+| 省略 SOFTWARE | 仅当 `redirect_is_guarded` 且 `len_request < 40`；普通 Binding、TCP、非 plan CHANGE-REQUEST（回 420）一律保留。集群联邦仅 UDP 参与 RFC 5780（联邦成员的 TCP Binding 不返回 5780 属性）。`--no-software-attribute` 开启时所有 STUN Binding 成功响应都省略（优先级更高），默认关闭时规则不变 |
+| 响应 FINGERPRINT | `--fingerprint` 开启时每个 `decide_guarded` STUN 决策响应末尾 +8B（`FINGERPRINT_ATTRIBUTE_LEN`）；反射估算的 success / `challenge_len` / 300（严格与匿名）与拒绝 400 的长度都必须加上它；超大 `PADDING` 的 builder 预留（MI + FINGERPRINT）与估算用同一路径；`500` 与 TURN 响应不计 |
+| 300 估算 | 严格模式 `max(300 + integrity_overhead(message), challenge_len())`（+ 响应指纹开销）；匿名 opt-in 模式未签名 300 实际长度（+ 响应指纹开销）；目标与源不同址族时按普通成功/挑战估算 |
 | 在途上限 | `--max-inflight` 默认**不限**；设置时 UDP 每 datagram `try_acquire` + spawn，未设置走串行（零额外 spawn）|
 | 判定顺序 | 名单（deny 优先）→ 在途 → 速率桶 |
 | 指标/统计 | `rate_limited_ip/port/global`、`inflight_dropped`、`denied`、`reflect_rejected`、`allowlisted` |
@@ -35,7 +36,17 @@
 | 24B 未知 comprehension-required | 24 | 56 | 2.33× | `420`，既有行为，不受防护管辖 |
 | 无 plan/非 plan 的 28B `CHANGE-REQUEST` | 28 | 56 | 2.00× | 固定 `420` + UNKNOWN-ATTRIBUTES(0x0003)，不受防护管辖 |
 
-> **不可兼得**：RFC 5780 与「放大 ≤1×」数学冲突。带 alt-listen 的固有下限已含 MAPPED-ADDRESS；
+> **`--fingerprint` 开启时的边界（+8 字节已进估算，`REFLECT_ALLOWANCE` 仍为 48，不得为数字好看改常数）**：
+>
+> | 场景 | 请求 | 响应 | `allowed` | 结果 |
+> | --- | --- | --- | --- | --- |
+> | alt-listen，28B 探针 | 28 | **76**（68+8） | 76 | 放行（压线） |
+> | alt-listen，40B 探针 | 40 | **96**（88+8） | 88 | 拒绝（回 48B 的 400+指纹） |
+> | 无 alt-listen，28B 探针 | 28 | **40**（32+8） | 76 | 放行 |
+> | 拒绝回包严格放大检查（40B 请求，ratio=1.1） | 40 | **48**（40+8） | `40×1.1=44` | 静默丢弃 |
+>
+> `--no-software-attribute` 开启时估算与实发同步少 `SOFTWARE`（如 alt 40B：88 → 68）。
+> 不可兼得：RFC 5780 与「放大 ≤1×」数学冲突。带 alt-listen 的固有下限已含 MAPPED-ADDRESS；
 > 靠「省略可选 SOFTWARE」压到这里，禁止为了让数字好看而删除 `XOR-MAPPED`/`MAPPED`/`ORIGIN`/`OTHER`。
 
 ## 4. Validation & Error Matrix
@@ -65,6 +76,9 @@
 5. `--max-inflight 1` + 300 包 → 应答显著少于 300 且 `inflight_dropped > 0`。
 6. 脚本反向验证：把 `allowed_response_len()` 改成恒 1 → 脚本必须 FAIL 且 exit 1；`--only <未知>` → exit 2。
 7. 300 估算：严格模式 signed 300 与 401 challenge 上界；匿名 opt-in 按未签名 300；同址族不匹配按普通成功估算。
+8. `--fingerprint` 估算与实发一致：alt 28B→76 通过、40B→96 拒绝且实际 400 为 48；严格 300/401 路径
+   同样 +8；`ratio=1.1` 下 48B 拒绝 400 被静默丢弃；`--no-software-attribute` 下 alt 40B 实发 68 与估算一致；
+   超大 `PADDING` 时 builder 预留与估算同步 clamp，响应可编码且末位为有效 FINGERPRINT。
 
 ## 7. Wrong vs Correct
 

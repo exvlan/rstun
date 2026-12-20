@@ -66,6 +66,10 @@ Options:
           also emit the legacy MAPPED-ADDRESS (0x0001) next to XOR-MAPPED-ADDRESS, for RFC 3489-era
           clients; off by default (response bytes stay unchanged)
 
+      --no-software-attribute
+          omit SOFTWARE from STUN Binding success responses (coturn --no-software-attribute); off by
+          default (response bytes stay unchanged). TURN responses still carry SOFTWARE
+
       --check-fingerprint
           validate FINGERPRINT (RFC 5389 §15.5) when a request carries one: it must be the last
           attribute and its CRC must match. Off by default, so a request without FINGERPRINT is
@@ -81,6 +85,12 @@ Options:
             broken fingerprint (still counted, see `ServerStats`)
           
           [default: answer]
+
+      --fingerprint
+          append FINGERPRINT (RFC 5389 §15.5) as the last attribute of STUN Binding responses
+          (success and error paths); off by default (response bytes stay unchanged). Independent of
+          --check-fingerprint, which validates requests. 500 Server Error and TURN responses are not
+          changed
 
       --alternate-server <ADDR>
           answer authenticated Binding requests with `300 Try Alternate` + ALTERNATE-SERVER (RFC
@@ -260,7 +270,14 @@ Options:
 - `rstun --version` 打印 `rstun <version>`（版本串规则见 [README · 构建与运行](https://github.com/exvlan/rstun/blob/main/README.md#构建与运行) 与 `RSTUN_BUILD_VERSION`）。
   `--version` 只在**二进制级**：`rstun server --version` 会报错（子命令不自带版本号，
   避免出现两个版本串；CI 与镜像自检一律用 `rstun --version`）。
+- 新开关列表：`--fingerprint`（`decide_guarded` 决策路径响应末位追加 `FINGERPRINT`，含
+  Binding 200/300/400/401/420/438 与反射 400，以及不支持方法时该 method 自己的 400；`500` 固定
+  40 字节不追加，TURN 响应不变）与 `--no-software-attribute`（省略 STUN Binding 成功响应的
+  `SOFTWARE`，TURN 成功响应仍带）；两者默认关闭，响应字节与旧版逐字节一致。
+  `--fingerprint` 的反射防护估算包含 +8 字节（见[抗滥用](rate-limit.md)）。
 - 新开关同样可用环境变量配置：`--alternate-allow-anonymous` ⇔
-  `RSTUN_ALTERNATE_ALLOW_ANONYMOUS`。`--alternate-server` 默认严格模式要求已配置任一鉴权方式
-  （长期 `--realm` + `--auth-secret` + 用户，或短期 `--auth-user`/`--auth-pass`），
-  匿名回退需显式 `--alternate-allow-anonymous`（见 [协议行为](protocol.md) 与 [鉴权](auth.md)）。
+  `RSTUN_ALTERNATE_ALLOW_ANONYMOUS`、`--fingerprint` ⇔ `RSTUN_FINGERPRINT`、
+  `--no-software-attribute` ⇔ `RSTUN_NO_SOFTWARE_ATTRIBUTE`。`--alternate-server` 默认严格模式
+  要求已配置任一鉴权方式（长期 `--realm` + `--auth-secret` + 用户，或短期
+  `--auth-user`/`--auth-pass`），匿名回退需显式 `--alternate-allow-anonymous`
+  （见 [协议行为](protocol.md) 与 [鉴权](auth.md)）。

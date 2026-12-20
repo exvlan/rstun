@@ -61,6 +61,16 @@ rstun server \
 - **`turns:`/DTLS 端口与证书**：TLS/DTLS 监听**不占** relay 端口段，也不与 `--listen` 共用端口
   （RFC 8656 允许独立端口；共用需 ALPN/嗅探，本实现不做）。防火墙要同时放行 TLS 的 **TCP** 与
   DTLS 的 **UDP**；常见失败是「只放了 TCP 5349，DTLS 握手超时」。
+- **`turns:`/DTLS 上的 STUN Binding 回退**：这两个监听只随 `--turn` + full 构建（`tls`/`dtls`）
+  + 长期凭据存在；其上收到的**非 TURN 帧**（如 Binding Request）按 STUN Binding 路径处理
+  （`decide_guarded`），因此同样受长期凭据约束：匿名 Binding 得 `401` 挑战（REALM/NONCE/
+  PASSWORD-ALGORITHMS），带长期凭据签名的 Binding 得 `200` + `XOR-MAPPED-ADDRESS` + 可验签的
+  `MESSAGE-INTEGRITY`。单测 `binding_over_tls_uses_the_stun_auth_path`（`tls` feature）与
+  `binding_over_dtls_uses_the_stun_auth_path`（`dtls` feature）用真实 TLS/DTLS 连接覆盖这条路径。
+  **边界**：本服务不提供独立的 STUN-over-TLS/DTLS listener、不支持 ALPN 嗅探、`--listen` 明文
+  端口不接受 TLS/DTLS；加密 STUN 仅作为 TURN 监听的附带回退存在（独立 listener/ALPN 仍为 P2/P3
+  定位项）。TURN 方法本身仍走 TURN 状态机，`--fingerprint` / `--no-software-attribute` 不改变
+  TURN 响应（TURN 成功响应仍带 `SOFTWARE`）。
   **证书热加载**：保持 `--tls-cert`/`--tls-key` 路径不变，在原地覆盖文件后
   `kill -HUP <pid>`（Linux/macOS）即可，**不用重启**；不想发信号或 Windows 上则依赖
   **文件轮询**（比对 `(mtime,len)`，最坏一个轮询间隔 + 一次握手生效）。轮询间隔用
@@ -238,7 +248,7 @@ bash script/lab/rstun-turn.sh --only rfc5780-federation-ring    # RFC 5780 联�
 |      | `rstun`                                                                                                                                                                                         | coturn                                        |
 | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | 定位 | 只做 STUN/TURN 的**最小服务**：Binding + **NAT 行为发现** + TURN 中继（`--turn`，强制长期凭据/REST） | 完整 STUN/TURN（中继）+ 鉴权 + 多租户 |
-| 协议 | RFC 5389 Binding + `SOFTWARE` + `MAPPED-ADDRESS`（可选）+ `UNKNOWN-ATTRIBUTES`/420 + `FINGERPRINT`/300/500（两个开关）+ 鉴权（短期/长期，默认关闭）；RFC 5780 的 `CHANGE-REQUEST` / `RESPONSE-ORIGIN` / `OTHER-ADDRESS` / `RESPONSE-PORT` / `PADDING`；RFC 8656 中继（UDP/TCP 客户端传输、`turns:` TLS、DTLS 1.2、REST 凭据、带宽配额）；RFC 6062 TCP allocation **双向**（`--turn-tcp-relay`：出站 `Connect` + 被动 `ConnectionAttempt`），无被动入站的 `-P` 丢包差异见下 | RFC 5389 / 5780 全量 / TURN（含 TCP allocation 双向、ACME 等） |
+| 协议 | RFC 5389 Binding + `SOFTWARE`（`--no-software-attribute` 可省，仅 STUN）+ `MAPPED-ADDRESS`（可选）+ `UNKNOWN-ATTRIBUTES`/420 + `FINGERPRINT`（`--check-fingerprint` 校验请求 / `--fingerprint` 输出响应）/300/500（开关）+ 鉴权（短期/长期，默认关闭）；RFC 5780 的 `CHANGE-REQUEST` / `RESPONSE-ORIGIN` / `OTHER-ADDRESS` / `RESPONSE-PORT` / `PADDING`；RFC 8656 中继（UDP/TCP 客户端传输、`turns:` TLS、DTLS 1.2、REST 凭据、带宽配额）；RFC 6062 TCP allocation **双向**（`--turn-tcp-relay`：出站 `Connect` + 被动 `ConnectionAttempt`），无被动入站的 `-P` 丢包差异见下 | RFC 5389 / 5780 全量 / TURN（含 TCP allocation 双向、ACME 等） |
 | 配置 | 纯命令行参数（无配置文件） | 上百行 `turnserver.conf`、数据库/鉴权后端 |
 | 鉴权 | 短期 / 长期凭据 + RFC 8489 SHA256、USERHASH；用户来自 `--auth-user` 或 `--auth-file`，**无数据库**；TURN 复用同一套长期凭据，或 `--rest-secret`（可并存，REST 优先）| 长期凭据 + 数据库/Redis/文件后端，TURN 也受保护；`use-auth-secret` 与静态用户**互斥** |
 | 依赖 | 纯 Rust，无 OpenSSL/libevent | 依赖 libevent/OpenSSL + 系统配置 |

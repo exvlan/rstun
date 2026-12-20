@@ -23,7 +23,7 @@
 **名额在排空结束后才释放**：一条连接（无论 200 还是 503）都占用名额至多 `HTTP_DRAIN_TIMEOUT`（200ms）；
 客户端读到响应即关时排空立刻 EOF、成本≈0。设很小的上限时，吞吐 ≈ `cap / 200ms`（默认 64 ≈ 290 次/秒）|
 | 绑定失败 | **启动失败（exit 1）**；只有运行期 listener panic/abort 才让 `/healthz` 变 503 |
-| env | 每个 flag 都有 `RSTUN_<FLAG>`；CLI 优先（按 `value_source`）；**空字符串视为未设置**；非法值启动失败并指明来源 |
+| env | 每个 flag 都有 `RSTUN_<FLAG>`；CLI 优先（按 `value_source`）；**空字符串视为未设置**；非法值启动失败并指明来源（含 `RSTUN_FINGERPRINT` / `RSTUN_NO_SOFTWARE_ATTRIBUTE`）|
 
 ## 3. Contracts
 
@@ -113,6 +113,8 @@ SIGTERM → 标记 draining（/healthz 503 draining）
    `< 1s`，避免定时器晚醒把「被夹住」误判成「忽略 deadline」）。
 4. `RSTUN_VERBOSE=1` 与 `--verbose` 的 DEBUG 行数一致（0 vs 1 对照）。
 5. `RSTUN_LISTEN` 生效且被 `--listen` 覆盖；空值视为未设置；非法值失败并指明来源。
+   响应开关映射：`RSTUN_FINGERPRINT` / `RSTUN_NO_SOFTWARE_ATTRIBUTE` 的 `1|true|yes|on` 生效、
+   falsy 视为未给、CLI 优先。
 6. drain：在途完成、超时仍 exit 0、二次 SIGTERM 立即退出、sweeper 不拖慢退出。
 7. 不配 `--health-listen`：与旧二进制逐字节一致（≥3 组）。
 8. 清单：`docker compose config`、`helm lint`、k8s YAML 解析。

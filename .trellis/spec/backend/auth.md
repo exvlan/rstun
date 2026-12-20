@@ -88,6 +88,11 @@
 10. MI 后属性：伪造 `USERNAME`/`REALM`/`NONCE`/`PASSWORD-ALGORITHM` 在 MI 之后无效；
     缺有效前缀返回 400 而非 401 重试循环；合法前缀 + MI 后垃圾仍 200 并签名；
     RFC 8489 双完整性（MI + MI-SHA256）继续校验通过。
+11. Binding over TLS/DTLS：TLS/DTLS 监听只随 `--turn` + full 构建 + 长期凭据存在；其上非 TURN 帧
+    走 `decide_guarded` 的 Binding 鉴权路径。真实 TLS（`tokio-rustls`）与 DTLS（`webrtc-dtls`，
+    一次性 ECDSA P-256 夹具）连接测试覆盖：匿名 → 401（REALM/NONCE/PASSWORD-ALGORITHMS），
+    长期凭据签名 → 200 + `XOR-MAPPED-ADDRESS` + 可验签 MI。不提供独立 STUN-over-TLS/DTLS
+    listener/ALPN（定位项）。
 
 ## 7. Wrong vs Correct
 

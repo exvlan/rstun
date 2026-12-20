@@ -1087,8 +1087,10 @@ const ENV_FLAGS: &[(&str, EnvKind)] = &[
     ("alt_peer", EnvKind::Value),
     ("tcp", EnvKind::Switch),
     ("mapped_address", EnvKind::Switch),
+    ("no_software_attribute", EnvKind::Switch),
     ("check_fingerprint", EnvKind::Switch),
     ("fingerprint_action", EnvKind::Value),
+    ("fingerprint", EnvKind::Switch),
     ("alternate_server", EnvKind::List),
     ("alternate_allow_anonymous", EnvKind::Switch),
     ("verbose", EnvKind::Switch),
@@ -1259,8 +1261,10 @@ fn overlay(args: &mut Args, from_env: &mut Args, matches: &ArgMatches) {
         alt_port,
         tcp,
         mapped_address,
+        no_software_attribute,
         check_fingerprint,
         fingerprint_action,
+        fingerprint,
         alternate_server,
         alternate_allow_anonymous,
         verbose,
@@ -1546,6 +1550,47 @@ mod tests {
         );
         assert!(applied.expect("env must parse").is_empty());
         assert!(args.alternate_allow_anonymous);
+    }
+
+    #[test]
+    fn response_fingerprint_and_software_switches_are_mapped_from_the_environment() {
+        let (args, applied) = with_env(
+            &[],
+            &[
+                ("RSTUN_FINGERPRINT", "1"),
+                ("RSTUN_NO_SOFTWARE_ATTRIBUTE", "true"),
+            ],
+        );
+        assert_eq!(
+            applied.expect("env must parse"),
+            vec!["RSTUN_NO_SOFTWARE_ATTRIBUTE", "RSTUN_FINGERPRINT"]
+        );
+        assert!(args.fingerprint);
+        assert!(args.no_software_attribute);
+
+        // The CLI flag wins over the environment variable.
+        let (args, applied) = with_env(
+            &["--fingerprint", "--no-software-attribute"],
+            &[
+                ("RSTUN_FINGERPRINT", "0"),
+                ("RSTUN_NO_SOFTWARE_ATTRIBUTE", "0"),
+            ],
+        );
+        assert!(applied.expect("env must parse").is_empty());
+        assert!(args.fingerprint);
+        assert!(args.no_software_attribute);
+
+        // Falsy values mean "not given".
+        let (args, applied) = with_env(
+            &[],
+            &[
+                ("RSTUN_FINGERPRINT", "off"),
+                ("RSTUN_NO_SOFTWARE_ATTRIBUTE", "0"),
+            ],
+        );
+        assert!(applied.expect("env must parse").is_empty());
+        assert!(!args.fingerprint);
+        assert!(!args.no_software_attribute);
     }
 
     #[test]

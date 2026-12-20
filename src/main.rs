@@ -210,6 +210,12 @@ struct Args {
     #[arg(long)]
     mapped_address: bool,
 
+    /// omit SOFTWARE from STUN Binding success responses (coturn
+    /// --no-software-attribute); off by default (response bytes stay
+    /// unchanged). TURN responses still carry SOFTWARE
+    #[arg(long)]
+    no_software_attribute: bool,
+
     /// validate FINGERPRINT (RFC 5389 §15.5) when a request carries one: it must
     /// be the last attribute and its CRC must match. Off by default, so a request
     /// without FINGERPRINT is answered exactly as before
@@ -220,6 +226,13 @@ struct Args {
     /// default), `drop` = no response. `drop` needs --check-fingerprint
     #[arg(long, value_name = "ACTION", value_enum, default_value = "answer")]
     fingerprint_action: FingerprintAction,
+
+    /// append FINGERPRINT (RFC 5389 §15.5) as the last attribute of STUN
+    /// Binding responses (success and error paths); off by default (response
+    /// bytes stay unchanged). Independent of --check-fingerprint, which
+    /// validates requests. 500 Server Error and TURN responses are not changed
+    #[arg(long)]
+    fingerprint: bool,
 
     /// answer authenticated Binding requests with `300 Try Alternate` +
     /// ALTERNATE-SERVER (RFC 5389 §15.6 / §15.11, RFC 8489 §14.8) after
@@ -785,6 +798,12 @@ struct ServerContext {
     udp: Vec<(SocketAddr, Arc<UdpSocket>)>,
     /// `--mapped-address`: also emit the pre-XOR `MAPPED-ADDRESS`.
     mapped_address: bool,
+    /// `--no-software-attribute`: omit `SOFTWARE` from STUN Binding success
+    /// responses (TURN responses keep their own `SOFTWARE`).
+    hide_software: bool,
+    /// `--fingerprint`: append `FINGERPRINT` as the last attribute of STUN
+    /// Binding responses (`decide_guarded` finalize). Off = byte-frozen default.
+    respond_fingerprint: bool,
     /// Abuse guard; `None` unless at least one `--rate-limit`-family flag was
     /// given, so the default path allocates nothing and checks nothing.
     admission: Option<Arc<limit::Admission>>,
@@ -1909,6 +1928,8 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         federation: OnceLock::new(),
         udp: udp.clone(),
         mapped_address: args.mapped_address,
+        hide_software: args.no_software_attribute,
+        respond_fingerprint: args.fingerprint,
         admission: admission.clone(),
         fingerprint,
         alternate_server,
@@ -2139,6 +2160,14 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         tracing::info!(
             ?action,
             "rstun: FINGERPRINT validation enabled (--check-fingerprint)"
+        );
+    }
+    if args.fingerprint {
+        tracing::info!("rstun: response FINGERPRINT enabled (--fingerprint)");
+    }
+    if args.no_software_attribute {
+        tracing::info!(
+            "rstun: SOFTWARE omitted from STUN Binding responses (--no-software-attribute)"
         );
     }
     if let Some(server) = alternate_server {
@@ -2406,6 +2435,9 @@ fn answer_software<'a>(
     context: &ServerContext,
     software: &'a str,
 ) -> &'a str {
+    if context.hide_software {
+        return "";
+    }
     let guard_on = context
         .admission
         .as_ref()
@@ -2445,6 +2477,46 @@ fn seal_answer(bytes: Vec<u8>, identity: Option<&auth::Identity>) -> Vec<u8> {
     match identity {
         Some(identity) => auth::seal(bytes, identity),
         None => bytes,
+    }
+}
+
+/// `--fingerprint`: append a `FINGERPRINT` as the last attribute of a STUN
+/// Binding response (after `SOFTWARE`/`PADDING`/`MESSAGE-INTEGRITY`).
+///
+/// Off by default, so this is a no-op on the byte-frozen default path. Only
+/// `decide_guarded` outputs pass through here: `500 Server Error` (built below
+/// `decide`) and TURN responses keep their fixed shapes.
+fn finalize_stun_response(bytes: Vec<u8>, context: &ServerContext) -> Vec<u8> {
+    if context.respond_fingerprint {
+        protocol::append_fingerprint(bytes)
+    } else {
+        bytes
+    }
+}
+
+/// How many bytes `--fingerprint` adds to every response the guard estimates.
+fn response_fingerprint_overhead(context: &ServerContext) -> usize {
+    if context.respond_fingerprint {
+        protocol::FINGERPRINT_ATTRIBUTE_LEN
+    } else {
+        0
+    }
+}
+
+/// Apply the response `FINGERPRINT` policy to one `decide`/guard decision.
+/// `Ignore` and the TURN `Bind`/`BoundRemote` variants are left untouched.
+fn finalize_decision(decision: Decision, context: &ServerContext) -> Decision {
+    if !context.respond_fingerprint {
+        return decision;
+    }
+    match decision {
+        Decision::Respond(bytes) => Decision::Respond(finalize_stun_response(bytes, context)),
+        Decision::RespondFrom { from, to, bytes } => Decision::RespondFrom {
+            from,
+            to,
+            bytes: finalize_stun_response(bytes, context),
+        },
+        other => other,
     }
 }
 
@@ -2680,21 +2752,35 @@ fn decide(
         "rstun: binding request"
     );
 
-    let bytes = protocol::binding_success_response(&protocol::SuccessResponse {
-        transaction_id: &message.transaction_id,
-        peer,
-        software: answer_software(
-            datagram.len(),
-            &message,
-            local,
-            transport,
-            context,
-            software,
-        ),
-        addresses,
-        mapped_address: has_mapped_address(context, addresses),
-        padding,
-    });
+    let bytes = protocol::binding_success_response_reserved(
+        &protocol::SuccessResponse {
+            transaction_id: &message.transaction_id,
+            peer,
+            software: answer_software(
+                datagram.len(),
+                &message,
+                local,
+                transport,
+                context,
+                software,
+            ),
+            addresses,
+            mapped_address: has_mapped_address(context, addresses),
+            padding,
+        },
+        // Leave room for the attributes appended after `PADDING` (RFC 5780
+        // §7.6 keeps it last): `auth::seal` inserts the integrity attribute(s)
+        // before it and `--fingerprint` appends `FINGERPRINT` after it. Without
+        // this reserve a near-maximum `PADDING` would leave no bytes for the
+        // fingerprint (and could overflow `seal`'s 16-bit length).
+        identity.as_ref().map_or(0, |identity| {
+            identity
+                .keys
+                .iter()
+                .map(|(algorithm, _)| algorithm.attribute_size())
+                .sum::<usize>()
+        }) + response_fingerprint_overhead(context),
+    );
     // RFC 5389 §10.2.2 / RFC 8489 §9.2.4: *every* answer to an authenticated
     // request (200 / 420 / 400) carries the integrity attribute(s) the request
     // used. Added *after* the frozen default shape, so an unauthenticated
@@ -2779,31 +2865,35 @@ fn decide_guarded(
         .admission
         .as_ref()
         .and_then(|admission| admission.policy().reflect);
-    if context.fingerprint.is_none() && reflect.is_none() && context.auth.is_none() {
-        return decide(datagram, peer, local, transport, context, software);
-    }
-    let message = protocol::parse(datagram)?;
-    if let Some(action) = context.fingerprint
-        && let Some(decision) = fingerprint_guard(datagram, &message, action, transport, stats)
-    {
-        return Ok(decision);
-    }
-    if let Some(admission) = &context.admission
-        && let Some(policy) = reflect
-    {
-        let inbound = Inbound {
-            datagram,
-            peer,
-            local,
-            transport,
-            context,
-            software,
-        };
-        if let Some(decision) = reflect_guard(&inbound, &message, admission, policy, stats) {
-            return Ok(decision);
+    let decision = if context.fingerprint.is_none() && reflect.is_none() && context.auth.is_none() {
+        decide(datagram, peer, local, transport, context, software)?
+    } else {
+        let message = protocol::parse(datagram)?;
+        if let Some(action) = context.fingerprint
+            && let Some(decision) = fingerprint_guard(datagram, &message, action, transport, stats)
+        {
+            decision
+        } else if let Some(admission) = &context.admission
+            && let Some(policy) = reflect
+        {
+            let inbound = Inbound {
+                datagram,
+                peer,
+                local,
+                transport,
+                context,
+                software,
+            };
+            if let Some(decision) = reflect_guard(&inbound, &message, admission, policy, stats) {
+                decision
+            } else {
+                decide(datagram, peer, local, transport, context, software)?
+            }
+        } else {
+            decide(datagram, peer, local, transport, context, software)?
         }
-    }
-    decide(datagram, peer, local, transport, context, software)
+    };
+    Ok(finalize_decision(decision, context))
 }
 
 /// Validate `FINGERPRINT` when `--check-fingerprint` is on (RFC 5389 §15.5).
@@ -2952,29 +3042,34 @@ fn reflect_guard(
         inbound.transport,
         context,
     );
-    let success = protocol::binding_success_response(&protocol::SuccessResponse {
-        transaction_id: &message.transaction_id,
-        peer: inbound.peer,
-        software: answer_software(
-            inbound.datagram.len(),
-            message,
-            inbound.local,
-            inbound.transport,
-            context,
-            inbound.software,
-        ),
-        addresses,
-        mapped_address: has_mapped_address(context, addresses),
-        padding,
-    })
+    let integrity_reserve = if context.auth.is_some() {
+        auth::integrity_overhead(message)
+    } else {
+        0
+    };
+    let success = protocol::binding_success_response_reserved(
+        &protocol::SuccessResponse {
+            transaction_id: &message.transaction_id,
+            peer: inbound.peer,
+            software: answer_software(
+                inbound.datagram.len(),
+                message,
+                inbound.local,
+                inbound.transport,
+                context,
+                inbound.software,
+            ),
+            addresses,
+            mapped_address: has_mapped_address(context, addresses),
+            padding,
+        },
+        integrity_reserve + response_fingerprint_overhead(context),
+    )
     .len()
-        + if context.auth.is_some() {
-            auth::integrity_overhead(message)
-        } else {
-            0
-        };
+        + integrity_reserve
+        + response_fingerprint_overhead(context);
     let success_estimate = match &context.auth {
-        Some(auth) => success.max(auth.challenge_len()),
+        Some(auth) => success.max(auth.challenge_len() + response_fingerprint_overhead(context)),
         None => success,
     };
     let estimated = match context.alternate_server {
@@ -2984,6 +3079,7 @@ fn reflect_guard(
                 // never signed, so this is the exact answer size.
                 protocol::alternate_server_response(&message.transaction_id, BINDING_METHOD, server)
                     .len()
+                    + response_fingerprint_overhead(context)
             } else {
                 // Strict mode: authenticated requests get the signed 300, an
                 // unauthenticated one gets the 401 challenge. Take the upper
@@ -2994,8 +3090,11 @@ fn reflect_guard(
                     server,
                 )
                 .len()
-                    + auth::integrity_overhead(message);
-                let challenge = context.auth.as_ref().map_or(0, auth::Auth::challenge_len);
+                    + auth::integrity_overhead(message)
+                    + response_fingerprint_overhead(context);
+                let challenge = context.auth.as_ref().map_or(0, |auth| {
+                    auth.challenge_len() + response_fingerprint_overhead(context)
+                });
                 signed.max(challenge)
             }
         }
@@ -3035,7 +3134,11 @@ fn reflection_refusal(
         protocol::ERROR_BAD_REQUEST,
         "Bad Request",
     );
-    if bad_request.len() as f64 <= inbound.datagram.len() as f64 * policy.ratio {
+    // `--fingerprint` appends 8 bytes to the sent 400 too, so the refusal must
+    // be measured on the finalized size — otherwise enabling it would turn a
+    // borderline refusal into an amplifier.
+    let answer_len = bad_request.len() + response_fingerprint_overhead(inbound.context);
+    if answer_len as f64 <= inbound.datagram.len() as f64 * policy.ratio {
         Decision::Respond(bad_request)
     } else {
         Decision::Ignore("reflection guard: too small to answer without amplifying")
@@ -5156,6 +5259,8 @@ mod tests {
             plan: None,
             udp: vec![(address, socket.clone())],
             mapped_address: false,
+            hide_software: false,
+            respond_fingerprint: false,
             admission: None,
             fingerprint: None,
             alternate_server: None,
@@ -5202,6 +5307,8 @@ mod tests {
             })
             .collect(),
             mapped_address: false,
+            hide_software: false,
+            respond_fingerprint: false,
             auth: None,
         }
     }
@@ -5251,6 +5358,8 @@ mod tests {
                 plan: Some(plan),
                 udp: sockets.clone(),
                 mapped_address: false,
+                hide_software: false,
+                respond_fingerprint: false,
                 admission: None,
                 fingerprint: None,
                 alternate_server: None,
@@ -5373,6 +5482,8 @@ mod tests {
             plan: None,
             udp: Vec::new(),
             mapped_address: false,
+            hide_software: false,
+            respond_fingerprint: false,
             admission: None,
             fingerprint: None,
             alternate_server: None,
@@ -5691,6 +5802,8 @@ mod tests {
             plan: Some(plan),
             udp: bound.udp.clone(),
             mapped_address: false,
+            hide_software: false,
+            respond_fingerprint: false,
             admission: None,
             fingerprint: None,
             alternate_server: None,
@@ -6776,6 +6889,8 @@ mod tests {
                 plan: None,
                 udp: Vec::new(),
                 mapped_address,
+                hide_software: false,
+                respond_fingerprint: false,
                 admission: None,
                 fingerprint: None,
                 alternate_server: None,
@@ -7219,6 +7334,8 @@ mod tests {
             )),
             udp: Vec::new(),
             mapped_address: false,
+            hide_software: false,
+            respond_fingerprint: false,
             admission: Some(limit::Admission::new(policy).expect("policy must build")),
             fingerprint: None,
             alternate_server: None,
@@ -7802,6 +7919,8 @@ mod tests {
             plan: None,
             udp: vec![(address, socket.clone())],
             mapped_address: false,
+            hide_software: false,
+            respond_fingerprint: false,
             admission: Some(admission.clone()),
             fingerprint: None,
             alternate_server: None,
@@ -7877,6 +7996,8 @@ mod tests {
             plan: None,
             udp: vec![(address, socket.clone())],
             mapped_address: false,
+            hide_software: false,
+            respond_fingerprint: false,
             admission: Some(admission.clone()),
             fingerprint: None,
             alternate_server: None,
@@ -7936,6 +8057,8 @@ mod tests {
             plan: None,
             udp: vec![(address, socket.clone())],
             mapped_address: false,
+            hide_software: false,
+            respond_fingerprint: false,
             admission: Some(
                 limit::Admission::new(limit::Policy {
                     deny: vec!["127.0.0.1/32".parse().unwrap()],
@@ -8000,6 +8123,39 @@ mod tests {
         bytes.extend_from_slice(&4_u16.to_be_bytes());
         bytes.extend_from_slice(&value.to_be_bytes());
         bytes
+    }
+
+    /// Assert the response ends with a valid, independently recomputable
+    /// `FINGERPRINT` (`--fingerprint`) and has no attribute after it.
+    fn assert_response_fingerprint(response: &[u8]) {
+        assert_eq!(
+            protocol::check_fingerprint(response),
+            protocol::FingerprintVerdict::Valid
+        );
+        let message = protocol::parse(response).expect("response must parse");
+        let types: Vec<u16> = protocol::attributes(message.body)
+            .map(|attribute| attribute.attr_type)
+            .collect();
+        assert_eq!(
+            types.last(),
+            Some(&protocol::ATTR_FINGERPRINT),
+            "FINGERPRINT must be the last attribute"
+        );
+        let declared = usize::from(u16::from_be_bytes([response[2], response[3]]));
+        assert_eq!(declared, response.len() - HEADER_LEN);
+        let prefix = &response[..response.len() - protocol::FINGERPRINT_ATTRIBUTE_LEN];
+        let value = u32::from_be_bytes(response[response.len() - 4..].try_into().unwrap());
+        assert_eq!(
+            value,
+            crate::crc32::crc32(prefix) ^ protocol::FINGERPRINT_XOR
+        );
+    }
+
+    fn with_response_fingerprint(context: ServerContext) -> ServerContext {
+        ServerContext {
+            respond_fingerprint: true,
+            ..context
+        }
     }
 
     /// Append one zero-valued attribute *after* an existing FINGERPRINT.
@@ -8156,6 +8312,774 @@ mod tests {
             }
             other => panic!("expected a 400, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn response_fingerprint_is_off_by_default_and_appended_when_enabled() {
+        let request = binding_request([0xc1; 12]);
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+
+        let default_response = success_bytes(guarded(
+            &request,
+            &peer.to_string(),
+            &local.to_string(),
+            Transport::Udp,
+            &ServerContext::default(),
+        ));
+        assert!(
+            !attribute_types(&default_response).contains(&protocol::ATTR_FINGERPRINT),
+            "the default response must not carry FINGERPRINT"
+        );
+
+        let context = with_response_fingerprint(ServerContext::default());
+        let response = success_bytes(guarded(
+            &request,
+            &peer.to_string(),
+            &local.to_string(),
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(
+            response,
+            protocol::append_fingerprint(default_response.clone())
+        );
+        assert_eq!(response.len(), default_response.len() + 8);
+        assert_response_fingerprint(&response);
+        assert_binding_success(&response, [0xc1; 12], peer);
+    }
+
+    #[test]
+    fn response_fingerprint_is_last_on_success_error_and_redirect_paths() {
+        let request = binding_request([0xc2; 12]);
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let peer_text = peer.to_string();
+        let local_text = local.to_string();
+        let fingerprint_only = || with_response_fingerprint(ServerContext::default());
+
+        // 200 success.
+        let response = success_bytes(guarded(
+            &request,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &fingerprint_only(),
+        ));
+        assert_binding_success(&response, [0xc2; 12], peer);
+        assert_response_fingerprint(&response);
+
+        // 420 unknown comprehension-required attribute.
+        let unknown = request_with_attribute([0xc3; 12], 0x0033, &[]);
+        let response = success_bytes(guarded(
+            &unknown,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &fingerprint_only(),
+        ));
+        assert_eq!(error_details(&response).0, 420);
+        assert_response_fingerprint(&response);
+
+        // 400 Bad Request (PADDING + RESPONSE-PORT, RFC 5780 §6).
+        let combo = request_with_attributes(
+            [0xc4; 12],
+            &[
+                (protocol::ATTR_RESPONSE_PORT, &23480_u16.to_be_bytes()),
+                (protocol::ATTR_PADDING, &[0_u8; 4]),
+            ],
+        );
+        let response = success_bytes(guarded(
+            &combo,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &fingerprint_only(),
+        ));
+        assert_eq!(error_details(&response).0, 400);
+        assert_response_fingerprint(&response);
+
+        // 401 challenge (long-term credentials, no integrity attribute).
+        let auth_context = with_response_fingerprint(with_auth(long_term_auth(false)));
+        let response = success_bytes(guarded(
+            &request,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &auth_context,
+        ));
+        assert_eq!(error_details(&response).0, 401);
+        let types = attribute_types(&response);
+        for expected in [
+            protocol::ATTR_REALM,
+            protocol::ATTR_NONCE,
+            auth::ATTR_PASSWORD_ALGORITHMS,
+        ] {
+            assert!(
+                types.contains(&expected),
+                "the 401 must still carry 0x{expected:04x}"
+            );
+        }
+        assert_response_fingerprint(&response);
+
+        // 300 Try Alternate (anonymous opt-in keeps it unsigned).
+        let anonymous = ServerContext {
+            alternate_server: Some("192.0.2.9:3478".parse().unwrap()),
+            alternate_allow_anonymous: true,
+            respond_fingerprint: true,
+            ..ServerContext::default()
+        };
+        let response = success_bytes(guarded(
+            &request,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &anonymous,
+        ));
+        assert_eq!(error_details(&response).0, 300);
+        assert_response_fingerprint(&response);
+    }
+
+    #[test]
+    fn response_fingerprint_on_438_stale_nonce_is_last() {
+        let auth = long_term_auth(false);
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        // A nonce issued two hours ago has already expired (default lifetime 1h).
+        let stale_nonce =
+            auth.issue_nonce(peer.ip(), SystemTime::now() - Duration::from_secs(7200));
+        let context = ServerContext {
+            auth: Some(auth),
+            respond_fingerprint: true,
+            ..ServerContext::default()
+        };
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let signed = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, stale_nonce.as_bytes()),
+            ],
+            &identity,
+        );
+        let response = success_bytes(guarded(
+            &signed,
+            &peer.to_string(),
+            &local.to_string(),
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(error_details(&response).0, 438);
+        assert!(attribute_types(&response).contains(&protocol::ATTR_NONCE));
+        assert_response_fingerprint(&response);
+    }
+
+    #[test]
+    fn response_fingerprint_coexists_with_message_integrity_and_padding() {
+        let auth = long_term_auth(false);
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let nonce = auth.issue_nonce(peer.ip(), SystemTime::now());
+        let context = ServerContext {
+            auth: Some(auth),
+            respond_fingerprint: true,
+            ..ServerContext::default()
+        };
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        // PADDING must be before MESSAGE-INTEGRITY in a request (attributes
+        // after MI are ignored); append_integrity puts MI at the very end.
+        let frame = request_with_attributes(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (protocol::ATTR_PADDING, &[0_u8; 8]),
+            ],
+        );
+        let signed = auth::append_integrity(frame, &identity.keys[0].1);
+        let response = success_bytes(guarded(
+            &signed,
+            &peer.to_string(),
+            &local.to_string(),
+            Transport::Udp,
+            &context,
+        ));
+        assert_binding_success(&response, TEST_TRANSACTION, peer);
+        let types = attribute_types(&response);
+        assert!(types.contains(&protocol::ATTR_MESSAGE_INTEGRITY));
+        assert_eq!(
+            &types[types.len() - 2..],
+            &[protocol::ATTR_PADDING, protocol::ATTR_FINGERPRINT],
+            "MI goes before PADDING and FINGERPRINT stays last"
+        );
+        assert!(auth::verify_integrity(
+            &response,
+            &identity.keys[0].1,
+            auth::KeyAlgorithm::Md5
+        ));
+        assert_response_fingerprint(&response);
+    }
+
+    #[test]
+    fn response_fingerprint_on_signed_300_keeps_integrity_verifiable() {
+        let auth = long_term_auth(false);
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let nonce = auth.issue_nonce(peer.ip(), SystemTime::now());
+        let context = ServerContext {
+            auth: Some(auth),
+            alternate_server: Some("192.0.2.9:3478".parse().unwrap()),
+            respond_fingerprint: true,
+            ..ServerContext::default()
+        };
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let signed = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+            ],
+            &identity,
+        );
+        let response = success_bytes(guarded(
+            &signed,
+            &peer.to_string(),
+            &local.to_string(),
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(error_details(&response).0, 300);
+        assert!(attribute_types(&response).contains(&protocol::ATTR_MESSAGE_INTEGRITY));
+        assert!(auth::verify_integrity(
+            &response,
+            &identity.keys[0].1,
+            auth::KeyAlgorithm::Md5
+        ));
+        assert_response_fingerprint(&response);
+    }
+
+    #[test]
+    fn response_fingerprint_combines_with_check_fingerprint() {
+        let context = ServerContext {
+            fingerprint: Some(FingerprintAction::Answer),
+            respond_fingerprint: true,
+            ..ServerContext::default()
+        };
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let peer_text = peer.to_string();
+        let local_text = local.to_string();
+
+        // A valid request FINGERPRINT is accepted and the answer gets its own.
+        let valid = request_with_fingerprint([0xc5; 12], &[]);
+        let response = success_bytes(guarded(
+            &valid,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &context,
+        ));
+        assert_binding_success(&response, [0xc5; 12], peer);
+        assert_response_fingerprint(&response);
+
+        // A bad request FINGERPRINT still gets 400, also finalized.
+        let mut mismatch = valid.clone();
+        let last = mismatch.len() - 1;
+        mismatch[last] ^= 0xff;
+        let response = success_bytes(guarded(
+            &mismatch,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(error_details(&response).0, 400);
+        assert_response_fingerprint(&response);
+    }
+
+    #[test]
+    fn reflection_estimate_includes_the_response_fingerprint() {
+        // 28-byte alt-listen probe: 68 bytes + 8 fingerprint = 76, exactly
+        // allowed(28) = max(56, 76) = 76 -> still answered.
+        let context = with_response_fingerprint(alt_listen_context(reflect_policy(
+            limit::DEFAULT_REFLECT_MIN_REQUEST,
+            limit::DEFAULT_REFLECT_RATIO,
+        )));
+        let small = minimal_response_port_request(TEST_TRANSACTION, 23480);
+        let bytes = success_bytes(guarded(
+            &small,
+            "198.51.100.9:5000",
+            "127.0.0.1:3478",
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(bytes.len(), 76);
+        assert_eq!(
+            attribute_types(&bytes),
+            vec![
+                protocol::ATTR_XOR_MAPPED_ADDRESS,
+                protocol::ATTR_MAPPED_ADDRESS,
+                protocol::ATTR_RESPONSE_ORIGIN,
+                protocol::ATTR_OTHER_ADDRESS,
+                protocol::ATTR_FINGERPRINT
+            ]
+        );
+        assert_response_fingerprint(&bytes);
+        assert_eq!(admission_of(&context).counters().reflect_rejected, 0);
+
+        // 40-byte probe: 88 + 8 = 96 > allowed(40) = 88 -> refused. The 400
+        // itself is 40 + 8 = 48 bytes and still clears the strict ratio.
+        let context = with_response_fingerprint(alt_listen_context(reflect_policy(
+            limit::DEFAULT_REFLECT_MIN_REQUEST,
+            limit::DEFAULT_REFLECT_RATIO,
+        )));
+        let big = forty_byte_response_port_request(TEST_TRANSACTION, 23480);
+        match guarded(
+            &big,
+            "198.51.100.9:5000",
+            "127.0.0.1:3478",
+            Transport::Udp,
+            &context,
+        ) {
+            Decision::Respond(bytes) => {
+                assert_eq!(error_details(&bytes).0, 400);
+                assert_eq!(bytes.len(), 48);
+                assert_response_fingerprint(&bytes);
+            }
+            other => panic!("expected a 400 refusal, got {other:?}"),
+        }
+        assert_eq!(admission_of(&context).counters().reflect_rejected, 1);
+
+        // The refusal's own amplification check is measured after the +8:
+        // with ratio 1.1 a 40-byte request may only receive 44 bytes, so the
+        // 48-byte finalized 400 is dropped instead of sent.
+        let context = with_response_fingerprint(alt_listen_context(reflect_policy(
+            limit::DEFAULT_REFLECT_MIN_REQUEST,
+            1.1,
+        )));
+        assert!(matches!(
+            guarded(
+                &big,
+                "198.51.100.9:5000",
+                "127.0.0.1:3478",
+                Transport::Udp,
+                &context
+            ),
+            Decision::Ignore(_)
+        ));
+        assert_eq!(admission_of(&context).counters().reflect_rejected, 1);
+
+        // Strict alternate-server estimate: signed 300 / 401 challenge +8 still
+        // drives the refusal.
+        let context = ServerContext {
+            alternate_server: Some("192.0.2.9:3478".parse().unwrap()),
+            respond_fingerprint: true,
+            ..with_auth(long_term_auth(false))
+        };
+        let context = ServerContext {
+            admission: guarded_context(reflect_policy(20, limit::DEFAULT_REFLECT_RATIO)).admission,
+            ..context
+        };
+        match guarded(
+            &small,
+            "198.51.100.9:5000",
+            "127.0.0.1:3478",
+            Transport::Udp,
+            &context,
+        ) {
+            Decision::Respond(bytes) => {
+                assert_eq!(error_details(&bytes).0, 400);
+                assert_eq!(bytes.len(), 48);
+                assert_response_fingerprint(&bytes);
+            }
+            other => panic!("expected the reflection refusal, got {other:?}"),
+        }
+        assert_eq!(admission_of(&context).counters().reflect_rejected, 1);
+    }
+
+    #[test]
+    fn no_software_attribute_omits_software_from_binding_success_only() {
+        let request = binding_request([0xd1; 12]);
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let peer_text = peer.to_string();
+        let local_text = local.to_string();
+
+        // Default: SOFTWARE is present (byte-frozen default).
+        let default = success_bytes(guarded(
+            &request,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &ServerContext::default(),
+        ));
+        assert!(attribute_types(&default).contains(&protocol::ATTR_SOFTWARE));
+
+        // Hidden: STUN Binding success has no SOFTWARE, default shape otherwise.
+        let hidden_context = ServerContext {
+            hide_software: true,
+            ..ServerContext::default()
+        };
+        let hidden = success_bytes(guarded(
+            &request,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &hidden_context,
+        ));
+        assert_eq!(
+            attribute_types(&hidden),
+            vec![protocol::ATTR_XOR_MAPPED_ADDRESS]
+        );
+        assert_eq!(hidden.len(), 32);
+        assert_binding_success(&hidden, [0xd1; 12], peer);
+
+        // It overrides the small-probe omission too: even a probe the guard
+        // would treat differently never sees SOFTWARE.
+        let guarded_hidden = ServerContext {
+            hide_software: true,
+            ..alt_listen_context(reflect_policy(20, limit::DEFAULT_REFLECT_RATIO))
+        };
+        let big = forty_byte_response_port_request(TEST_TRANSACTION, 23480);
+        let response = success_bytes(guarded(
+            &big,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &guarded_hidden,
+        ));
+        assert!(!attribute_types(&response).contains(&protocol::ATTR_SOFTWARE));
+        assert_eq!(
+            response.len(),
+            68,
+            "XOR + MAPPED + RFC 5780 pair, no SOFTWARE"
+        );
+        assert_eq!(admission_of(&guarded_hidden).counters().reflect_rejected, 0);
+
+        // Combines with --mapped-address and --fingerprint.
+        let combined = ServerContext {
+            hide_software: true,
+            respond_fingerprint: true,
+            mapped_address: true,
+            ..ServerContext::default()
+        };
+        let response = success_bytes(guarded(
+            &request,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &combined,
+        ));
+        assert_eq!(
+            attribute_types(&response),
+            vec![
+                protocol::ATTR_XOR_MAPPED_ADDRESS,
+                protocol::ATTR_MAPPED_ADDRESS,
+                protocol::ATTR_FINGERPRINT
+            ]
+        );
+        assert_response_fingerprint(&response);
+
+        // And with RFC 5780: still no SOFTWARE, FINGERPRINT stays last.
+        let rfc5780 = ServerContext {
+            hide_software: true,
+            respond_fingerprint: true,
+            plan: Some(rfc5780::Plan::new(
+                "127.0.0.1:3478".parse().unwrap(),
+                "127.0.0.2".parse().unwrap(),
+                3479,
+            )),
+            ..ServerContext::default()
+        };
+        let response = success_bytes(guarded(
+            &request,
+            &peer_text,
+            "127.0.0.1:3478",
+            Transport::Udp,
+            &rfc5780,
+        ));
+        assert_eq!(
+            attribute_types(&response),
+            vec![
+                protocol::ATTR_XOR_MAPPED_ADDRESS,
+                protocol::ATTR_MAPPED_ADDRESS,
+                protocol::ATTR_RESPONSE_ORIGIN,
+                protocol::ATTR_OTHER_ADDRESS,
+                protocol::ATTR_FINGERPRINT
+            ]
+        );
+        assert_response_fingerprint(&response);
+    }
+
+    #[test]
+    fn response_fingerprint_survives_maximum_padding() {
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let peer_text = peer.to_string();
+        let local_text = local.to_string();
+
+        // Largest request PADDING with only the attribute itself: body
+        // 4 + 65528 = 65532 (the largest 4-byte-multiple body).
+        let padding = vec![0_u8; 65528];
+        let request =
+            request_with_attributes([0xd6; 12], &[(protocol::ATTR_PADDING, padding.as_slice())]);
+        assert_eq!(request.len(), HEADER_LEN + 65532);
+        let context = with_response_fingerprint(ServerContext::default());
+        let response = success_bytes(guarded(
+            &request,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(response.len(), HEADER_LEN + 65532);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([response[2], response[3]])),
+            65532
+        );
+        assert_response_fingerprint(&response);
+        let message = protocol::parse(&response).unwrap();
+        assert_eq!(
+            protocol::padding_len(message.body),
+            Some(65492),
+            "PADDING is clamped to leave room for the fingerprint"
+        );
+
+        // Short-term auth + RFC 5780 with the largest request PADDING that
+        // still fits alongside USERNAME + MI: body 8 + 4 + 65496 + 24 = 65532.
+        // The reserve must cover both MI and FINGERPRINT and clamp PADDING.
+        let short_auth = auth::Auth::short_term(vec![auth::User {
+            username: "u".to_string(),
+            password: "pass".to_string(),
+        }]);
+        let context = ServerContext {
+            auth: Some(short_auth),
+            respond_fingerprint: true,
+            plan: Some(rfc5780::Plan::new(
+                local,
+                "127.0.0.2".parse().unwrap(),
+                3479,
+            )),
+            ..ServerContext::default()
+        };
+        let identity = auth::Identity {
+            username: "u".to_string(),
+            keys: vec![(auth::KeyAlgorithm::Md5, b"pass".to_vec())],
+        };
+        let padding = vec![0_u8; 65496];
+        let frame = request_with_attributes(
+            [0xd7; 12],
+            &[
+                (protocol::ATTR_USERNAME, b"u"),
+                (protocol::ATTR_PADDING, padding.as_slice()),
+            ],
+        );
+        let signed = auth::append_integrity(frame, &identity.keys[0].1);
+        assert_eq!(signed.len(), HEADER_LEN + 65532);
+        let response = success_bytes(guarded(
+            &signed,
+            &peer_text,
+            &local_text,
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(response.len(), HEADER_LEN + 65532);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([response[2], response[3]])),
+            65532
+        );
+        assert!(response_is_encodable(&response));
+        assert_response_fingerprint(&response);
+        assert!(auth::verify_integrity(
+            &response,
+            &identity.keys[0].1,
+            auth::KeyAlgorithm::Md5
+        ));
+        let types = attribute_types(&response);
+        assert_eq!(
+            &types[types.len() - 3..],
+            &[
+                protocol::ATTR_MESSAGE_INTEGRITY,
+                protocol::ATTR_PADDING,
+                protocol::ATTR_FINGERPRINT
+            ]
+        );
+        let message = protocol::parse(&response).unwrap();
+        let echoed_padding = protocol::attributes(message.body)
+            .find(|attribute| attribute.attr_type == protocol::ATTR_PADDING)
+            .expect("PADDING attribute")
+            .value
+            .len();
+        assert_eq!(echoed_padding, 65432);
+    }
+
+    #[test]
+    fn response_fingerprint_leaves_500_and_non_response_decisions_alone() {
+        let context = with_response_fingerprint(ServerContext::default());
+        let request = binding_request([0xd8; 12]);
+
+        // 500 Server Error is emitted below `decide`: fixed 40 bytes, no
+        // FINGERPRINT even with the switch on.
+        let error = server_error_bytes(&request, protocol::ERROR_SERVER_ERROR)
+            .expect("the request parses enough for a 500");
+        assert_eq!(error.len(), 40);
+        assert!(!attribute_types(&error).contains(&protocol::ATTR_FINGERPRINT));
+        let parsed = protocol::parse(&request).unwrap();
+        assert_eq!(
+            error,
+            protocol::server_error_response(&parsed.transaction_id, BINDING_METHOD)
+        );
+
+        // TURN / ignored decisions pass through finalize untouched.
+        let payload = vec![0x01, 0x03, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42];
+        match finalize_decision(
+            Decision::Bind {
+                response: payload.clone(),
+                id: 7,
+            },
+            &context,
+        ) {
+            Decision::Bind { response, id } => {
+                assert_eq!(id, 7);
+                assert_eq!(response, payload);
+            }
+            other => panic!("expected Bind, got {other:?}"),
+        }
+        match finalize_decision(
+            Decision::BoundRemote {
+                response: payload.clone(),
+                owner: "node-b".to_string(),
+            },
+            &context,
+        ) {
+            Decision::BoundRemote { response, owner } => {
+                assert_eq!(owner, "node-b");
+                assert_eq!(response, payload);
+            }
+            other => panic!("expected BoundRemote, got {other:?}"),
+        }
+        assert!(matches!(
+            finalize_decision(Decision::Ignore("not a request"), &context),
+            Decision::Ignore("not a request")
+        ));
+
+        // Non-Binding methods answered by the STUN decision path keep their
+        // own `<method> Error Response 400` and are finalized too.
+        let mut allocate = binding_request([0xd9; 12]);
+        allocate[0..2].copy_from_slice(&0x0003_u16.to_be_bytes());
+        let response = success_bytes(guarded(
+            &allocate,
+            "198.51.100.9:5000",
+            "127.0.0.1:3478",
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(u16::from_be_bytes([response[0], response[1]]), 0x0113);
+        assert_eq!(error_details(&response).0, 400);
+        assert_response_fingerprint(&response);
+    }
+
+    #[tokio::test]
+    async fn turn_responses_keep_software_and_skip_fingerprint_when_switches_on() {
+        let auth_impl = long_term_auth(false);
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let socket = Arc::new(udp_socket("127.0.0.1:0".parse().unwrap()).unwrap());
+        let local = socket.local_addr().unwrap();
+        let nonce = auth_impl.issue_nonce(peer.ip(), SystemTime::now());
+        let context = ServerContext {
+            auth: Some(auth_impl),
+            udp: vec![(local, socket)],
+            hide_software: true,
+            respond_fingerprint: true,
+            ..ServerContext::default()
+        };
+        let turn = turn::Turn::new(turn::Config::default(), "rstun/test");
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let signed = |method: u16, transaction_id: [u8; 12], attributes: &[(u16, &[u8])]| {
+            let mut body = Vec::new();
+            for (attr_type, value) in attributes {
+                protocol::push_attribute(&mut body, *attr_type, value);
+            }
+            let frame = protocol::encode_message(
+                protocol::message_type(method, MessageClass::Request),
+                &protocol::TransactionId(transaction_id),
+                &body,
+            );
+            auth::seal(frame, &identity)
+        };
+
+        let transport = [17_u8, 0, 0, 0];
+        let lifetime = 300_u32.to_be_bytes();
+        let allocate = signed(
+            turn::ALLOCATE_METHOD,
+            [0xda; 12],
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (turn::ATTR_REQUESTED_TRANSPORT, transport.as_slice()),
+                (turn::ATTR_LIFETIME, lifetime.as_slice()),
+            ],
+        );
+        let decision = turn
+            .handle(
+                &allocate,
+                peer,
+                local,
+                turn::ClientTransport::Udp,
+                &context,
+                None,
+            )
+            .await
+            .expect("TURN handles the Allocate")
+            .expect("the Allocate parses");
+        let response = success_bytes(decision);
+        assert_eq!(
+            protocol::message_class(u16::from_be_bytes([response[0], response[1]])),
+            MessageClass::SuccessResponse
+        );
+        let types = attribute_types(&response);
+        assert!(
+            types.contains(&protocol::ATTR_SOFTWARE),
+            "TURN success keeps SOFTWARE even with --no-software-attribute"
+        );
+        assert!(
+            !types.contains(&protocol::ATTR_FINGERPRINT),
+            "--fingerprint only covers the STUN Binding decision path"
+        );
+
+        // Release the allocation so the test leaves no relay socket behind.
+        let zero_lifetime = 0_u32.to_be_bytes();
+        let refresh = signed(
+            turn::REFRESH_METHOD,
+            [0xdb; 12],
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (turn::ATTR_LIFETIME, zero_lifetime.as_slice()),
+            ],
+        );
+        let decision = turn
+            .handle(
+                &refresh,
+                peer,
+                local,
+                turn::ClientTransport::Udp,
+                &context,
+                None,
+            )
+            .await
+            .expect("TURN handles the Refresh")
+            .expect("the Refresh parses");
+        let response = success_bytes(decision);
+        assert_eq!(
+            protocol::message_class(u16::from_be_bytes([response[0], response[1]])),
+            MessageClass::SuccessResponse
+        );
     }
 
     #[tokio::test]
@@ -9645,6 +10569,324 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// **Test-only** self-signed ECDSA P-256 pair (`CN=rstun-test-invalid`,
+    /// SAN `rstun-test-invalid` + `127.0.0.1`), generated once for the
+    /// Binding-over-TLS/DTLS tests: never trusted, never used at runtime.
+    /// `webrtc-dtls` can only sign with ECDSA P-256 / Ed25519, so the RSA
+    /// fixture above cannot be used for the DTLS leg.
+    #[cfg(feature = "tls")]
+    const TEST_ECDSA_CERT_PEM: &str = include_str!("../tests/fixtures/ecdsa-test-only.crt.pem");
+    #[cfg(feature = "tls")]
+    const TEST_ECDSA_KEY_PEM: &str = include_str!("../tests/fixtures/ecdsa-test-only.key.pem");
+
+    #[cfg(feature = "tls")]
+    fn ecdsa_test_material(tag: &str, needs_dtls: bool) -> (std::path::PathBuf, LoadedMaterial) {
+        let dir = material_dir(tag);
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        std::fs::write(&cert, TEST_ECDSA_CERT_PEM).unwrap();
+        std::fs::write(&key, TEST_ECDSA_KEY_PEM).unwrap();
+        let loaded =
+            load_secure_material(&cert, &key, needs_dtls).expect("ECDSA fixture must load");
+        (dir, loaded)
+    }
+
+    /// Client-side verifier for the self-signed test fixture (accepts any
+    /// certificate, exactly like `insecure_skip_verify` on the DTLS side). The
+    /// handshake signature is still verified by the crypto provider.
+    #[cfg(feature = "tls")]
+    #[derive(Debug)]
+    struct AcceptAnyServerCert {
+        provider: Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
+    }
+
+    #[cfg(feature = "tls")]
+    impl tokio_rustls::rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[tokio_rustls::rustls::pki_types::CertificateDer<'_>],
+            _server_name: &tokio_rustls::rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: tokio_rustls::rustls::pki_types::UnixTime,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::ServerCertVerified,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            dss: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            tokio_rustls::rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            dss: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            tokio_rustls::rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+            self.provider
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    /// Read one STUN frame (header + declared body) from a stream, with a 5 s
+    /// budget per read — no fixed sleep, no port race.
+    #[cfg(feature = "tls")]
+    async fn read_stream_frame<S>(stream: &mut S) -> Vec<u8>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let mut header = [0_u8; HEADER_LEN];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut header))
+            .await
+            .expect("timed out reading STUN header")
+            .expect("read STUN header");
+        let frame_len = protocol::peek_frame_len(&header).expect("valid STUN header");
+        let mut frame = vec![0_u8; frame_len];
+        frame[..HEADER_LEN].copy_from_slice(&header);
+        if frame_len > HEADER_LEN {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                stream.read_exact(&mut frame[HEADER_LEN..]),
+            )
+            .await
+            .expect("timed out reading STUN body")
+            .expect("read STUN body");
+        }
+        frame
+    }
+
+    /// Binding over a real TLS connection to the `turns:` path: an anonymous
+    /// request gets the 401 challenge; a long-term signed request gets 200 with
+    /// `XOR-MAPPED-ADDRESS` and a verifiable `MESSAGE-INTEGRITY`.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn binding_over_tls_uses_the_stun_auth_path() {
+        let (dir, loaded) = ecdsa_test_material("tls-binding", false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let slot: MaterialSlot = Arc::new(std::sync::RwLock::new(loaded.material.clone()));
+        let context = Arc::new(with_auth(long_term_auth(false)));
+        let turn = Arc::new(turn::Turn::new(turn::Config::default(), "rstun/test"));
+        let stats = Arc::new(ServerStats::default());
+        stats.set_turn(turn.clone());
+        let software: Arc<str> = Arc::from(TEST_SOFTWARE);
+        let server = {
+            let context = context.clone();
+            let stats = stats.clone();
+            let software = software.clone();
+            tokio::spawn(async move {
+                let _ = serve_turn_tls(listener, slot, context, software, stats).await;
+            })
+        };
+
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let client_config =
+            tokio_rustls::rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .expect("default protocol versions")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert {
+                    provider: provider.clone(),
+                }))
+                .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let tcp = TcpStream::connect(local).await.expect("TCP connect");
+        let client_address = tcp.local_addr().unwrap();
+        let server_name =
+            tokio_rustls::rustls::pki_types::ServerName::try_from("rstun-test-invalid").unwrap();
+        let mut tls =
+            tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+                .await
+                .expect("TLS connect timed out")
+                .expect("TLS connect");
+
+        let transaction_id = [0xe1; 12];
+        tls.write_all(&binding_request(transaction_id))
+            .await
+            .expect("write Binding over TLS");
+        let challenge = read_stream_frame(&mut tls).await;
+        let (code, types) = error_attribute_types(&challenge);
+        assert_eq!(code, 401, "anonymous Binding over TLS must get 401");
+        for expected in [
+            protocol::ATTR_REALM,
+            protocol::ATTR_NONCE,
+            auth::ATTR_PASSWORD_ALGORITHMS,
+        ] {
+            assert!(types.contains(&expected), "401 must carry 0x{expected:04x}");
+        }
+
+        let nonce = nonce_of(&challenge);
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let signed = authenticated_request(
+            transaction_id,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+            ],
+            &identity,
+        );
+        tls.write_all(&signed)
+            .await
+            .expect("write signed Binding over TLS");
+        let success = read_stream_frame(&mut tls).await;
+        assert_binding_success(&success, transaction_id, client_address);
+        assert!(attribute_types(&success).contains(&protocol::ATTR_MESSAGE_INTEGRITY));
+        assert!(auth::verify_integrity(
+            &success,
+            &identity.keys[0].1,
+            auth::KeyAlgorithm::Md5
+        ));
+
+        let _ = tls.shutdown().await;
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Binding over a real DTLS connection to the `--turn-dtls-listen` path:
+    /// same 401 challenge -> signed 200 + `XOR-MAPPED-ADDRESS` flow, driven by
+    /// `serve_turn_dtls` with the ECDSA P-256 fixture and a real `webrtc-dtls`
+    /// client. No fixed sleep: the handshake and reads have explicit budgets.
+    #[cfg(feature = "dtls")]
+    #[tokio::test]
+    async fn binding_over_dtls_uses_the_stun_auth_path() {
+        let (dir, loaded) = ecdsa_test_material("dtls-binding", true);
+        let material_slot: MaterialSlot = Arc::new(std::sync::RwLock::new(loaded.material));
+        let mut listen_config = webrtc_util::conn::conn_udp_listener::ListenConfig {
+            accept_filter: Some(Box::new(|packet: &[u8]| {
+                // ContentType::Handshake == 22, record header is 13 bytes
+                // (same filter as the server's DTLS listener).
+                let looks_like_handshake = packet.len() >= 13 && packet[0] == 22;
+                Box::pin(async move { looks_like_handshake })
+            })),
+            ..Default::default()
+        };
+        let listener = listen_config
+            .listen("127.0.0.1:0")
+            .await
+            .expect("DTLS listener bind");
+        let server_address = webrtc_util::conn::Listener::addr(&listener)
+            .await
+            .expect("DTLS listener addr");
+        let context = Arc::new(with_auth(long_term_auth(false)));
+        let turn = Arc::new(turn::Turn::new(turn::Config::default(), "rstun/test"));
+        let stats = Arc::new(ServerStats::default());
+        stats.set_turn(turn.clone());
+        let software: Arc<str> = Arc::from(TEST_SOFTWARE);
+        let server = {
+            let context = context.clone();
+            let stats = stats.clone();
+            let software = software.clone();
+            let material_slot = material_slot.clone();
+            tokio::spawn(async move {
+                let _ = serve_turn_dtls(listener, material_slot, context, software, stats).await;
+            })
+        };
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_address = socket.local_addr().unwrap();
+        socket.connect(server_address).await.unwrap();
+        let client_config = webrtc_dtls::config::Config {
+            insecure_skip_verify: true,
+            server_name: "rstun-test-invalid".to_string(),
+            ..Default::default()
+        };
+        let socket_conn: Arc<dyn webrtc_util::conn::Conn + Send + Sync> = Arc::new(socket);
+        let client = tokio::time::timeout(
+            Duration::from_secs(10),
+            webrtc_dtls::conn::DTLSConn::new(socket_conn, client_config, true, None),
+        )
+        .await
+        .expect("DTLS handshake timed out")
+        .expect("DTLS handshake");
+
+        use webrtc_util::conn::Conn as _;
+
+        let transaction_id = [0xe2; 12];
+        client
+            .send(&binding_request(transaction_id))
+            .await
+            .expect("DTLS send Binding");
+        let mut buffer = vec![0_u8; 2048];
+        let length = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buffer))
+            .await
+            .expect("timed out waiting for the DTLS 401")
+            .expect("DTLS recv");
+        let challenge = buffer[..length].to_vec();
+        let (code, types) = error_attribute_types(&challenge);
+        assert_eq!(code, 401, "anonymous Binding over DTLS must get 401");
+        for expected in [
+            protocol::ATTR_REALM,
+            protocol::ATTR_NONCE,
+            auth::ATTR_PASSWORD_ALGORITHMS,
+        ] {
+            assert!(types.contains(&expected), "401 must carry 0x{expected:04x}");
+        }
+
+        let nonce = nonce_of(&challenge);
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let signed = authenticated_request(
+            transaction_id,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+            ],
+            &identity,
+        );
+        client
+            .send(&signed)
+            .await
+            .expect("DTLS send signed Binding");
+        let length = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buffer))
+            .await
+            .expect("timed out waiting for the DTLS 200")
+            .expect("DTLS recv");
+        let success = buffer[..length].to_vec();
+        assert_binding_success(&success, transaction_id, client_address);
+        assert!(attribute_types(&success).contains(&protocol::ATTR_MESSAGE_INTEGRITY));
+        assert!(auth::verify_integrity(
+            &success,
+            &identity.keys[0].1,
+            auth::KeyAlgorithm::Md5
+        ));
+
+        let _ = client.close().await;
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// `(code, attributes)` of an error response, decoded once.
     fn error_attribute_types(response: &[u8]) -> (u16, Vec<u16>) {
         let message = protocol::parse(response).expect("error response must parse");
@@ -10820,6 +12062,8 @@ mod tests {
                 federation: OnceLock::new(),
                 udp: vec![(primary_addr, primary_socket), (alt_addr, alt_socket)],
                 mapped_address: false,
+                hide_software: false,
+                respond_fingerprint: false,
                 admission: None,
                 fingerprint: None,
                 alternate_server: None,

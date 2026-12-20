@@ -52,14 +52,14 @@
 
 ## Acceptance Criteria
 
-- [ ] `--fingerprint` 默认关闭字节不变；开启后 Binding 成功与错误（至少 200、401、420、300）响应
+- [x] `--fingerprint` 默认关闭字节不变；开启后 Binding 成功与错误（至少 200、401、420、300）响应
       最后一个属性为有效 `FINGERPRINT`（`protocol::check_fingerprint` 返回 Valid、外部 CRC 独立重算
       一致），与 `PADDING`/MI/`--check-fingerprint` 组合有测试；`500` 与 TURN 边界文档化。
-- [ ] `--no-software-attribute` 默认关闭字节不变；开启后 STUN Binding 成功响应无 `SOFTWARE`；
+- [x] `--no-software-attribute` 默认关闭字节不变；开启后 STUN Binding 成功响应无 `SOFTWARE`；
       env 映射与组合测试覆盖。
-- [ ] TLS 与 DTLS feature 测试真实连接 `--turn` TLS/DTLS 监听并验证 Binding 401/签名 200 路径；
+- [x] TLS 与 DTLS feature 测试真实连接 `--turn` TLS/DTLS 监听并验证 Binding 401/签名 200 路径；
       测试在 `cargo test --all-features` 通过且无固定短 sleep/端口竞态。
-- [ ] `auth.md`/`faq.md` coturn 口径已修正；`protocol.md`/`cli.md`/`rate-limit.md`/`turn.md` 与 spec
+- [x] `auth.md`/`faq.md` coturn 口径已修正；`protocol.md`/`cli.md`/`rate-limit.md`/`turn.md` 与 spec
       同步；`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、
       `cargo test`、`cargo test --all-features`、`bash script/ci/check-docs.sh --no-build`、
       `git diff --check` 全绿；冷复核通过后提交推送并归档。

@@ -686,6 +686,23 @@ pub struct SuccessResponse<'a> {
 /// it), `PADDING` is always last (RFC 5780 §7.6 filler, so nothing can be
 /// mistaken for a payload), and `SOFTWARE` sits before it.
 pub fn binding_success_response(response: &SuccessResponse<'_>) -> Vec<u8> {
+    binding_success_response_reserved(response, 0)
+}
+
+/// [`binding_success_response`] with `trailing_reserve` bytes kept free for
+/// attributes the caller appends afterwards (`MESSAGE-INTEGRITY` from
+/// [`crate::auth::seal`], then `FINGERPRINT` from [`append_fingerprint`]).
+///
+/// Without the reserve, a `PADDING` request near the 16-bit `Message Length`
+/// ceiling would fill the message completely and the appended attributes would
+/// have no room (and `append_fingerprint` would silently leave it out). The
+/// clamp uses the same reserve in the reflection estimate, so estimate and
+/// actual answer stay the same length. `trailing_reserve = 0` is the frozen
+/// default shape.
+pub fn binding_success_response_reserved(
+    response: &SuccessResponse<'_>,
+    trailing_reserve: usize,
+) -> Vec<u8> {
     let mut body = Vec::with_capacity(if response.addresses.is_some() { 64 } else { 32 });
     push_attribute(
         &mut body,
@@ -729,7 +746,9 @@ pub fn binding_success_response(response: &SuccessResponse<'_>) -> Vec<u8> {
         // 16-bit Message Length would overflow.
         // Keep the 4-byte attribute alignment in mind: rounding the room *down*
         // to a multiple of 4 means the padded attribute still fits.
-        let room = usize::from(u16::MAX).saturating_sub(body.len() + 4) & !3;
+        let reserved = trailing_reserve.min(usize::from(u16::MAX));
+        let limit = usize::from(u16::MAX).saturating_sub(reserved);
+        let room = limit.saturating_sub(body.len() + 4) & !3;
         let length = usize::from(padding).min(room);
         push_attribute(&mut body, ATTR_PADDING, &vec![0_u8; length]);
     }
@@ -839,6 +858,55 @@ pub fn server_error_response(transaction_id: &TransactionId, method: u16) -> Vec
 /// trusting our own round trip.
 pub fn fingerprint_value(frame_without_fingerprint: &[u8]) -> u32 {
     crc32(frame_without_fingerprint) ^ FINGERPRINT_XOR
+}
+
+/// On-wire size of a `FINGERPRINT` attribute: 2-byte type + 2-byte length +
+/// 4-byte value (the value is already 4-byte aligned, so no padding).
+pub const FINGERPRINT_ATTRIBUTE_LEN: usize = 8;
+
+/// Append a `FINGERPRINT` attribute (RFC 5389 §15.5) as the **last** attribute
+/// of an encoded STUN message (`--fingerprint`).
+///
+/// The header `Message Length` is bumped by [`FINGERPRINT_ATTRIBUTE_LEN`]
+/// *before* the CRC is computed: §15.5 says the length field must already
+/// include the attribute when the CRC covers the message. The CRC then covers
+/// everything up to (but not including) the appended attribute. A frame that is
+/// not a STUN message (too short, leading bits set, bad cookie, or a length
+/// overflow) is returned unchanged rather than corrupted.
+pub fn append_fingerprint(mut frame: Vec<u8>) -> Vec<u8> {
+    if frame.len() < HEADER_LEN
+        || frame[0] & 0xC0 != 0
+        || u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]) != MAGIC_COOKIE
+    {
+        return frame;
+    }
+    let body_len = frame.len() - HEADER_LEN;
+    let declared = usize::from(u16::from_be_bytes([frame[2], frame[3]]));
+    // Do not "repair" a malformed frame: the body must be 4-byte aligned and
+    // match the header's declared length byte for byte.
+    if !body_len.is_multiple_of(4) || declared != body_len {
+        return frame;
+    }
+    // Do not "repair" a malformed frame (including malformed attributes).
+    let Ok(message) = parse(&frame) else {
+        return frame;
+    };
+    // Already ends with a structurally valid FINGERPRINT: never append a
+    // second one. Walk the attribute structure instead of scanning the last
+    // 8 bytes, which could match the tail of another attribute's value.
+    let last = attributes(message.body)
+        .last()
+        .map(|attribute| (attribute.attr_type, attribute.value.len()));
+    if last == Some((ATTR_FINGERPRINT, 4)) {
+        return frame;
+    }
+    let Ok(new_len) = u16::try_from(body_len + FINGERPRINT_ATTRIBUTE_LEN) else {
+        return frame;
+    };
+    frame[2..4].copy_from_slice(&new_len.to_be_bytes());
+    let value = fingerprint_value(&frame);
+    push_attribute(&mut frame, ATTR_FINGERPRINT, &value.to_be_bytes());
+    frame
 }
 
 /// What a message's `FINGERPRINT` attribute (if any) says about the message.
@@ -1841,6 +1909,225 @@ mod tests {
         let prefix = &request[..request.len() - 8];
         assert_eq!(value, crate::crc32::crc32(prefix) ^ FINGERPRINT_XOR);
         assert_eq!(value, fingerprint_value(prefix));
+    }
+
+    #[test]
+    fn append_fingerprint_puts_a_valid_attribute_last() {
+        let transaction_id = TransactionId([0x63; 12]);
+        let response = binding_success_response(&success(
+            &transaction_id,
+            "198.51.100.9:5000".parse().unwrap(),
+            "rstun/test",
+            None,
+        ));
+        let with_fp = append_fingerprint(response.clone());
+
+        // The attribute adds exactly 8 bytes and the header Length counts it.
+        assert_eq!(with_fp.len(), response.len() + FINGERPRINT_ATTRIBUTE_LEN);
+        let declared = usize::from(u16::from_be_bytes([with_fp[2], with_fp[3]]));
+        assert_eq!(declared, with_fp.len() - HEADER_LEN);
+        assert_eq!(check_fingerprint(&with_fp), FingerprintVerdict::Valid);
+
+        // Value is an independent CRC over the prefix (with the updated Length).
+        let prefix = &with_fp[..with_fp.len() - FINGERPRINT_ATTRIBUTE_LEN];
+        let value = u32::from_be_bytes(with_fp[with_fp.len() - 4..].try_into().unwrap());
+        assert_eq!(value, crate::crc32::crc32(prefix) ^ FINGERPRINT_XOR);
+
+        // FINGERPRINT is the very last attribute, after all existing ones.
+        let message = parse(&with_fp).unwrap();
+        let types: Vec<u16> = attributes(message.body)
+            .map(|attribute| attribute.attr_type)
+            .collect();
+        assert_eq!(types.last(), Some(&ATTR_FINGERPRINT));
+        assert_eq!(
+            types[..types.len() - 1],
+            [ATTR_XOR_MAPPED_ADDRESS, ATTR_SOFTWARE]
+        );
+    }
+
+    #[test]
+    fn append_fingerprint_stays_last_after_padding() {
+        let transaction_id = TransactionId([0x64; 12]);
+        let response = binding_success_response(&SuccessResponse {
+            transaction_id: &transaction_id,
+            peer: "198.51.100.9:5000".parse().unwrap(),
+            software: "rstun/test",
+            addresses: None,
+            mapped_address: true,
+            padding: Some(16),
+        });
+        let with_fp = append_fingerprint(response);
+        assert_eq!(check_fingerprint(&with_fp), FingerprintVerdict::Valid);
+        let message = parse(&with_fp).unwrap();
+        let types: Vec<u16> = attributes(message.body)
+            .map(|attribute| attribute.attr_type)
+            .collect();
+        assert_eq!(&types[types.len() - 2..], &[ATTR_PADDING, ATTR_FINGERPRINT]);
+    }
+
+    #[test]
+    fn append_fingerprint_matches_the_hardcoded_wire_vector() {
+        // Locked to an independently computed zlib.crc32 vector, not this
+        // crate's CRC: transaction [0x63; 12], peer 198.51.100.9:5000,
+        // SOFTWARE "rstun/test". Bytes:
+        //   0101 0024 2112a442 6363... 0020 0008 0001 329a e721c04b
+        //   8022 000a 727374756e2f74657374 0000 8028 0004 298b2dc2
+        let transaction_id = TransactionId([0x63; 12]);
+        let response = binding_success_response(&success(
+            &transaction_id,
+            "198.51.100.9:5000".parse().unwrap(),
+            "rstun/test",
+            None,
+        ));
+        let expected = hex_bytes(
+            "010100242112a442636363636363636363636363\
+             002000080001329ae721c04b\
+             8022000a727374756e2f746573740000\
+             80280004298b2dc2",
+        );
+        assert_eq!(append_fingerprint(response), expected);
+    }
+
+    #[test]
+    fn append_fingerprint_refuses_malformed_frames() {
+        // Not a STUN header: returned byte-for-byte unchanged.
+        assert_eq!(append_fingerprint(vec![1, 2, 3]), vec![1, 2, 3]);
+        let mut not_stun = bare_binding_request([0x65; 12]);
+        not_stun[0] = 0x80;
+        assert_eq!(append_fingerprint(not_stun.clone()), not_stun);
+        let mut bad_cookie = bare_binding_request([0x66; 12]);
+        bad_cookie[4..8].copy_from_slice(&0xdead_beef_u32.to_be_bytes());
+        assert_eq!(append_fingerprint(bad_cookie.clone()), bad_cookie);
+
+        // Header Length that disagrees with the actual body: malformed, not
+        // something to "repair" by appending.
+        let transaction_id = TransactionId([0x67; 12]);
+        let mut wrong_length = binding_success_response(&success(
+            &transaction_id,
+            "198.51.100.9:5000".parse().unwrap(),
+            "rstun/test",
+            None,
+        ));
+        let declared = u16::from_be_bytes([wrong_length[2], wrong_length[3]]);
+        wrong_length[2..4].copy_from_slice(&(declared + 4).to_be_bytes());
+        assert_eq!(append_fingerprint(wrong_length.clone()), wrong_length);
+
+        // Body not a multiple of 4 (header still says 3).
+        let mut unaligned = bare_binding_request([0x68; 12]);
+        unaligned[2..4].copy_from_slice(&3_u16.to_be_bytes());
+        unaligned.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(append_fingerprint(unaligned.clone()), unaligned);
+
+        // Aligned body but malformed attribute structure (length overruns the
+        // body): parse fails and the frame is returned unchanged.
+        let mut overrun = bare_binding_request([0x68; 12]);
+        overrun[2..4].copy_from_slice(&4_u16.to_be_bytes());
+        overrun.extend_from_slice(&[0x00, 0x20, 0x00, 0x04]);
+        assert_eq!(append_fingerprint(overrun.clone()), overrun);
+
+        // Already ends with a well-formed FINGERPRINT: no second attribute.
+        let response = binding_success_response(&success(
+            &transaction_id,
+            "198.51.100.9:5000".parse().unwrap(),
+            "rstun/test",
+            None,
+        ));
+        let once = append_fingerprint(response);
+        assert_eq!(append_fingerprint(once.clone()), once);
+    }
+
+    #[test]
+    fn append_fingerprint_ignores_tail_bytes_that_only_look_like_a_fingerprint() {
+        // A real IPv6 XOR-MAPPED-ADDRESS value whose last 8 bytes are exactly
+        // `80 28 00 04 00 00 00 00` (type + length of a FINGERPRINT header).
+        // A naive tail scan would think the frame already ends with one.
+        let transaction_id = TransactionId([0; 12]);
+        let peer: SocketAddr = "[2001:db8::8028:4:0:0]:5000".parse().unwrap();
+        let response = binding_success_response(&SuccessResponse {
+            transaction_id: &transaction_id,
+            peer,
+            software: "",
+            addresses: None,
+            mapped_address: false,
+            padding: None,
+        });
+        assert!(
+            response.ends_with(&[0x80, 0x28, 0x00, 0x04, 0, 0, 0, 0]),
+            "fixture must end with the false FINGERPRINT header bytes"
+        );
+        let parsed = parse(&response).unwrap();
+        assert_eq!(
+            attributes(parsed.body).last().map(|a| a.attr_type),
+            Some(ATTR_XOR_MAPPED_ADDRESS)
+        );
+
+        let with_fp = append_fingerprint(response.clone());
+        assert_eq!(with_fp.len(), response.len() + FINGERPRINT_ATTRIBUTE_LEN);
+        assert_eq!(check_fingerprint(&with_fp), FingerprintVerdict::Valid);
+        let parsed = parse(&with_fp).unwrap();
+        assert_eq!(
+            attributes(parsed.body).last().map(|a| a.attr_type),
+            Some(ATTR_FINGERPRINT)
+        );
+    }
+
+    #[test]
+    fn append_fingerprint_handles_the_maximum_body_and_overflow() {
+        // Largest body that can still take an 8-byte FINGERPRINT: 65524 + 8 =
+        // 65532 <= 65535. The all-zero attributes parse as type 0 / length 0.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0x0101_u16.to_be_bytes());
+        frame.extend_from_slice(&65524_u16.to_be_bytes());
+        frame.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        frame.extend_from_slice(&[0x69; 12]);
+        frame.resize(HEADER_LEN + 65524, 0);
+        let augmented = append_fingerprint(frame);
+        assert_eq!(augmented.len(), HEADER_LEN + 65532);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([augmented[2], augmented[3]])),
+            65532
+        );
+        assert_eq!(check_fingerprint(&augmented), FingerprintVerdict::Valid);
+
+        // One more 4-byte attribute makes body + 8 exceed u16::MAX: unchanged.
+        let mut too_big = Vec::new();
+        too_big.extend_from_slice(&0x0101_u16.to_be_bytes());
+        too_big.extend_from_slice(&65528_u16.to_be_bytes());
+        too_big.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        too_big.extend_from_slice(&[0x6a; 12]);
+        too_big.resize(HEADER_LEN + 65528, 0);
+        assert_eq!(append_fingerprint(too_big.clone()), too_big);
+    }
+
+    #[test]
+    fn reserved_fingerprint_space_survives_maximum_padding() {
+        let transaction_id = TransactionId([0x6b; 12]);
+        let mut huge = success(
+            &transaction_id,
+            "198.51.100.9:5000".parse().unwrap(),
+            "rstun/test",
+            None,
+        );
+        huge.padding = Some(u16::MAX);
+
+        let reserved = binding_success_response_reserved(&huge, FINGERPRINT_ATTRIBUTE_LEN);
+        let with_fp = append_fingerprint(reserved.clone());
+        assert_eq!(
+            with_fp.len(),
+            reserved.len() + FINGERPRINT_ATTRIBUTE_LEN,
+            "the reserved response must actually leave room for FINGERPRINT"
+        );
+        assert!(
+            with_fp.len() <= HEADER_LEN + usize::from(u16::MAX),
+            "the header Message Length is a u16"
+        );
+        assert_eq!(check_fingerprint(&with_fp), FingerprintVerdict::Valid);
+        let message = parse(&with_fp).unwrap();
+        let types: Vec<u16> = attributes(message.body)
+            .map(|attribute| attribute.attr_type)
+            .collect();
+        assert_eq!(types.last(), Some(&ATTR_FINGERPRINT));
+        assert!(padding_len(message.body).is_some());
     }
 
     #[test]

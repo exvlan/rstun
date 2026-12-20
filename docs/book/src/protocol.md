@@ -1,8 +1,9 @@
 # 协议行为
 
 本页是协议的**唯一真源**：请求 → 响应表、RFC 覆盖子集、错误码矩阵、420 的「已知属性」表，
-以及默认关闭的兼容开关（`--mapped-address` / `--check-fingerprint` / `--alternate-server`）。
-README 只保留摘要与链接。改行为时先改这里，再跑 `bash script/ci/check-docs.sh`。
+以及默认关闭的兼容开关（`--mapped-address` / `--no-software-attribute` / `--check-fingerprint` /
+`--fingerprint` / `--alternate-server`）。README 只保留摘要与链接。改行为时先改这里，再跑
+`bash script/ci/check-docs.sh`。
 
 > 鉴权见 [鉴权](auth.md)，NAT 行为发现见 [RFC 5780](nat-discovery.md)，
 > 限速与反射防护见 [抗滥用](rate-limit.md)，中继见 [TURN](turn.md)，
@@ -11,6 +12,8 @@ README 只保留摘要与链接。改行为时先改这里，再跑 `bash script
 | 输入                                                                                                | 输出                                                                                                                                                                                        |
 | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Binding Request`（method `0x001`，任意 transaction id）                                            | `Binding Success Response`（`0x0101`）+ `XOR-MAPPED-ADDRESS` + `SOFTWARE: rstun/<version>`                                                                                                  |
+| 同上，且**启用了 `--no-software-attribute`**                                                         | 成功响应**不带** `SOFTWARE`（其余属性不变；错误响应本就不带，TURN 成功响应仍带 `SOFTWARE`）                                                                                                 |
+| 同上，且**启用了 `--fingerprint`**                                                                   | `decide_guarded` 决策路径的所有响应（200/300/400/401/420/438 及反射拒绝 400，以及不支持方法时该 method 自己的 `400` 错误响应）追加 `FINGERPRINT`（`0x8028`）为**最后一个属性**（在 `SOFTWARE`/`PADDING`/`MESSAGE-INTEGRITY` 之后）；`500 Server Error` 与 TURN 响应**不追加** |
 | 同上，且**启用了 `--mapped-address`**                                                               | 额外带 `MAPPED-ADDRESS`（`0x0001`，RFC 5389 §15.1 的**非 XOR** 形式），位置紧跟 `XOR-MAPPED-ADDRESS` 之后                                                                                   |
 | 同上，且**启用了 RFC 5780** 并落在**四 socket** 之一                                                | 额外带 `MAPPED-ADDRESS`（`0x0001`，RFC 5780 §6.1 要求它与 `XOR-MAPPED-ADDRESS` 同时出现）+ `RESPONSE-ORIGIN`（本响应发出的 `IP:端口`）+ `OTHER-ADDRESS`（另一个 IP + 另一个端口）。其余地址（多 `--listen`、所有 `--listen-v6`）**不带**这些属性。集群 `--alt-peer` 联邦下仅 UDP 的联邦 socket 如此（见下方联邦例外） |
 | `Binding Request` + `CHANGE-REQUEST`（仅 UDP，且落在四 socket 之一）                                | 从**被请求的那个 socket** 发出响应（换 IP / 换端口 / 两者），仍带 `XOR-MAPPED-ADDRESS` + `MAPPED-ADDRESS` + `RESPONSE-ORIGIN` + `OTHER-ADDRESS`；UDP 上落在没有第二地址/端口的 socket（未启 `--alt-listen`/联邦，或普通 `--listen`/`--listen-v6`、联邦非环地址）时按 RFC 5780 §6 回 `420` + `UNKNOWN-ATTRIBUTES` 列出 `CHANGE-REQUEST`（0x0003） |
@@ -19,15 +22,15 @@ README 只保留摘要与链接。改行为时先改这里，再跑 `bash script
 | `Binding Request`（**配置了凭据**，无 `MESSAGE-INTEGRITY` / 口令错 / 用户未知 / realm 不符）          | `401 Unauthorized` + `REALM` + `NONCE` + `PASSWORD-ALGORITHMS`（长期凭据；短期凭据只有 `ERROR-CODE`）                                                                                       |
 | 同上，且 `NONCE` 是本服务签发但已过期                                                               | `438 Stale Nonce` + 新 `NONCE` + `REALM`（RFC 5389 §10.2.2）                                                                                                                               |
 | 同上，且凭据有效                                                                                    | 普通 200，并带与请求同算法的 `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256`                                                                                                              |
-| `Binding Request` + `PADDING`（RFC 5780 §7.6）                                                      | 响应**带同样长度**的 `PADDING`（永远不超过请求长度），用于 MTU / 分片探测；`PADDING` 恒为最后一个属性                                                                                       |
+| `Binding Request` + `PADDING`（RFC 5780 §7.6）                                                      | 响应**带同样长度**的 `PADDING`（永远不超过请求长度），用于 MTU / 分片探测；`PADDING` 恒为最后一个属性（启用 `--fingerprint`/鉴权时 `FINGERPRINT`/`MESSAGE-INTEGRITY` 追加在其后；超大 `PADDING` 会为它们预留字节，见下方）                                            |
 | `Binding Request` + `RESPONSE-PORT` + `PADDING`                                                     | `400 Bad Request`（RFC 5780 §6："the server MUST return an error response of type 400"；§7.5 `MUST NOT process` 与 §10 `are rejected` 同指这条）                                            |
 | `Binding Request` + 未知的 **comprehension-required** 属性（如 `0x0033`）                           | `420 Unknown Attribute`（`0x0111`）+ `ERROR-CODE 420` + `UNKNOWN-ATTRIBUTES`（`0x000A`，每个类型 2 字节，值长度恰为 `2×N`；不足 4 字节的由通用 TLV padding 补齐且**不计入** Length，§15.9） |
-| 其它 method 的 **request**（如 TURN `Allocate` `0x003`，且**未开** `--turn`）                                         | 该 method **自己的** `4xx` 错误响应 + `ERROR-CODE 400 Bad Request`（RFC 5389 §7.3.1）。开 `--turn` 时 TURN 方法由 TURN 状态机处理（见「[TURN](turn.md)」）                            |
+| 其它 method 的 **request**（如 TURN `Allocate` `0x003`，且**未开** `--turn`）                                         | 该 method **自己的** `400 Bad Request` 错误响应（`<method> Error Response 400`，RFC 5389 §7.3.1）。开 `--turn` 时 TURN 方法由 TURN 状态机处理（见「[TURN](turn.md)」）                            |
 | `Binding Request` + `FINGERPRINT`（**`--check-fingerprint` 开启**）                                  | 合法 → 普通 200；CRC 不符 → `400`（`--fingerprint-action drop` 时静默丢弃并计数）；**不在末位 → 一律 `400`**。默认关闭：不开开关时 `FINGERPRINT` 照旧被忽略，字节与 `26.410.100` 一致 |
 | **任意** `Binding Request`（**默认严格模式**：配置了 `--alternate-server <ip:port>` 且已配置鉴权）            | 只有**通过鉴权**的请求回 `300 Try Alternate` + `ALTERNATE-SERVER`（`0x8023`，明文地址布局），并用请求所用的完整性属性签名；目标与请求源**同址族**才发（不同族不发 300，继续普通 Binding）；**重定向优先于 RFC 5780 与 420**（带 `CHANGE-REQUEST`/`RESPONSE-PORT`/未知必需属性也回 300）；未认证请求按鉴权分支回 400/401/438；非 Binding 方法仍是 400 |
 | **任意** `Binding Request`（显式 `--alternate-server` + `--alternate-allow-anonymous`）                     | 保留旧行为：鉴权**之前**对所有 Binding 请求回**未签名**的 `300` + `ALTERNATE-SERVER`（仍做同址族筛选；优先于 RFC 5780 与 420）。这是与 RFC 5389 §15.6 / RFC 8489 §14.8 MUST 冲突的**已知偏离**，默认关闭 |
 | `Binding Request` 在 `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256` 之后又带其它属性（见下方「MI 之后属性」） | 按 RFC 5389 §15.4 / RFC 8489 §9 **忽略**这些属性（例外：MI 后的 `MESSAGE-INTEGRITY-SHA256` 与 `FINGERPRINT`；无 MI 时 MI-SHA256 之后只保留 `FINGERPRINT`）——不触发 420、不参与鉴权查找、`PADDING`/`RESPONSE-PORT`/`CHANGE-REQUEST` 也不生效 |
-| 内部失败（`send_to` 失败，且错误不属于客户端地址问题）                                              | `500 Server Error`（固定文案、固定 **40 字节**），`io::Error` 细节只进日志                                                                                                                  |
+| 内部失败（`send_to` 失败，且错误不属于客户端地址问题）                                              | `500 Server Error`（固定文案、固定 **40 字节**），`io::Error` 细节只进日志；即使开了 `--fingerprint` 也**不追加** `FINGERPRINT` |
 | indication / response                                                                               | 静默丢弃（服务端不是客户端）                                                                                                                                                                |
 | 畸形包（短于头部、magic cookie 错、长度不对齐、属性越界）                                            | 丢弃并计数，**不 panic、不打挂监听**                                                                                                                                                        |
 
@@ -58,7 +61,7 @@ README 只保留摘要与链接。改行为时先改这里，再跑 `bash script
 
 | RFC | 覆盖 | 说明 |
 | --- | --- | --- |
-| **RFC 5389** | 服务端全行为 | Binding、`XOR-MAPPED-ADDRESS`、`SOFTWARE`、`MAPPED-ADDRESS`（普通路径可选；RFC 5780 路径必带）、`ERROR-CODE`（300/400/401/420/438/500）、`UNKNOWN-ATTRIBUTES`、`FINGERPRINT`（`--check-fingerprint` 校验）、`ALTERNATE-SERVER`（`--alternate-server`：默认严格，仅认证请求且签名/同址族）、`MESSAGE-INTEGRITY` 后属性忽略、**鉴权 §10**（短期 / 长期凭据，`--auth-user` / `--realm`，默认关闭）。**登记偏离**：`--alternate-allow-anonymous` 允许匿名未签名 300（§15.6 MUST 要求凭据+MI） |
+| **RFC 5389** | 服务端全行为 | Binding、`XOR-MAPPED-ADDRESS`、`SOFTWARE`（可用 `--no-software-attribute` 省略）、`MAPPED-ADDRESS`（普通路径可选；RFC 5780 路径必带）、`ERROR-CODE`（300/400/401/420/438/500）、`UNKNOWN-ATTRIBUTES`、`FINGERPRINT`（`--check-fingerprint` 校验请求；`--fingerprint` 在 Binding 响应输出）、`ALTERNATE-SERVER`（`--alternate-server`：默认严格，仅认证请求且签名/同址族）、`MESSAGE-INTEGRITY` 后属性忽略、**鉴权 §10**（短期 / 长期凭据，`--auth-user` / `--realm`，默认关闭）。**登记偏离**：`--alternate-allow-anonymous` 允许匿名未签名 300（§15.6 MUST 要求凭据+MI）；`500` 不签名/不追加 `FINGERPRINT`；`FINGERPRINT` 的响应输出/TURN 边界见「协议闭环」 |
 | **RFC 5780** | 全量（UDP + TCP 映射） | `MAPPED-ADDRESS` + `XOR-MAPPED-ADDRESS`、`CHANGE-REQUEST`（无 plan/非 plan socket 的 UDP 请求回 420）、`RESPONSE-ORIGIN` / `OTHER-ADDRESS`（单实例四 UDP + 四 TCP；`OTHER-ADDRESS` 可达）、`RESPONSE-PORT` / `PADDING`（§3.1 映射可走 TCP，§3.2 过滤测试仅 UDP；集群 `--alt-peer` 联邦仅 UDP、成员各自只绑一个 IP、联邦 TCP 不返回 5780 属性） |
 | **RFC 8489** | 鉴权扩展 | `MESSAGE-INTEGRITY-SHA256` / `PASSWORD-ALGORITHM(S)` 协商 / `USERHASH`（§14.4，32 字节，无 `USERNAME` 的长凭证）；`PASSWORD-ALGORITHM` 缺省按 MD5 派生（coturn 兼容）；`MESSAGE-INTEGRITY` 后属性忽略（保留 MI-SHA256 / FINGERPRINT 例外，§9）。**未实现** nonce cookie / security-feature 位（见「未实现（有意）」） |
 | **RFC 8445（ICE）** | 属性容忍 | `PRIORITY` / `USE-CANDIDATE` / `ICE-CONTROLLING` / `ICE-CONTROLLED` 不触发 420；**开鉴权后**无凭据的 ICE 探测会收到 401（见「鉴权」） |
@@ -74,9 +77,10 @@ README 只保留摘要与链接。改行为时先改这里，再跑 `bash script
 | `438` | nonce 是本服务签发的但已过期（`--nonce-lifetime`） | 带新 `NONCE` + `REALM` + `PASSWORD-ALGORITHMS`（RFC 8489 §9.2.4 对 401/438 同样要求） |
 | `500` | 响应编码不变量被破坏、`send_to` 失败、内部不可恢复错误 | 固定文案 `Server Error`，固定 **40 字节**，不泄露 `io::Error`；**不签名**（在 `decide` 之下、identity 已不可得，已登记） |
 
-`--check-fingerprint` / `--alternate-server` 两个开关**默认关闭**：不给它们时，任何请求的响应字节与
-`26.410.100` 完全一致（`plain_response_bytes_are_frozen` 与 68 组「旧二进制 vs 新二进制」逐字节对照：
-17 个请求 × 默认 / `--mapped-address` / `--alt-listen` / `--check-fingerprint`）。
+`--check-fingerprint` / `--fingerprint` / `--no-software-attribute` / `--alternate-server` 四个开关**默认关闭**：
+不给它们时，任何请求的响应字节与 `26.410.100` 完全一致（`plain_response_bytes_are_frozen` 与 68 组
+「旧二进制 vs 新二进制」逐字节对照：17 个请求 × 默认 / `--mapped-address` / `--alt-listen` /
+`--check-fingerprint`）。
 
 ## 420 与「已知属性」表
 
@@ -99,19 +103,21 @@ RFC 5389 §7.3.1 要求：请求里出现**服务端没实现的 comprehension-r
 
 `MAPPED-ADDRESS`（`0x0001`）是 `XOR-MAPPED-ADDRESS` 之前的旧形式（RFC 3489），只有很老的客户端读它。
 **普通监听路径默认关闭**：开启会让每个响应多 12 字节，对现代客户端毫无意义。开启后属性顺序为
-`XOR-MAPPED-ADDRESS` → `MAPPED-ADDRESS` → （RFC 5780 两个）→ `SOFTWARE` → （`PADDING`）。
+`XOR-MAPPED-ADDRESS` → `MAPPED-ADDRESS` → （RFC 5780 两个）→ `SOFTWARE`（`--no-software-attribute`
+时省略）→ `PADDING`（若有）→ `FINGERPRINT`（`--fingerprint` 时，恒为最后一个属性）。
 
 **RFC 5780 路径例外**：RFC 5780 §6.1 要求 NAT 行为发现响应同时包含 `MAPPED-ADDRESS` 与
 `XOR-MAPPED-ADDRESS`，因此落在有效 RFC 5780 响应路径（四 socket / 联邦 UDP）的成功响应**总是**
 同时带 `XOR-MAPPED-ADDRESS` + `MAPPED-ADDRESS`（无论 `--mapped-address` 是否开启）；
 普通路径的字节冻结不受影响。
 
-## 协议闭环：`--check-fingerprint` / `--alternate-server`
+## 协议闭环：`--check-fingerprint` / `--fingerprint` / `--no-software-attribute` / `--alternate-server`
 
-两个开关都**默认关闭**；关闭时既不二次解析、也不改任何字节（68 组「旧二进制 vs 新二进制」逐字节
+四个开关都**默认关闭**；关闭时既不二次解析、也不改任何字节（68 组「旧二进制 vs 新二进制」逐字节
 对照覆盖 17 个请求 × 默认 / `--mapped-address` / `--alt-listen` / `--check-fingerprint`：普通 Binding、
 SOFTWARE、FINGERPRINT、ICE 簇、鉴权簇、420、`PADDING`、`RESPONSE-PORT`、`CHANGE-REQUEST`、
-非 Binding 方法）。
+非 Binding 方法）。`--check-fingerprint` 管**请求校验**，`--fingerprint` 管**响应输出**，两者独立
+可组合（开启响应输出不会校验请求；开启请求校验不会自动输出响应指纹）。
 
 **`--check-fingerprint`**（RFC 5389 §15.5）
 
@@ -124,6 +130,38 @@ SOFTWARE、FINGERPRINT、ICE 簇、鉴权簇、420、`PADDING`、`RESPONSE-PORT`
 - **结构错误**（`FINGERPRINT` 后面还有属性、或值不是 4 字节）永远 `400`：客户端连消息边界都算错了，
   静默丢弃只会让它以为路径不通。
 - TCP 上同样校验；drop 模式下该帧不回包，连接保持（后续帧照常处理）。
+
+**`--fingerprint`**（响应输出，coturn 同名语义）
+
+- 开启后，`decide_guarded` 决策路径的所有成功/错误响应（Binding 的 200、300、400、401、420、438，
+  以及反射防护产出的 400；不支持方法时该 method 自己的 `<method> Error Response 400`）在全部
+  属性/签名/`PADDING` 完成之后追加 `FINGERPRINT (0x8028)`，保证它是**最后一个属性**：认证响应
+  顺序为 `… MESSAGE-INTEGRITY [PADDING] FINGERPRINT`（符合 RFC 8489 §9 的 MI 后例外），HMAC
+  覆盖范围与校验逻辑不变。
+- 超大 `PADDING`（接近 `u16::MAX`）时响应编码器会为之后追加的属性预留字节（`--fingerprint` 的
+  8 字节，以及认证响应的 `MESSAGE-INTEGRITY`/`MESSAGE-INTEGRITY-SHA256`）：`PADDING` 被 clamp 到
+  仍能编码的长度，响应末尾仍带有效 `FINGERPRINT`；反射防护估算用同一预留路径，估算=实发。
+  `append_fingerprint` 只处理结构合法（长度与头部 `Length` 一致、4 字节对齐、尚无末位
+  `FINGERPRINT`）的帧，畸形帧原样返回（不“修复”）。
+- CRC 规则与请求侧相同：头部 `Message Length` 先加 8（已计入 FINGERPRINT），CRC 覆盖该属性之前的
+  全部字节，`CRC32(...) XOR 0x5354554e`。
+- **`500 Server Error` 不追加**：它在 `decide` 之下的编码/发送失败路径产生，保持固定 40 字节
+  （`Server Error` 文案）；**TURN 响应不追加**：TURN 状态机自有响应构造，`--fingerprint` 只覆盖
+  `decide_guarded` 决策路径（见 [TURN](turn.md)）。
+- 反射防护的估算与实发一致（开启时每个候选响应 +8 字节）：28 字节 `--alt-listen` 探针 68+8=76
+  仍在默认 `allowed(28)=76` 内；40 字节探针 88+8=96 超过 `allowed(40)=88`，按真实估算拒绝（回调
+  `--reflect-ratio` / `--allow` 调整），`rate-limit.md` 有边界表。
+- `--check-fingerprint` 与 `--fingerprint` 组合：合法请求指纹 → 200 + 响应指纹；错误/非末位请求
+  指纹 → 400（或 drop）且 400 响应同样带响应指纹。
+
+**`--no-software-attribute`**（coturn 4.6.1 同名语义）
+
+- 开启后 STUN Binding **成功**响应省略 `SOFTWARE`（含反射防护小探针路径；优先级高于“小探针省略”
+  逻辑）。错误响应本来就不带 `SOFTWARE`，不受影响。
+- **只覆盖 STUN Binding**：TURN 成功响应仍按 RFC 8656 §14.10 SHOULD 带 `SOFTWARE`（与 coturn 全局
+  隐藏的差异登记为边界）；TURN 语义不变。
+- 默认关闭时 `SOFTWARE` 规则与冻结字节完全不变；可与 `--fingerprint` / `--mapped-address` /
+  RFC 5780 组合（顺序：`XOR/MAPPED/ORIGIN/OTHER → SOFTWARE(可省) → PADDING → FINGERPRINT`）。
 
 **`--alternate-server <ip:port>`**（RFC 5389 §15.6/§15.11、RFC 8489 §14.8/§10）
 
@@ -189,6 +227,8 @@ TURN 侧能做的都已经做了（UDP/TCP/`turns:`/DTLS 中继、REST 临时凭
   首尾空格是数据、不会被 trim。
 - 鉴权开启时 `500 Server Error` **不签名**：它在 `decide` 之下的编码/发送失败路径上产生，
   那里拿不到本次请求的 identity；客户端应按「内部错误」处理而不是验签。
-- `FINGERPRINT` 默认**不校验**（保持字节兼容），需要显式 `--check-fingerprint`。
+- `FINGERPRINT` 默认**不校验、也不输出**（保持字节兼容），需要显式 `--check-fingerprint`（请求校验）
+  或 `--fingerprint`（响应输出）。响应输出只覆盖 `decide_guarded` 的 STUN 决策路径（Binding 成功/
+  错误响应与不支持方法的 `<method> Error Response 400`；`500` 与 TURN 响应除外）。
 - `ALTERNATE-SERVER` 只接受 `ip:port` 形式，且只用一个目标（RFC 也允许 domain 形式）。
 - `RESPONSE-PORT` 在 **TCP** 上忽略（回包只能沿原连接返回；§5 的这套机制只定义在 UDP 上）。

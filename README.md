@@ -56,12 +56,13 @@ Release 的 `rstun-full-*` 或镜像）：
 ## 协议行为（摘要）
 
 一句话：**每个 `Binding Request` 得到 `Binding Success Response`（`0x0101`）+
-`XOR-MAPPED-ADDRESS` + `SOFTWARE: rstun/<version>`**；其余细节按主题分章，行为表**只在文档站维护**
-（单一真源，README 不再重复）：
+`XOR-MAPPED-ADDRESS` + `SOFTWARE: rstun/<version>`**（`--no-software-attribute` 可省略 `SOFTWARE`，
+`--fingerprint` 可在响应末尾追加 `FINGERPRINT` —— 两者默认关闭，不改默认字节）；其余细节按主题分章，
+行为表**只在文档站维护**（单一真源，README 不再重复）：
 
 | 主题 | 内容 | 文档 |
 | --- | --- | --- |
-| 协议行为 | 请求 → 响应表、RFC 5389/5780/8489/8445 覆盖、错误码矩阵（300/400/401/420/438/500）、420 的已知属性表、`--mapped-address` / `--check-fingerprint` / `--alternate-server` | [`docs/book/src/protocol.md`](docs/book/src/protocol.md) |
+| 协议行为 | 请求 → 响应表、RFC 5389/5780/8489/8445 覆盖、错误码矩阵（300/400/401/420/438/500）、420 的已知属性表、`--mapped-address` / `--no-software-attribute` / `--check-fingerprint` / `--fingerprint` / `--alternate-server` | [`docs/book/src/protocol.md`](docs/book/src/protocol.md) |
 | 鉴权 | 短期 / 长期凭据、`--auth-file`、SHA256 / USERHASH、nonce | [`docs/book/src/auth.md`](docs/book/src/auth.md) |
 | RFC 5780 | 四 socket、`CHANGE-REQUEST` / `RESPONSE-PORT` / `PADDING` | [`docs/book/src/nat-discovery.md`](docs/book/src/nat-discovery.md) |
 | 抗滥用 | 限速、在途上限、反射防护、allow/deny | [`docs/book/src/rate-limit.md`](docs/book/src/rate-limit.md) |
@@ -525,10 +526,10 @@ OpenSSL/libssl-dev）。引入它们的原因：鉴权要 HMAC-SHA1、HMAC-SHA25
 ## 测试
 
 ```bash
-cargo test                        # lean（默认）：351 个单测
-cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：360 个
-# lean：3 crc32 + 31 protocol + 12 rfc5780 + 20 auth + 27 limit + 34 ops + 69 turn + 40 cluster + 5 cluster_config + 102 服务测试 + 8 interop
-# full：服务测试 102→110（+10 个 TLS/DTLS/证书用例、少 2 个 lean-only 拒绝用例）、ops 34→35（+1 个证书用例），共 360
+cargo test                        # lean（默认）：370 个单测
+cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：381 个
+# lean：3 crc32 + 38 protocol + 12 rfc5780 + 20 auth + 27 limit + 35 ops + 69 turn + 40 cluster + 5 cluster_config + 113 服务测试 + 8 interop
+# full：服务测试 113→123（+TLS/DTLS/证书用例；含 Binding over TLS/DTLS 回退测试、少 2 个 lean-only 拒绝用例）、ops 35→36（+1 个证书用例），共 381
 ```
 
 覆盖：
@@ -591,12 +592,22 @@ cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验�
   并能解出我们的 `300`（`ErrorCode 300` + `AlternateServer`）与 `500`（`ErrorCode 500`）。
 - **协议闭环**：`crc32` 用 RFC 5769 §2.1 的 FINGERPRINT 常量锁死（`crc32(prefix)^0x5354554e
   == 0xe57a3bcf`）；`check_fingerprint` 覆盖 absent / 合法 / 错值 / 非末位 / 重复 / 长度非 4；
+  `--fingerprint` 响应输出（默认关闭字节不变；200/300/400/401/420/438 与反射 400 末位合法指纹、
+  独立重算 CRC、`PADDING`/MI 组合仍可验签、与 `--check-fingerprint` 组合；`500` 固定 40 字节不追加，
+  TURN 响应不变）；`--no-software-attribute` 省略 STUN Binding 成功响应 `SOFTWARE`（默认字节不变，
+  与 `--fingerprint`/`--mapped-address`/RFC 5780 组合）；反射防护估值含指纹 +8 字节（28B alt 探针
+  76 压线通过、40B 探针 96 超限拒绝、拒绝 400 的严格放大检查按 48 字节计）；超大 `PADDING`
+  为 MI+fingerprint 预留并 clamp（响应可编码、末位指纹有效）；`500` 固定 40B / TURN 响应不受
+  `--fingerprint` 与 `--no-software-attribute` 影响；
   UDP e2e 五态（合法 200、错值 400、非末位 400、drop 无响应且有计数、默认关闭时字节不变）；
   `300` 双模式（默认严格：需鉴权且响应按请求所用 MI/MI-SHA256 签名、目标同址族、无凭据
   401/400；显式 `--alternate-allow-anonymous` 保留未签名的 pre-auth 300，需配合
   `--alternate-server`；启动校验拒绝半配置）、重定向优先于 `CHANGE-REQUEST`/420、
   非 Binding 仍 400；`500` 的映射表（三种地址错误不映射、其余映射）与 40 字节响应，
   以及 Linux 上真实 `send_to` 失败（`RESPONSE-PORT 0`）触发 500 的 e2e。
+- **Binding over TLS/DTLS（full）**：真实 `tokio-rustls` / `webrtc-dtls` 连接 -> `--turn` TLS/DTLS
+  监听上的非 TURN Binding 帧落到 `decide_guarded`：匿名得到 401 挑战（REALM/NONCE/
+  PASSWORD-ALGORITHMS），长期凭据签名得到 200 + `XOR-MAPPED-ADDRESS` + 可验签 `MESSAGE-INTEGRITY`。
 - **抗滥用（`limit`）**：令牌桶速率/突发边界、空闲超 TTL 重置、**时钟回退不多发令牌**、
   条目上限与「回收到最久未用」、64 分片分散、CIDR 最长前缀 + deny 赢平局 + IPv6 +
   v4-mapped 归一化、`--allow` 只跳过每源桶（全局限速/在途上限不跳过）、

@@ -118,6 +118,8 @@ recv → 名单（deny 优先 → 直接拒；allow 命中 → 跳过每源桶�
   都照旧带 `SOFTWARE`（实测：无 `--alt-listen` 的 TCP + 28B `RESPONSE-PORT` → 52 字节含
   `SOFTWARE`；`--alt-listen --tcp` 的同一探针含 `MAPPED-ADDRESS` + RFC 5780 对 → 88 字节；
   UDP 无 alt + 28B `CHANGE-REQUEST` → 56 字节的 `420`）。
+- 另有显式开关 `--no-software-attribute`（默认关闭）：开启后**所有** STUN Binding 成功响应都不带
+  `SOFTWARE`（优先级高于上面的小探针逻辑）；默认关闭时上述规则与字节冻结完全不变。
 
 边界与已知项：
 
@@ -135,7 +137,24 @@ recv → 名单（deny 优先 → 直接拒；allow 命中 → 跳过每源桶�
   仍受本防护管辖：严格模式估算取「签名后的 300」与「401 挑战」的较大者，匿名 opt-in 模式按实发
   未签名 300。
 - **`500 Server Error` 固定 40 字节**（`ERROR-CODE` 只有一句固定文案），且只在原本「回不了包」的
-  路径出现；请求 < 20 字节根本不会被解析，所以它不构成新的放大面。
+  路径出现；请求 < 20 字节根本不会被解析，所以它不构成新的放大面。`--fingerprint` 不追加到 500
+  （固定 40 字节不变）。
+- **`--fingerprint` 的 +8 字节已计入估算**：开启后每个候选响应（成功 / 401 挑战 / 300 严格与匿名 /
+  400 拒绝）都多 8 字节，估算与实发一致。字节边界随之移动：
+
+  | 场景（`--fingerprint` 开启） | 请求 | 响应 | `allowed = max(len×2, len+48)` | 结果 |
+  | --- | --- | --- | --- | --- |
+  | `--alt-listen`，28 字节探针 | 28 | **76**（68+8） | 76 | 放行（压线） |
+  | `--alt-listen`，40 字节探针 | 40 | **96**（88+8） | 88 | 拒绝（回 48 字节的 400+指纹） |
+  | 无 alt-listen，28 字节探针 | 28 | **40**（32+8） | 76 | 放行 |
+  | 拒绝回包的放大检查 | 40 | **48**（40+8） | 严格 `40 × ratio`（无 48 余量） | `ratio=1.1` 时 48 > 44 → 静默丢弃 |
+
+  需求更大的边界时用 `--reflect-ratio` 或 `--allow` 调整；`REFLECT_ALLOWANCE` 保持 48 不变。
+  超大 `PADDING` 时响应编码器为 `FINGERPRINT`（以及认证签名）预留字节并同步 clamp `PADDING`，
+  估算与实发仍一致（不会出现“估算 +8 但实际被 clamp 掉指纹”的偏差）。
+- **`--no-software-attribute` 只影响 STUN Binding 成功响应**（省略 20 字节 `SOFTWARE`）：反射估算
+  与实发共用 `answer_software`，因此估算同步变小（如 `--alt-listen` 40 字节探针 88 → 68）；错误响应
+  本就不带 `SOFTWARE`，TURN 成功响应仍带（见 [协议行为](protocol.md)）。
 - 未启用 RFC 5780（既无 `--alt-listen` 也非集群 `--alt-peer` 联邦）时 `CHANGE-REQUEST` 无法换源
   （我们没有第二个地址/代发成员），也不再被本防护管辖：UDP 上按 RFC 5780 §6 回固定 56 字节的
   `420`（非 plan socket 同理），否则 28 字节的普通探针会被白拒。

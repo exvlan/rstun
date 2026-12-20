@@ -225,6 +225,7 @@ ALLOW_NON_RSTUN = {
     "--ref": "gh workflow run --ref <tag>（发布演练/补发 crate、release-prep 从 tag 树构建）",
     "--release": "cargo build --release",
     "--rm": "docker run --rm",
+    "--secure-stun": "coturn turnserver --secure-stun（docs/book/src/auth.md、faq.md 的对照说明）",
     "--server-arg": "script/lab/rstun-load.sh --server-arg ARG（追加服务端参数；script/lab/README.md）",
     "--server-b": "script/lab/rstun-turn-probe.py --server-b（多成员联邦探针的 B 成员地址；script/lab/README.md）",
     "--server-c": "script/lab/rstun-turn-probe.py --server-c（多成员联邦探针的 C 成员地址；script/lab/README.md）",
