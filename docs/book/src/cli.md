@@ -76,6 +76,22 @@ Options:
           transaction id. Unauthenticated basic STUN only: cannot be combined with authentication,
           --turn or --alternate-server. UDP only (never TCP/TLS/DTLS)
 
+      --allow-anonymous-stun
+          allow unauthenticated Binding even with credentials/TURN (coturn's default with
+          --secure-stun off); opt-in, unsigned 200. Needs --turn; TURN methods still require
+          long-term credentials. Cannot combine with --no-stun or --alternate-server /
+          --alternate-allow-anonymous
+
+      --no-stun
+          TURN-only: ignore STUN Binding requests (no response) on every TURN listener, including
+          DTLS; TURN methods unchanged. Needs --turn and cannot combine with STUN-only
+          listeners/options
+
+      --no-udp
+          do not bind plain UDP listeners (STUN/TURN UDP); TCP and explicit TLS/DTLS listeners are
+          unchanged. Needs at least one other client listener; cannot combine with --rfc3489-compat
+          or RFC 5780 --alt-* flags
+
       --no-software-attribute
           omit SOFTWARE from STUN Binding success responses (coturn --no-software-attribute); off by
           default (response bytes stay unchanged). TURN responses still carry SOFTWARE
@@ -285,7 +301,6 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-
 ```
 
 - 裸 `rstun`（无子命令）**打印帮助并以退出码 2 结束**：不给参数属于用法错误，
@@ -315,6 +330,31 @@ Options:
   要求已配置任一鉴权方式（长期 `--realm` + `--auth-secret` + 用户，或短期
   `--auth-user`/`--auth-pass`），匿名回退需显式 `--alternate-allow-anonymous`
   （见 [协议行为](protocol.md) 与 [鉴权](auth.md)）。
+- **运维模式开关**（三者默认关闭，开启时启动日志各有明确 info 行；环境变量
+  `RSTUN_ALLOW_ANONYMOUS_STUN` / `RSTUN_NO_STUN` / `RSTUN_NO_UDP`，遵循既有
+  `1/true/yes/on`、空值视为未设置、CLI 优先规则；全部互斥/依赖校验先于任何绑定）：
+  - `--allow-anonymous-stun`：配了凭据/`--turn` 时仍把全部传输上的 STUN Binding 当匿名请求处理
+    （直接 200 未签名，不查凭据、不计 auth 计数，带伪造/错误凭据属性也按匿名，不返回 401/438）；
+    TURN 方法（Allocate/Refresh/CreatePermission/ChannelBind/Connect/ConnectionBind）与
+    ChannelData 仍强制长期凭据。要求 `--turn`；拒绝与 `--no-stun`、`--alternate-server` /
+    `--alternate-allow-anonymous` 共存。反射防护按实际匿名成功响应估算（不按不会发出的 401）。
+  - `--no-stun`：TURN-only。所有入口（明文 UDP/TCP、TURN TLS/DTLS）上的现代 Binding 请求无响应
+    并计 `ignored`；TURN DTLS 上无 cookie Binding 不再回 500（无 cookie TURN 方法仍按 RFC 8489
+    §11 回 500）；stream 连接保持打开，后续 TURN 帧照常处理。要求 `--turn`；拒绝
+    `--allow-anonymous-stun`、`--rfc3489-compat`、`--stun-tls-listen`、`--stun-dtls-listen`、
+    `--alternate-server`/`--alternate-allow-anonymous`、RFC 5780 `--alt-listen`/`--alt-peer`/
+    `--alt-port` 以及 STUN-only 响应/反射选项（`--mapped-address`、`--no-software-attribute`、
+    `--check-fingerprint`、`--fingerprint`、`--reflect-min-request`、`--reflect-ratio`）。
+    允许 `--tcp`、TURN TLS/DTLS 监听、TURN 配额/REST/集群、限速/在途/`--allow`/`--deny`。
+  - `--no-udp`：不绑定普通明文 UDP 监听（`--listen`/`--listen-v6` 的 UDP 侧与默认
+    `0.0.0.0:3478` 的 UDP）；TURN 中继内部 UDP socket 与显式 `--turn-dtls-listen` /
+    `--stun-dtls-listen` 的 DTLS 监听不受影响。必须至少保留一个其他客户端入口（`--tcp` 或任一
+    TURN/STUN TLS/DTLS 监听）；拒绝 `--rfc3489-compat` 与 RFC 5780 `--alt-listen`/`--alt-peer`/
+    `--alt-port`。`/healthz` 的 listener 计数与 `/metrics` 只反映实际启动的监听。
+  - coturn 对照：rstun 默认“配了凭据即保护 Binding”等价 coturn 常开 `--secure-stun`，匿名形态用
+    `--allow-anonymous-stun`（opt-in）显式选择；`--no-stun` 与 `--no-udp` 语义与 coturn 同名开关
+    一致。coturn 的 `--no-tcp` / `--no-tls` / `--no-dtls` 在 rstun 对应“不传 opt-in 监听 flag”，
+    `--stun-only` 对应“不传 `--turn`”，因此 rstun 不设这些 no-op flag。
 - **独立 STUN over TLS/DTLS**：`--stun-tls-listen <ADDR>`（可重复）与
   `--stun-dtls-listen <ADDR>`（可重复）分别启动 STUN-over-TLS（TCP 流分帧）与
   STUN-over-DTLS（1.2，一 datagram 一条消息）监听；**不需要 `--turn`，也不需要配置鉴权**

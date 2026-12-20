@@ -8,6 +8,7 @@
 ## 1. Scope / Trigger
 
 - 修改 `src/auth.rs`、`decide`/TURN 的鉴权段、401/438 构造、响应签名；
+- 修改 `ServerContext::binding_requires_auth()` / `--allow-anonymous-stun`（Binding 匿名解耦）；
 - 新增凭据配置、nonce 参数、算法协商、nonce cookie/安全特性位；
 - 任何会改变「无凭据配置时的字节」的改动。
 
@@ -26,6 +27,7 @@
 | 请求/响应开销 | `Auth::response_integrity_overhead(&Message)` 按响应选择规则返回 **估算上界** 0/24/36，供 `reflect_guard` 使用；`decide` 成功路径按已认证 `Identity.integrity` 精确预留与封签。畸形/被篡改 `PASSWORD-*` 请求实际走 bid-down 400（不签名），此时估算可高于实发但不会低估 |
 | nonce cookie | 13 字符 = `obMatJos2` + 4 字符标准 base64(24 位安全特性)。按已核实勘误 6290（bit0 最低位、bit23 最高位）：Password algorithms = bit0、Username anonymity = bit1 → 本服务恒为 `0x000003` → `obMatJos2AAAD` |
 | nonce 值 | 35 字符：`cookie(13) + base64url(expiry(5B) \| tag(11B))`。tag = `HMAC-SHA256(secret, "rstun-nonce-v2" \| features_be3 \| expiry_be5 \| family(1) \| client_ip_octets \| client_port_be2 \| password_algorithms_value())[..11]`；**绑定源 `IP:port`、安全特性、当前广告算法列表**；默认 1h，严格 `now >= expiry` 即过期；旧 22 字符格式/篡改 cookie/特性/列表/端口/过期时间均 Invalid → 401 |
+| `--allow-anonymous-stun` | 仅 `--turn`（必为长期凭据）下可用；启动期拒绝 `--no-stun`、`--alternate-server`、`--alternate-allow-anonymous`。`binding_requires_auth() = auth.is_some() && !allow_anonymous_stun`：开启后所有传输上的 Binding 直接匿名（不 `auth.verify`、不增 auth 计数、即使带伪造/错误凭据属性也不 401/438），响应按未签名 200 模板；TURN 方法仍用 `context.auth`。默认关闭时既有 401/438/签名 200 与字节冻结不变 |
 | 401 | `ERROR-CODE 401` + `REALM` + `NONCE` + `PASSWORD-ALGORITHMS`（长期）；短期只有 `ERROR-CODE`；失败响应不签名 |
 | 438 | `ERROR-CODE 438` + `REALM` + `NONCE` + `PASSWORD-ALGORITHMS`（§9.2.4）|
 | 签名范围 | `MESSAGE-INTEGRITY`：Length 已含 MI，HMAC 覆盖到 MI 之前；`MI-SHA256` 同理；响应同样签名 |
@@ -48,6 +50,8 @@
 | 请求状态 | 响应 |
 | --- | --- |
 | 未配凭据 | 不做任何鉴权判定；带伪造 MI 的请求与裸请求**逐字节相同** |
+| 配了凭据且 `--allow-anonymous-stun` | Binding 视为匿名（不查凭据、不计数），未签名 200 + `XOR-MAPPED-ADDRESS` + `SOFTWARE`（仍受其他响应开关/RFC 5780 影响）；TURN 方法仍按本表强制长期凭据 |
+| 配了凭据但未开 `--allow-anonymous-stun` | 既有行为（默认等价 coturn 常开 `--secure-stun`）：未认证 Binding 401，认证请求签名 200 |
 | 长期：无 MI/MI-SHA256 | 401（挑战）|
 | 长期：有 MI 但缺 `USERNAME`/`USERHASH`（至少一个）、`REALM`、`NONCE` | **400** |
 | 长期：nonce 结构/签名无效（含 cookie/特性/广告列表/端口不匹配、篡改、旧 22 字符格式） | 401 |
@@ -86,6 +90,8 @@
 | 401 体积 | **108B**（realm `example.org`，35 字符 nonce），对 20B 请求 **5.40×** / 对 28B **3.86×**；README 要求「开鉴权须配限速」|
 | 反射估算 | 挑战按 108B；签名成功/300 按 `response_integrity_overhead` 24/36（非 60）取保守上界；合法认证路径估算=实发，畸形 bid-down 400 未签名时可能高估 |
 | `--alternate-server` 严格模式未配鉴权 | 启动失败（先于端口绑定；提示长期或短期凭据或 `--alternate-allow-anonymous`）|
+| `--allow-anonymous-stun` 无 `--turn` / 与 `--no-stun` / 与 `--alternate-server` 或 `--alternate-allow-anonymous` | 启动失败（先于绑定），错误明确说明依赖/互斥 |
+| 反射防护 + `--allow-anonymous-stun` | `reflect_guard` 按 `binding_requires_auth()` 估算：匿名模式不再按 108B 的 401 挑战高估，改用实际匿名成功响应大小；准入/限速/在途/FINGERPRINT 顺序不变 |
 | `--auth-file` | 每行 `user:password`；只去行尾 `\r`，**保留口令首尾空格**；`#` 注释 |
 | OpaqueString/PRECIS | 文档口径为 RFC 8265；实现按 UTF-8 字节原样使用，**不做规范化**（非 ASCII 凭据客户端先规范化）|
 
@@ -154,6 +160,7 @@
     测试名：`binding_over_tls_uses_the_stun_auth_path`、`binding_over_dtls_uses_the_stun_auth_path`、
     `stun_over_tls_uses_the_shared_decision_path`、`stun_over_dtls_uses_the_stun_auth_path`。
 18. `stun-types` 互操作：legacy SHA1 + 显式 SHA256 协商各一条，响应可被第三方 `validate_integrity` 验签。
+19. `--allow-anonymous-stun`：真实 UDP + TURN 下匿名/带伪造凭据属性 Binding 均未签名 200、auth 计数不增长，TURN Allocate 仍 401→合法长期凭据成功；full 下真实 TURN TLS 与 TURN DTLS 同一共享路径验证；反射估算按匿名成功响应；启动校验拒绝无 `--turn`/`--no-stun`/alternate 组合；默认关闭时既有 401/438/签名测试不变。
 
 ## 7. Wrong vs Correct
 

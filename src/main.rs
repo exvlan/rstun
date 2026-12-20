@@ -221,6 +221,25 @@ struct Args {
     #[arg(long)]
     rfc3489_compat: bool,
 
+    /// allow unauthenticated Binding even with credentials/TURN (coturn's
+    /// default with --secure-stun off); opt-in, unsigned 200. Needs --turn;
+    /// TURN methods still require long-term credentials. Cannot combine with
+    /// --no-stun or --alternate-server / --alternate-allow-anonymous
+    #[arg(long)]
+    allow_anonymous_stun: bool,
+
+    /// TURN-only: ignore STUN Binding requests (no response) on every TURN
+    /// listener, including DTLS; TURN methods unchanged. Needs --turn and
+    /// cannot combine with STUN-only listeners/options
+    #[arg(long)]
+    no_stun: bool,
+
+    /// do not bind plain UDP listeners (STUN/TURN UDP); TCP and explicit
+    /// TLS/DTLS listeners are unchanged. Needs at least one other client
+    /// listener; cannot combine with --rfc3489-compat or RFC 5780 --alt-* flags
+    #[arg(long)]
+    no_udp: bool,
+
     /// omit SOFTWARE from STUN Binding success responses (coturn
     /// --no-software-attribute); off by default (response bytes stay
     /// unchanged). TURN responses still carry SOFTWARE
@@ -881,6 +900,21 @@ struct ServerContext {
     /// attributes are ignored exactly as before (RFC 5389 §10.2.2 allows a
     /// client to send them unprompted).
     auth: Option<auth::Auth>,
+    /// `--allow-anonymous-stun`: treat every Binding request as anonymous even
+    /// with credentials/TURN configured (unsigned 200, no auth counting). TURN
+    /// methods still require long-term credentials via `auth`.
+    allow_anonymous_stun: bool,
+    /// `--no-stun`: ignore modern Binding requests (no response) on every
+    /// TURN listener; TURN methods and ChannelData are unchanged.
+    no_stun: bool,
+}
+
+impl ServerContext {
+    /// Binding requires authentication iff credentials are configured and
+    /// `--allow-anonymous-stun` is not set. TURN methods always use `auth`.
+    fn binding_requires_auth(&self) -> bool {
+        self.auth.is_some() && !self.allow_anonymous_stun
+    }
 }
 
 impl ServerContext {
@@ -1151,26 +1185,32 @@ fn bind(
     plan: Option<rfc5780::Plan>,
     federation_socket: Option<SocketAddr>,
     tcp: bool,
+    udp_enabled: bool,
 ) -> std::io::Result<Bound> {
     let mut udp_addresses: Vec<SocketAddr> = Vec::with_capacity(addresses.len() + 5);
     let mut tcp_addresses: Vec<SocketAddr> = Vec::with_capacity(addresses.len() + 4);
     if let Some(plan) = plan {
-        udp_addresses.extend(plan.sockets());
+        if udp_enabled {
+            udp_addresses.extend(plan.sockets());
+        }
         if tcp {
             tcp_addresses.extend(plan.tcp_listeners());
         }
     }
-    if let Some(address) = federation_socket
+    if udp_enabled
+        && let Some(address) = federation_socket
         && !udp_addresses.contains(&address)
     {
         // Federated RFC 5780: the participant's own alt-port socket (STUN
         // Binding only; no TURN, no TCP listener).
         udp_addresses.push(address);
     }
-    // 普通 Binding 的地址（多 v4 / 全部 v6）：已在计划的 socket 集合里就跳过。
-    for address in addresses {
-        if !udp_addresses.contains(address) {
-            udp_addresses.push(*address);
+    if udp_enabled {
+        // 普通 Binding 的地址（多 v4 / 全部 v6）：已在计划的 socket 集合里就跳过。
+        for address in addresses {
+            if !udp_addresses.contains(address) {
+                udp_addresses.push(*address);
+            }
         }
     }
     if tcp {
@@ -1306,6 +1346,138 @@ fn validate_rfc3489_compat(args: &Args, auth_configured: bool) -> Result<(), Str
              combined with authentication / --turn / --alternate-server"
                 .to_string(),
         );
+    }
+    Ok(())
+}
+
+/// Validate the operational mode switches `--allow-anonymous-stun`,
+/// `--no-stun` and `--no-udp`.
+///
+/// All three are opt-in and change a whole deployment mode, so their
+/// dependencies and mutual exclusions are checked before any socket is bound
+/// (design §2.2). Every refusal names the offending flags; secrets are never
+/// echoed.
+fn validate_mode_switches(args: &Args) -> Result<(), String> {
+    if args.allow_anonymous_stun && args.no_stun {
+        return Err(
+            "--allow-anonymous-stun and --no-stun are mutually exclusive: one answers anonymous \
+             Binding requests, the other ignores every Binding request"
+                .to_string(),
+        );
+    }
+    if args.allow_anonymous_stun {
+        if !args.turn {
+            return Err(
+                "--allow-anonymous-stun needs --turn (without TURN the configured credentials \
+                 already protect every Binding; omit credentials for anonymous STUN)"
+                    .to_string(),
+            );
+        }
+        if !args.alternate_server.is_empty() || args.alternate_allow_anonymous {
+            return Err(
+                "--allow-anonymous-stun cannot be combined with --alternate-server or \
+                 --alternate-allow-anonymous (use --alternate-server with \
+                 --alternate-allow-anonymous for an anonymous 300 Try Alternate)"
+                    .to_string(),
+            );
+        }
+    }
+    if args.no_stun {
+        if !args.turn {
+            return Err(
+                "--no-stun needs --turn (without TURN there would be no service)".to_string(),
+            );
+        }
+        let mut conflicts: Vec<&str> = Vec::new();
+        if args.allow_anonymous_stun {
+            conflicts.push("--allow-anonymous-stun");
+        }
+        if args.rfc3489_compat {
+            conflicts.push("--rfc3489-compat");
+        }
+        if !args.stun_tls_listen.is_empty() {
+            conflicts.push("--stun-tls-listen");
+        }
+        if !args.stun_dtls_listen.is_empty() {
+            conflicts.push("--stun-dtls-listen");
+        }
+        if !args.alternate_server.is_empty() {
+            conflicts.push("--alternate-server");
+        }
+        if args.alternate_allow_anonymous {
+            conflicts.push("--alternate-allow-anonymous");
+        }
+        if args.alt_listen.is_some() {
+            conflicts.push("--alt-listen");
+        }
+        if args.alt_peer.is_some() {
+            conflicts.push("--alt-peer");
+        }
+        if args.alt_port.is_some() {
+            conflicts.push("--alt-port");
+        }
+        if args.mapped_address {
+            conflicts.push("--mapped-address");
+        }
+        if args.no_software_attribute {
+            conflicts.push("--no-software-attribute");
+        }
+        if args.check_fingerprint {
+            conflicts.push("--check-fingerprint");
+        }
+        if args.fingerprint {
+            conflicts.push("--fingerprint");
+        }
+        if args.reflect_min_request.is_some() {
+            conflicts.push("--reflect-min-request");
+        }
+        if args.reflect_ratio.is_some() {
+            conflicts.push("--reflect-ratio");
+        }
+        if !conflicts.is_empty() {
+            return Err(format!(
+                "--no-stun is TURN-only and cannot be combined with STUN-only options: {}",
+                conflicts.join(", ")
+            ));
+        }
+    }
+    if args.no_udp {
+        if args.rfc3489_compat {
+            return Err(
+                "--no-udp cannot be combined with --rfc3489-compat: RFC 3489 classic \
+                 compatibility is plain UDP only"
+                    .to_string(),
+            );
+        }
+        let mut conflicts: Vec<&str> = Vec::new();
+        if args.alt_listen.is_some() {
+            conflicts.push("--alt-listen");
+        }
+        if args.alt_peer.is_some() {
+            conflicts.push("--alt-peer");
+        }
+        if args.alt_port.is_some() {
+            conflicts.push("--alt-port");
+        }
+        if !conflicts.is_empty() {
+            return Err(format!(
+                "--no-udp cannot be combined with RFC 5780 / federation options that need UDP \
+                 sockets: {}",
+                conflicts.join(", ")
+            ));
+        }
+        let has_other_listener = args.tcp
+            || !args.turn_tls_listen.is_empty()
+            || !args.turn_dtls_listen.is_empty()
+            || !args.stun_tls_listen.is_empty()
+            || !args.stun_dtls_listen.is_empty();
+        if !has_other_listener {
+            return Err(
+                "--no-udp leaves no client listener: add --tcp, --turn-tls-listen, \
+                 --turn-dtls-listen, --stun-tls-listen or --stun-dtls-listen"
+                    .to_string(),
+            );
+        }
     }
     Ok(())
 }
@@ -1996,6 +2168,10 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         tracing::error!(%message, "rstun: invalid RFC 3489 compatibility configuration");
         return ExitCode::FAILURE;
     }
+    if let Err(message) = validate_mode_switches(&args) {
+        tracing::error!(%message, "rstun: invalid operation mode configuration");
+        return ExitCode::FAILURE;
+    }
     // Secure-listener configuration is validated before any socket is bound:
     // a lean build, an incomplete cert/key pair or a poll interval without a
     // secure listener is a refused start, never a silent plaintext fallback.
@@ -2091,7 +2267,8 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         }
     };
 
-    let Bound { udp, tcp } = match bind(&addresses, plan, federation_socket, args.tcp) {
+    let Bound { udp, tcp } = match bind(&addresses, plan, federation_socket, args.tcp, !args.no_udp)
+    {
         Ok(bound) => bound,
         Err(error) => {
             tracing::error!(%error, "rstun: failed to bind");
@@ -2113,6 +2290,8 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         alternate_server,
         alternate_allow_anonymous: args.alternate_allow_anonymous,
         auth,
+        allow_anonymous_stun: args.allow_anonymous_stun,
+        no_stun: args.no_stun,
     });
     let mut tasks = Vec::new();
     let mut listeners = Vec::new();
@@ -2383,6 +2562,15 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
     }
     if args.rfc3489_compat {
         tracing::info!("rstun: RFC 3489 classic Binding compatibility enabled (--rfc3489-compat)");
+    }
+    if args.allow_anonymous_stun {
+        tracing::info!("rstun: anonymous STUN Binding allowed (--allow-anonymous-stun)");
+    }
+    if args.no_stun {
+        tracing::info!("rstun: TURN-only mode: STUN Binding ignored (--no-stun)");
+    }
+    if args.no_udp {
+        tracing::info!("rstun: plain UDP listeners disabled (--no-udp)");
     }
     if let Some(action) = fingerprint {
         tracing::info!(
@@ -2801,6 +2989,19 @@ fn decide(
         )));
     }
 
+    // `--no-stun` (TURN-only): modern Binding requests get no response at all.
+    // Placed after the method check and before alternate/auth so no 200/300/401
+    // can be produced; TURN methods were consumed by the TURN dispatcher before
+    // reaching this fallback.
+    if context.no_stun {
+        tracing::debug!(
+            %peer,
+            transaction_id = %message.transaction_id,
+            "rstun: Binding ignored (--no-stun)"
+        );
+        return Ok(Decision::Ignore("--no-stun: Binding disabled"));
+    }
+
     // `--alternate-allow-anonymous` (explicit opt-in): keep the legacy
     // pre-auth, unsigned redirect. It is a documented deviation from RFC 5389
     // §15.6 / RFC 8489 §14.8, and still must not emit `ALTERNATE-SERVER` for a
@@ -2841,7 +3042,7 @@ fn decide(
     // `check_rates`), which is what keeps a 401 flood inside the guard: the
     // answer may be bigger than the request, but not more frequent.
     let identity = match &context.auth {
-        None => None,
+        Some(_) if !context.binding_requires_auth() => None,
         Some(auth) => {
             // One clock read per request: the challenge/438 nonce must be issued
             // against the same instant that judged the request's own nonce.
@@ -2878,6 +3079,7 @@ fn decide(
                 }
             }
         }
+        None => None,
     };
 
     // Strict `--alternate-server` (default): RFC 5389 §15.6 / RFC 8489 §14.8
@@ -3369,10 +3571,14 @@ fn reflect_guard(
         inbound.transport,
         context,
     );
-    let integrity_reserve = context
-        .auth
-        .as_ref()
-        .map_or(0, |auth| auth.response_integrity_overhead(message));
+    let integrity_reserve = if context.binding_requires_auth() {
+        context
+            .auth
+            .as_ref()
+            .map_or(0, |auth| auth.response_integrity_overhead(message))
+    } else {
+        0
+    };
     let success = protocol::binding_success_response_reserved(
         &protocol::SuccessResponse {
             transaction_id: &message.transaction_id,
@@ -3394,9 +3600,15 @@ fn reflect_guard(
     .len()
         + integrity_reserve
         + response_fingerprint_overhead(context);
-    let success_estimate = match &context.auth {
-        Some(auth) => success.max(auth.challenge_len() + response_fingerprint_overhead(context)),
-        None => success,
+    let success_estimate = if context.binding_requires_auth() {
+        match &context.auth {
+            Some(auth) => {
+                success.max(auth.challenge_len() + response_fingerprint_overhead(context))
+            }
+            None => success,
+        }
+    } else {
+        success
     };
     let estimated = match context.alternate_server {
         Some(server) if alternate_target(inbound.peer.ip(), server).is_some() => {
@@ -3418,9 +3630,13 @@ fn reflect_guard(
                 .len()
                     + integrity_reserve
                     + response_fingerprint_overhead(context);
-                let challenge = context.auth.as_ref().map_or(0, |auth| {
-                    auth.challenge_len() + response_fingerprint_overhead(context)
-                });
+                let challenge = if context.binding_requires_auth() {
+                    context.auth.as_ref().map_or(0, |auth| {
+                        auth.challenge_len() + response_fingerprint_overhead(context)
+                    })
+                } else {
+                    0
+                };
                 signed.max(challenge)
             }
         }
@@ -5507,6 +5723,19 @@ async fn serve_turn_dtls_connection(
                 method,
                 transaction_id,
             }) => {
+                // `--no-stun`: a cookieless Binding request is still a Binding
+                // request and stays silent (counted as ignored); a cookieless
+                // TURN method keeps the RFC 8489 §11 500.
+                if context.no_stun && method == BINDING_METHOD {
+                    stats.count_ignored(Transport::Udp);
+                    tracing::debug!(
+                        %peer,
+                        method,
+                        transaction_id = %transaction_id,
+                        "rstun: ignored cookieless DTLS Binding request (--no-stun)"
+                    );
+                    continue;
+                }
                 tracing::debug!(
                     %peer,
                     method,
@@ -6075,6 +6304,9 @@ mod tests {
             hide_software: false,
             respond_fingerprint: false,
             auth: None,
+
+            allow_anonymous_stun: false,
+            no_stun: false,
         }
     }
 
@@ -6131,6 +6363,9 @@ mod tests {
                 alternate_server: None,
                 alternate_allow_anonymous: false,
                 auth: None,
+
+                allow_anonymous_stun: false,
+                no_stun: false,
             });
             let stats = Arc::new(ServerStats::default());
             for (local, socket) in sockets {
@@ -6256,6 +6491,9 @@ mod tests {
             alternate_server: None,
             alternate_allow_anonymous: false,
             auth: None,
+
+            allow_anonymous_stun: false,
+            no_stun: false,
         });
         tokio::spawn(serve_tcp(
             listener,
@@ -6557,7 +6795,7 @@ mod tests {
         addresses: &[SocketAddr],
         plan: rfc5780::Plan,
     ) -> Option<()> {
-        let bound = match bind(addresses, Some(plan), None, true) {
+        let bound = match bind(addresses, Some(plan), None, true, true) {
             Ok(bound) => bound,
             Err(error) => {
                 eprintln!("skipping multi-address test: cannot bind: {error}");
@@ -6577,6 +6815,9 @@ mod tests {
             alternate_server: None,
             alternate_allow_anonymous: false,
             auth: None,
+
+            allow_anonymous_stun: false,
+            no_stun: false,
         });
         let stats = Arc::new(ServerStats::default());
         for (_, socket) in bound.udp {
@@ -7019,7 +7260,7 @@ mod tests {
         // 把 alt socket（`.2:P`，同时是 TCP listener）再写进 --listen：它已在
         // plan 里，bind() 必须跳过，否则第二次 bind 会 `Address in use`。
         let addresses = [primary, SocketAddr::new(alt_ip, port)];
-        let bound = match bind(&addresses, Some(plan), None, true) {
+        let bound = match bind(&addresses, Some(plan), None, true, true) {
             Ok(bound) => bound,
             Err(error) => {
                 eprintln!("skipping bind-dedupe test: cannot bind: {error}");
@@ -7053,7 +7294,7 @@ mod tests {
             return;
         };
         let plan = rfc5780::Plan::new(primary, alt_ip, other_port);
-        let bound = match bind(&[primary], Some(plan), None, false) {
+        let bound = match bind(&[primary], Some(plan), None, false, true) {
             Ok(bound) => bound,
             Err(error) => {
                 eprintln!("skipping alt-listen-udp-only test: cannot bind: {error}");
@@ -7665,6 +7906,9 @@ mod tests {
                 alternate_server: None,
                 alternate_allow_anonymous: false,
                 auth: None,
+
+                allow_anonymous_stun: false,
+                no_stun: false,
             };
             match decide(
                 &request,
@@ -8416,6 +8660,9 @@ mod tests {
             alternate_server: None,
             alternate_allow_anonymous: false,
             auth: None,
+
+            allow_anonymous_stun: false,
+            no_stun: false,
         }
     }
 
@@ -9002,6 +9249,9 @@ mod tests {
             alternate_server: None,
             alternate_allow_anonymous: false,
             auth: None,
+
+            allow_anonymous_stun: false,
+            no_stun: false,
         });
         let stats = Arc::new(ServerStats::default());
         tokio::spawn(serve_udp(
@@ -9080,6 +9330,9 @@ mod tests {
             alternate_server: None,
             alternate_allow_anonymous: false,
             auth: None,
+
+            allow_anonymous_stun: false,
+            no_stun: false,
         });
         let stats = Arc::new(ServerStats::default());
         tokio::spawn(serve_udp(
@@ -9148,6 +9401,9 @@ mod tests {
             alternate_server: None,
             alternate_allow_anonymous: false,
             auth: None,
+
+            allow_anonymous_stun: false,
+            no_stun: false,
         });
         let stats = Arc::new(ServerStats::default());
         tokio::spawn(serve_udp(
@@ -15143,6 +15399,9 @@ mod tests {
                 alternate_server: None,
                 alternate_allow_anonymous: false,
                 auth: None,
+
+                allow_anonymous_stun: false,
+                no_stun: false,
             })
         };
         let context_a = make_context(
@@ -15344,8 +15603,1263 @@ mod tests {
         node_a.shutdown();
         node_b.shutdown();
     }
-}
 
+    // ----- coturn operational parity (--allow-anonymous-stun / --no-stun / --no-udp) -----
+
+    fn test_turn() -> Arc<turn::Turn> {
+        Arc::new(turn::Turn::new(turn::Config::default(), TEST_SOFTWARE))
+    }
+
+    /// A STUN/TURN request with an arbitrary method and attributes, sealed with
+    /// `identity` exactly like a real long-term client.
+    fn signed_turn_request(
+        method: u16,
+        transaction_id: [u8; 12],
+        attributes: &[(u16, &[u8])],
+        identity: &auth::Identity,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (attr_type, value) in attributes {
+            protocol::push_attribute(&mut body, *attr_type, value);
+        }
+        let frame = protocol::encode_message(
+            protocol::message_type(method, MessageClass::Request),
+            &protocol::TransactionId(transaction_id),
+            &body,
+        );
+        auth::seal(frame, identity)
+    }
+
+    /// An authenticated TURN Allocate (UDP transport) for `nonce`.
+    fn authenticated_allocate(
+        transaction_id: [u8; 12],
+        nonce: &str,
+        identity: &auth::Identity,
+    ) -> Vec<u8> {
+        let transport = [17_u8, 0, 0, 0];
+        let lifetime = 300_u32.to_be_bytes();
+        signed_turn_request(
+            turn::ALLOCATE_METHOD,
+            transaction_id,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (turn::ATTR_REQUESTED_TRANSPORT, &transport),
+                (turn::ATTR_LIFETIME, lifetime.as_slice()),
+            ],
+            identity,
+        )
+    }
+
+    fn allocate_request(transaction_id: [u8; 12]) -> Vec<u8> {
+        let mut request = binding_request(transaction_id);
+        request[0..2].copy_from_slice(&turn::ALLOCATE_METHOD.to_be_bytes());
+        request
+    }
+
+    fn free_tcp_port() -> Option<u16> {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = probe.local_addr().ok()?.port();
+        drop(probe);
+        Some(port)
+    }
+
+    /// A free TCP port that is guaranteed not to equal `excluded`, so two
+    /// listeners in the same test cannot collide with each other.
+    fn free_tcp_port_excluding(excluded: u16) -> Option<u16> {
+        (0..64).find_map(|_| free_tcp_port().filter(|port| *port != excluded))
+    }
+
+    async fn free_dual_port_addr() -> Option<SocketAddr> {
+        for _ in 0..32 {
+            let port = free_udp_port().await?;
+            let address = SocketAddr::from(([127, 0, 0, 1], port));
+            if let Ok(probe) = std::net::TcpListener::bind(address) {
+                drop(probe);
+                return Some(address);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn mode_switches_default_off_and_parse_from_cli() {
+        let defaults = Args::default();
+        assert!(!defaults.allow_anonymous_stun);
+        assert!(!defaults.no_stun);
+        assert!(!defaults.no_udp);
+
+        let cli = Cli::try_parse_from([
+            "rstun",
+            "server",
+            "--allow-anonymous-stun",
+            "--no-stun",
+            "--no-udp",
+        ])
+        .unwrap();
+        let Command::Server(args) = cli.command;
+        assert!(args.allow_anonymous_stun);
+        assert!(args.no_stun);
+        assert!(args.no_udp);
+    }
+
+    #[test]
+    fn mode_switch_validation_matrix() {
+        assert_eq!(validate_mode_switches(&Args::default()), Ok(()));
+
+        // --allow-anonymous-stun needs --turn.
+        let allow_no_turn = Args {
+            allow_anonymous_stun: true,
+            ..Args::default()
+        };
+        let error = validate_mode_switches(&allow_no_turn).unwrap_err();
+        assert!(
+            error.contains("--allow-anonymous-stun needs --turn"),
+            "{error}"
+        );
+        let allow = Args {
+            allow_anonymous_stun: true,
+            turn: true,
+            ..Args::default()
+        };
+        assert_eq!(validate_mode_switches(&allow), Ok(()));
+
+        let error = validate_mode_switches(&Args {
+            allow_anonymous_stun: true,
+            no_stun: true,
+            turn: true,
+            ..Args::default()
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("--allow-anonymous-stun") && error.contains("--no-stun"),
+            "{error}"
+        );
+
+        let error = validate_mode_switches(&Args {
+            allow_anonymous_stun: true,
+            turn: true,
+            alternate_server: vec!["192.0.2.9:3478".parse().unwrap()],
+            ..Args::default()
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("--alternate-server") && error.contains("--allow-anonymous-stun"),
+            "{error}"
+        );
+        let error = validate_mode_switches(&Args {
+            allow_anonymous_stun: true,
+            turn: true,
+            alternate_allow_anonymous: true,
+            ..Args::default()
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("--alternate-allow-anonymous")
+                && error.contains("--allow-anonymous-stun"),
+            "{error}"
+        );
+
+        // --no-stun needs --turn and allows TURN-side transports.
+        let no_stun_no_turn = Args {
+            no_stun: true,
+            ..Args::default()
+        };
+        let error = validate_mode_switches(&no_stun_no_turn).unwrap_err();
+        assert!(error.contains("--no-stun needs --turn"), "{error}");
+        let base = || Args {
+            no_stun: true,
+            turn: true,
+            ..Args::default()
+        };
+        assert_eq!(validate_mode_switches(&base()), Ok(()));
+        assert_eq!(
+            validate_mode_switches(&Args {
+                tcp: true,
+                turn_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                turn_dtls_listen: vec!["127.0.0.1:5350".parse().unwrap()],
+                ..base()
+            }),
+            Ok(())
+        );
+
+        let no_stun_conflicts: Vec<(&str, Args)> = vec![
+            (
+                "--allow-anonymous-stun",
+                Args {
+                    allow_anonymous_stun: true,
+                    ..base()
+                },
+            ),
+            (
+                "--rfc3489-compat",
+                Args {
+                    rfc3489_compat: true,
+                    ..base()
+                },
+            ),
+            (
+                "--stun-tls-listen",
+                Args {
+                    stun_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                    ..base()
+                },
+            ),
+            (
+                "--stun-dtls-listen",
+                Args {
+                    stun_dtls_listen: vec!["127.0.0.1:5350".parse().unwrap()],
+                    ..base()
+                },
+            ),
+            (
+                "--alternate-server",
+                Args {
+                    alternate_server: vec!["192.0.2.9:3478".parse().unwrap()],
+                    ..base()
+                },
+            ),
+            (
+                "--alternate-allow-anonymous",
+                Args {
+                    alternate_allow_anonymous: true,
+                    ..base()
+                },
+            ),
+            (
+                "--alt-listen",
+                Args {
+                    alt_listen: Some("127.0.0.2:3478".parse().unwrap()),
+                    ..base()
+                },
+            ),
+            (
+                "--alt-peer",
+                Args {
+                    alt_peer: Some("b".to_string()),
+                    ..base()
+                },
+            ),
+            (
+                "--alt-port",
+                Args {
+                    alt_port: Some(3479),
+                    ..base()
+                },
+            ),
+            (
+                "--mapped-address",
+                Args {
+                    mapped_address: true,
+                    ..base()
+                },
+            ),
+            (
+                "--no-software-attribute",
+                Args {
+                    no_software_attribute: true,
+                    ..base()
+                },
+            ),
+            (
+                "--check-fingerprint",
+                Args {
+                    check_fingerprint: true,
+                    ..base()
+                },
+            ),
+            (
+                "--fingerprint",
+                Args {
+                    fingerprint: true,
+                    ..base()
+                },
+            ),
+            (
+                "--reflect-min-request",
+                Args {
+                    reflect_min_request: Some(20),
+                    ..base()
+                },
+            ),
+            (
+                "--reflect-ratio",
+                Args {
+                    reflect_ratio: Some(2.0),
+                    ..base()
+                },
+            ),
+        ];
+        for (flag, args) in no_stun_conflicts {
+            let error = validate_mode_switches(&args).expect_err("conflict must refuse");
+            assert!(error.contains(flag), "{flag}: {error}");
+            assert!(error.contains("--no-stun"), "{flag}: {error}");
+        }
+
+        // --no-udp needs another client listener and refuses UDP-only features.
+        let no_udp_alone = Args {
+            no_udp: true,
+            ..Args::default()
+        };
+        let error = validate_mode_switches(&no_udp_alone).unwrap_err();
+        assert!(
+            error.contains("--no-udp leaves no client listener"),
+            "{error}"
+        );
+        assert!(error.contains("--tcp"), "{error}");
+        let udp_base = || Args {
+            no_udp: true,
+            tcp: true,
+            ..Args::default()
+        };
+        assert_eq!(validate_mode_switches(&udp_base()), Ok(()));
+        assert_eq!(
+            validate_mode_switches(&Args {
+                turn: true,
+                turn_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                ..no_udp_alone.clone()
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_mode_switches(&Args {
+                turn: true,
+                turn_dtls_listen: vec!["127.0.0.1:5350".parse().unwrap()],
+                ..no_udp_alone.clone()
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_mode_switches(&Args {
+                stun_tls_listen: vec!["127.0.0.1:5349".parse().unwrap()],
+                ..no_udp_alone.clone()
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_mode_switches(&Args {
+                stun_dtls_listen: vec!["127.0.0.1:5350".parse().unwrap()],
+                ..no_udp_alone.clone()
+            }),
+            Ok(())
+        );
+
+        let error = validate_mode_switches(&Args {
+            rfc3489_compat: true,
+            ..udp_base()
+        })
+        .unwrap_err();
+        assert!(error.contains("--rfc3489-compat"), "{error}");
+        for (flag, args) in [
+            (
+                "--alt-listen",
+                Args {
+                    alt_listen: Some("127.0.0.2:3478".parse().unwrap()),
+                    ..udp_base()
+                },
+            ),
+            (
+                "--alt-peer",
+                Args {
+                    alt_peer: Some("b".to_string()),
+                    ..udp_base()
+                },
+            ),
+            (
+                "--alt-port",
+                Args {
+                    alt_port: Some(3479),
+                    ..udp_base()
+                },
+            ),
+        ] {
+            let error = validate_mode_switches(&args).expect_err("conflict must refuse");
+            assert!(error.contains(flag), "{flag}: {error}");
+            assert!(error.contains("--no-udp"), "{flag}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mode_switch_validation_runs_before_binding() {
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = occupied.local_addr().unwrap();
+        let cases: [(Args, &[&str], &[&str]); 4] = [
+            (
+                Args {
+                    listen: vec![address],
+                    allow_anonymous_stun: true,
+                    ..Args::default()
+                },
+                &["--allow-anonymous-stun needs --turn"],
+                &[],
+            ),
+            (
+                Args {
+                    listen: vec![address],
+                    no_stun: true,
+                    ..Args::default()
+                },
+                &["--no-stun needs --turn"],
+                &[],
+            ),
+            (
+                Args {
+                    listen: vec![address],
+                    no_udp: true,
+                    ..Args::default()
+                },
+                &["--no-udp leaves no client listener"],
+                &[],
+            ),
+            // `--no-stun --stun-tls-listen` must be reported as an operation
+            // mode conflict in every build: a lean build must not turn it into
+            // a `tls` feature error, because mode validation runs first.
+            (
+                Args {
+                    listen: vec![address],
+                    turn: true,
+                    no_stun: true,
+                    stun_tls_listen: vec!["127.0.0.1:3479".parse().unwrap()],
+                    ..Args::default()
+                },
+                &["--no-stun is TURN-only", "--stun-tls-listen"],
+                &["`tls` feature", "invalid TLS configuration"],
+            ),
+        ];
+        for (args, needles, forbidden) in cases {
+            let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(LogBuffer(captured.clone()))
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            let code = run(args, Vec::new()).await;
+            drop(guard);
+            assert_eq!(code, ExitCode::FAILURE);
+            let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+            assert!(
+                logs.contains("invalid operation mode configuration"),
+                "{logs}"
+            );
+            for needle in needles {
+                assert!(logs.contains(needle), "{needle}: {logs}");
+            }
+            for text in forbidden {
+                assert!(!logs.contains(text), "unexpected {text}: {logs}");
+            }
+            assert!(!logs.contains("failed to bind"), "{logs}");
+        }
+    }
+
+    async fn wait_for_run_logs(args: Args, needles: &[&str]) {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(LogBuffer(captured.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let task = tokio::spawn(run(args, Vec::new()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut ok = false;
+        loop {
+            let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+            if needles.iter().all(|needle| logs.contains(needle)) {
+                ok = true;
+                break;
+            }
+            if task.is_finished() || tokio::time::Instant::now() >= deadline {
+                dump_logs(&logs);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        task.abort();
+        let _ = task.await;
+        drop(guard);
+        assert!(ok, "startup logs did not contain {needles:?}");
+    }
+
+    fn dump_logs(logs: &str) {
+        eprintln!("{logs}");
+    }
+
+    fn turn_run_args(allow_anonymous: bool, no_stun: bool, no_udp: bool) -> Args {
+        Args {
+            listen: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp: true,
+            turn: true,
+            realm: Some("example.org".into()),
+            auth_secret: Some("secret".into()),
+            auth_user: Some("user".into()),
+            auth_pass: Some("pass".into()),
+            rate_limit: Some(100),
+            allow_anonymous_stun: allow_anonymous,
+            no_stun,
+            no_udp,
+            ..Args::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn mode_switches_log_the_enabled_modes() {
+        wait_for_run_logs(
+            turn_run_args(true, false, true),
+            &[
+                "anonymous STUN Binding allowed (--allow-anonymous-stun)",
+                "plain UDP listeners disabled (--no-udp)",
+            ],
+        )
+        .await;
+        wait_for_run_logs(
+            turn_run_args(false, true, true),
+            &[
+                "TURN-only mode: STUN Binding ignored (--no-stun)",
+                "plain UDP listeners disabled (--no-udp)",
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bind_udp_enabled_false_only_binds_tcp_and_never_udp() {
+        let Some(addr) = free_dual_port_addr().await else {
+            return;
+        };
+        let bound = bind(&[addr], None, None, true, false).expect("TCP-only bind");
+        assert!(bound.udp.is_empty(), "no plain UDP listener may be bound");
+        assert_eq!(bound.tcp.len(), 1);
+        let probe =
+            std::net::UdpSocket::bind(addr).expect("UDP port must remain unbound with --no-udp");
+        drop(probe);
+        drop(bound);
+
+        let empty = bind(&[addr], None, None, false, false).expect("nothing to bind");
+        assert!(empty.udp.is_empty());
+        assert!(empty.tcp.is_empty());
+
+        let full = bind(&[addr], None, None, false, true).expect("default UDP bind");
+        assert_eq!(full.udp.len(), 1);
+        assert!(full.tcp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_udp_with_tcp_runs_without_binding_udp_and_healthz_counts_only_tcp() {
+        let Some(address) = free_dual_port_addr().await else {
+            return;
+        };
+        let Some(health_port) = free_tcp_port_excluding(address.port()) else {
+            return;
+        };
+        let health: SocketAddr = SocketAddr::from(([127, 0, 0, 1], health_port));
+        let args = Args {
+            listen: vec![address],
+            tcp: true,
+            no_udp: true,
+            health_listen: Some(health),
+            ..Args::default()
+        };
+        let task = tokio::spawn(run(args, Vec::new()));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match TcpStream::connect(address).await {
+                Ok(stream) => break stream,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("TCP listener never came up: {error}"),
+            }
+        };
+        let tid = [0xa5; 12];
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            tcp_round_trip(&mut stream, &binding_request(tid)),
+        )
+        .await
+        .expect("TCP Binding timed out");
+        assert_eq!(
+            u16::from_be_bytes([response[0], response[1]]),
+            BINDING_SUCCESS_RESPONSE
+        );
+        assert_eq!(&response[8..20], &tid);
+
+        // The plain UDP port is free: --no-udp skipped binding it.
+        let udp_probe =
+            std::net::UdpSocket::bind(address).expect("plain UDP must not be bound with --no-udp");
+        drop(udp_probe);
+
+        // /healthz counts only the listener that actually started (TCP = 1).
+        let reply = loop {
+            match TcpStream::connect(health).await {
+                Ok(mut health_stream) => {
+                    health_stream
+                        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let mut body = Vec::new();
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        health_stream.read_to_end(&mut body),
+                    )
+                    .await
+                    .expect("healthz timed out")
+                    .unwrap();
+                    break String::from_utf8_lossy(&body).into_owned();
+                }
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("health listener never came up: {error}"),
+            }
+        };
+        assert!(
+            reply.contains("\"listeners\":1"),
+            "only the TCP listener should be counted: {reply}"
+        );
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn allow_anonymous_stun_over_udp_answers_unsigned_and_keeps_turn_auth() {
+        let socket = Arc::new(udp_socket("127.0.0.1:0".parse().unwrap()).unwrap());
+        let address = socket.local_addr().unwrap();
+        let context = Arc::new(ServerContext {
+            udp: vec![(address, socket.clone())],
+            allow_anonymous_stun: true,
+            ..with_auth(long_term_auth(false))
+        });
+        let turn = test_turn();
+        let stats = Arc::new(ServerStats::default());
+        stats.set_turn(turn);
+        tokio::spawn(serve_udp(
+            socket,
+            context.clone(),
+            Arc::from(TEST_SOFTWARE),
+            stats.clone(),
+        ));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_address = client.local_addr().unwrap();
+
+        let tid = [0xd1; 12];
+        let (response, _) = udp_exchange(&client, address, &binding_request(tid)).await;
+        assert_binding_success(&response, tid, client_address);
+        assert!(attribute_types(&response).contains(&protocol::ATTR_SOFTWARE));
+        assert!(
+            integrity_types(&response).is_empty(),
+            "anonymous Binding must not be signed"
+        );
+
+        // Even a Binding carrying forged/invalid credentials stays anonymous.
+        let tid = [0xd2; 12];
+        let forged = request_with_attributes(
+            tid,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, b"not-a-real-nonce"),
+                (protocol::ATTR_MESSAGE_INTEGRITY, &[0xaa; 20]),
+            ],
+        );
+        let (response, _) = udp_exchange(&client, address, &forged).await;
+        assert_binding_success(&response, tid, client_address);
+        assert!(integrity_types(&response).is_empty());
+        assert_eq!(
+            context.auth.as_ref().unwrap().counters().snapshot(),
+            (0, 0, 0, 0),
+            "anonymous Binding must not touch auth counters"
+        );
+
+        // TURN Allocate still takes the long-term auth path and succeeds with
+        // valid credentials.
+        let challenge_tid = [0xd3; 12];
+        let (challenge, _) = udp_exchange(&client, address, &allocate_request(challenge_tid)).await;
+        let (code, types) = error_attribute_types(&challenge);
+        assert_eq!(code, 401);
+        assert!(types.contains(&auth::ATTR_PASSWORD_ALGORITHMS));
+        let nonce = nonce_of(&challenge);
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let success_tid = [0xd4; 12];
+        let signed = authenticated_allocate(success_tid, &nonce, &identity);
+        let (success, _) = udp_exchange(&client, address, &signed).await;
+        assert_eq!(
+            protocol::message_class(u16::from_be_bytes([success[0], success[1]])),
+            MessageClass::SuccessResponse
+        );
+        assert_eq!(
+            protocol::message_method(u16::from_be_bytes([success[0], success[1]])),
+            turn::ALLOCATE_METHOD
+        );
+        assert_eq!(&success[8..20], &success_tid);
+
+        let buckets = stats.buckets(Transport::Udp);
+        assert_eq!(buckets.ok, 4);
+        assert_eq!(buckets.ignored, 0);
+        assert_eq!(buckets.error, 0);
+        assert_eq!(stats.counters(), (4, 4, 0));
+    }
+
+    #[test]
+    fn allow_anonymous_stun_reflection_estimate_ignores_the_401_challenge() {
+        let context = ServerContext {
+            auth: Some(long_term_auth(false)),
+            allow_anonymous_stun: true,
+            ..guarded_context(reflect_policy(20, limit::DEFAULT_REFLECT_RATIO))
+        };
+        let request = minimal_response_port_request(TEST_TRANSACTION, 23480);
+        let bytes = success_bytes(guarded(
+            &request,
+            "198.51.100.9:5000",
+            "127.0.0.1:3478",
+            Transport::Udp,
+            &context,
+        ));
+        assert_eq!(
+            u16::from_be_bytes([bytes[0], bytes[1]]),
+            BINDING_SUCCESS_RESPONSE,
+            "anonymous mode estimates the success answer, not a 108-byte 401"
+        );
+        assert!(integrity_types(&bytes).is_empty());
+        assert_eq!(admission_of(&context).counters().reflect_rejected, 0);
+    }
+
+    #[tokio::test]
+    async fn no_stun_ignores_binding_over_udp_and_keeps_turn_working() {
+        let socket = Arc::new(udp_socket("127.0.0.1:0".parse().unwrap()).unwrap());
+        let address = socket.local_addr().unwrap();
+        let context = Arc::new(ServerContext {
+            udp: vec![(address, socket.clone())],
+            no_stun: true,
+            ..with_auth(long_term_auth(false))
+        });
+        let turn = test_turn();
+        let stats = Arc::new(ServerStats::default());
+        stats.set_turn(turn);
+        tokio::spawn(serve_udp(
+            socket,
+            context,
+            Arc::from(TEST_SOFTWARE),
+            stats.clone(),
+        ));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buffer = [0_u8; 2048];
+
+        client
+            .send_to(&binding_request([0xe1; 12]), address)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), client.recv_from(&mut buffer))
+                .await
+                .is_err(),
+            "Binding must get no response under --no-stun"
+        );
+
+        // Malformed frames still take the error path.
+        client
+            .send_to(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], address)
+            .await
+            .unwrap();
+
+        let (challenge, _) = udp_exchange(&client, address, &allocate_request([0xe2; 12])).await;
+        let (code, _) = error_attribute_types(&challenge);
+        assert_eq!(code, 401);
+        let nonce = nonce_of(&challenge);
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let signed = authenticated_allocate([0xe3; 12], &nonce, &identity);
+        let (success, _) = udp_exchange(&client, address, &signed).await;
+        assert_eq!(
+            protocol::message_class(u16::from_be_bytes([success[0], success[1]])),
+            MessageClass::SuccessResponse
+        );
+
+        let buckets = stats.buckets(Transport::Udp);
+        assert_eq!(buckets.ignored, 1, "the Binding request is ignored");
+        assert_eq!(buckets.error, 1, "malformed frame stays an error");
+        assert_eq!(buckets.ok, 2);
+        assert_eq!(stats.counters(), (4, 2, 1));
+    }
+
+    #[tokio::test]
+    async fn no_stun_binding_still_obeys_admission_limits() {
+        let socket = Arc::new(udp_socket("127.0.0.1:0".parse().unwrap()).unwrap());
+        let address = socket.local_addr().unwrap();
+        // Deterministic per-IP cap: one token total, negligible refill.
+        let admission = limit::Admission::new(limit::Policy {
+            per_ip: Some(limit::Rate::new(0.001, 1.0)),
+            ..limit::Policy::default()
+        })
+        .expect("policy must build");
+        let context = Arc::new(ServerContext {
+            udp: vec![(address, socket.clone())],
+            no_stun: true,
+            admission: Some(admission.clone()),
+            ..with_auth(long_term_auth(false))
+        });
+        let stats = Arc::new(ServerStats::default());
+        stats.set_turn(test_turn());
+        tokio::spawn(serve_udp(
+            socket,
+            context,
+            Arc::from(TEST_SOFTWARE),
+            stats.clone(),
+        ));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buffer = [0_u8; 2048];
+
+        // Within the limit: admitted, then ignored by --no-stun (no response).
+        client
+            .send_to(&binding_request([0xf1; 12]), address)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if stats.buckets(Transport::Udp).ignored == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the admitted Binding was never ignored: {:?}",
+                stats.buckets(Transport::Udp)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), client.recv_from(&mut buffer))
+                .await
+                .is_err(),
+            "ignored Binding must get no response"
+        );
+        let buckets = stats.buckets(Transport::Udp);
+        assert_eq!(buckets.ignored, 1);
+        assert_eq!(buckets.dropped, 0);
+        assert_eq!(buckets.ok, 0);
+        assert_eq!(buckets.error, 0);
+        assert_eq!(admission.counters().rate_limited_ip, 0);
+        assert_eq!(stats.counters(), (1, 0, 0));
+
+        // Over the limit: the abuse guard refuses before --no-stun is reached,
+        // so it is counted as dropped (with no response either).
+        client
+            .send_to(&binding_request([0xf2; 12]), address)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if stats.buckets(Transport::Udp).dropped == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the rate-limited Binding was never dropped: {:?}",
+                stats.buckets(Transport::Udp)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), client.recv_from(&mut buffer))
+                .await
+                .is_err(),
+            "rate-limited Binding must get no response"
+        );
+        let buckets = stats.buckets(Transport::Udp);
+        assert_eq!(buckets.ignored, 1, "only the admitted Binding is ignored");
+        assert_eq!(buckets.dropped, 1);
+        assert_eq!(buckets.ok, 0);
+        assert_eq!(buckets.error, 0);
+        assert_eq!(admission.counters().rate_limited_ip, 1);
+        assert_eq!(stats.counters(), (2, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn no_stun_ignores_binding_over_tcp_and_keeps_connection_for_turn() {
+        let listener = tcp_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let local = listener.local_addr().unwrap();
+        let context = Arc::new(ServerContext {
+            no_stun: true,
+            ..with_auth(long_term_auth(false))
+        });
+        let turn = test_turn();
+        let stats = Arc::new(ServerStats::default());
+        stats.set_turn(turn);
+        tokio::spawn(serve_tcp(
+            listener,
+            context,
+            Arc::from(TEST_SOFTWARE),
+            stats.clone(),
+        ));
+        let mut stream = TcpStream::connect(local).await.unwrap();
+        let mut buffer = [0_u8; 64];
+        stream
+            .write_all(&binding_request([0xe4; 12]))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), stream.read(&mut buffer))
+                .await
+                .is_err(),
+            "Binding must get no response under --no-stun"
+        );
+
+        let challenge = tcp_round_trip(&mut stream, &allocate_request([0xe5; 12])).await;
+        let (code, _) = error_attribute_types(&challenge);
+        assert_eq!(code, 401);
+        let nonce = nonce_of(&challenge);
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let signed = authenticated_allocate([0xe6; 12], &nonce, &identity);
+        let success = tcp_round_trip(&mut stream, &signed).await;
+        assert_eq!(
+            protocol::message_class(u16::from_be_bytes([success[0], success[1]])),
+            MessageClass::SuccessResponse
+        );
+
+        let buckets = stats.buckets(Transport::Tcp);
+        assert_eq!(buckets.ignored, 1);
+        assert_eq!(buckets.ok, 2);
+        assert_eq!(stats.counters(), (3, 2, 0));
+    }
+
+    #[cfg(feature = "tls")]
+    async fn start_turn_tls_server_for_test(
+        loaded: LoadedMaterial,
+        context: Arc<ServerContext>,
+        turn: Arc<turn::Turn>,
+    ) -> (SocketAddr, Arc<ServerStats>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let slot: MaterialSlot = Arc::new(std::sync::RwLock::new(loaded.material));
+        let stats = Arc::new(ServerStats::default());
+        stats.set_turn(turn);
+        let software: Arc<str> = Arc::from(TEST_SOFTWARE);
+        let server_stats = stats.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve_turn_tls(listener, slot, context, software, stats).await;
+        });
+        (local, server_stats, server)
+    }
+
+    #[cfg(feature = "dtls")]
+    async fn start_turn_dtls_server_for_test(
+        loaded: LoadedMaterial,
+        context: Arc<ServerContext>,
+        turn: Arc<turn::Turn>,
+    ) -> (SocketAddr, Arc<ServerStats>, tokio::task::JoinHandle<()>) {
+        let material_slot: MaterialSlot = Arc::new(std::sync::RwLock::new(loaded.material));
+        let mut listen_config = webrtc_util::conn::conn_udp_listener::ListenConfig {
+            accept_filter: Some(Box::new(|packet: &[u8]| {
+                let looks_like_handshake = packet.len() >= 13 && packet[0] == 22;
+                Box::pin(async move { looks_like_handshake })
+            })),
+            ..Default::default()
+        };
+        let listener = listen_config
+            .listen("127.0.0.1:0")
+            .await
+            .expect("TURN DTLS listener bind");
+        let server_address = webrtc_util::conn::Listener::addr(&listener)
+            .await
+            .expect("TURN DTLS listener addr");
+        let stats = Arc::new(ServerStats::default());
+        stats.set_turn(turn);
+        let software: Arc<str> = Arc::from(TEST_SOFTWARE);
+        let server_stats = stats.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve_turn_dtls(listener, material_slot, context, software, stats).await;
+        });
+        (server_address, server_stats, server)
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn allow_anonymous_stun_over_tls_answers_unsigned_and_keeps_turn_auth() {
+        let (dir, loaded) = ecdsa_test_material("allow-anon-tls", false);
+        let context = Arc::new(ServerContext {
+            allow_anonymous_stun: true,
+            ..with_auth(long_term_auth(false))
+        });
+        let (local, rest, server) =
+            start_turn_tls_server_for_test(loaded, context.clone(), test_turn()).await;
+        assert_eq!(rest.buckets(Transport::Tcp).ok, 0);
+
+        let mut tls = tls_connect(local, &[b"stun.turn"])
+            .await
+            .expect("TLS connect");
+        let client_address = tls.get_ref().0.local_addr().unwrap();
+        let tid = [0xd5; 12];
+        tls.write_all(&binding_request(tid)).await.unwrap();
+        let response = read_stream_frame(&mut tls).await;
+        assert_binding_success(&response, tid, client_address);
+        assert!(
+            integrity_types(&response).is_empty(),
+            "anonymous Binding over TLS must be unsigned"
+        );
+        assert_eq!(
+            context.auth.as_ref().unwrap().counters().snapshot(),
+            (0, 0, 0, 0)
+        );
+
+        tls.write_all(&allocate_request([0xd6; 12])).await.unwrap();
+        let challenge = read_stream_frame(&mut tls).await;
+        let (code, _) = error_attribute_types(&challenge);
+        assert_eq!(code, 401);
+        let nonce = nonce_of(&challenge);
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        tls.write_all(&authenticated_allocate([0xd7; 12], &nonce, &identity))
+            .await
+            .unwrap();
+        let success = read_stream_frame(&mut tls).await;
+        assert_eq!(
+            protocol::message_class(u16::from_be_bytes([success[0], success[1]])),
+            MessageClass::SuccessResponse
+        );
+
+        let _ = tls.shutdown().await;
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "dtls")]
+    #[tokio::test]
+    async fn allow_anonymous_stun_over_dtls_answers_unsigned_and_keeps_turn_auth() {
+        let (dir, loaded) = ecdsa_test_material("allow-anon-dtls", true);
+        let context = Arc::new(ServerContext {
+            allow_anonymous_stun: true,
+            ..with_auth(long_term_auth(false))
+        });
+        let (local, _stats, server) =
+            start_turn_dtls_server_for_test(loaded, context.clone(), test_turn()).await;
+        let (client, client_address) = connect_dtls_stun_client(local).await;
+
+        let tid = [0xd8; 12];
+        let response = dtls_exchange(&client, &binding_request(tid)).await;
+        assert_binding_success(&response, tid, client_address);
+        assert!(
+            integrity_types(&response).is_empty(),
+            "anonymous Binding over DTLS must be unsigned"
+        );
+        assert_eq!(
+            context.auth.as_ref().unwrap().counters().snapshot(),
+            (0, 0, 0, 0)
+        );
+
+        let challenge = dtls_exchange(&client, &allocate_request([0xd9; 12])).await;
+        let (code, _) = error_attribute_types(&challenge);
+        assert_eq!(code, 401);
+        let nonce = nonce_of(&challenge);
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let success = dtls_exchange(
+            &client,
+            &authenticated_allocate([0xda; 12], &nonce, &identity),
+        )
+        .await;
+        assert_eq!(
+            protocol::message_class(u16::from_be_bytes([success[0], success[1]])),
+            MessageClass::SuccessResponse
+        );
+
+        let _ = client.close().await;
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn no_stun_ignores_binding_over_tls_and_keeps_connection_for_turn() {
+        let (dir, loaded) = ecdsa_test_material("no-stun-tls", false);
+        let context = Arc::new(ServerContext {
+            no_stun: true,
+            ..with_auth(long_term_auth(false))
+        });
+        let (local, stats, server) =
+            start_turn_tls_server_for_test(loaded, context, test_turn()).await;
+
+        let mut tls = tls_connect(local, &[b"stun.turn"])
+            .await
+            .expect("TLS connect");
+        tls.write_all(&binding_request([0xe7; 12])).await.unwrap();
+        let mut buffer = [0_u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), tls.read(&mut buffer))
+                .await
+                .is_err(),
+            "Binding must get no response under --no-stun"
+        );
+
+        tls.write_all(&allocate_request([0xe8; 12])).await.unwrap();
+        let challenge = read_stream_frame(&mut tls).await;
+        let (code, _) = error_attribute_types(&challenge);
+        assert_eq!(code, 401);
+        let nonce = nonce_of(&challenge);
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        tls.write_all(&authenticated_allocate([0xe9; 12], &nonce, &identity))
+            .await
+            .unwrap();
+        let success = read_stream_frame(&mut tls).await;
+        assert_eq!(
+            protocol::message_class(u16::from_be_bytes([success[0], success[1]])),
+            MessageClass::SuccessResponse
+        );
+
+        let buckets = stats.buckets(Transport::Tcp);
+        assert_eq!(buckets.ignored, 1);
+        assert_eq!(buckets.ok, 2);
+        let _ = tls.shutdown().await;
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "dtls")]
+    #[tokio::test]
+    async fn no_stun_ignores_binding_over_dtls_but_keeps_cookieless_turn_500() {
+        let (dir, loaded) = ecdsa_test_material("no-stun-dtls", true);
+        let context = Arc::new(ServerContext {
+            no_stun: true,
+            ..with_auth(long_term_auth(false))
+        });
+        let (local, stats, server) =
+            start_turn_dtls_server_for_test(loaded, context, test_turn()).await;
+        let (client, _client_address) = connect_dtls_stun_client(local).await;
+        let mut buffer = [0_u8; 2048];
+
+        // Cookieless Binding request: silent (no 500).
+        let cookie = [0x11, 0x22, 0x33, 0x44];
+        client
+            .send(&classic_binding_request(cookie, [0x61; 12]))
+            .await
+            .expect("DTLS send cookieless Binding");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), client.recv(&mut buffer))
+                .await
+                .is_err(),
+            "cookieless Binding must not get a 500 under --no-stun"
+        );
+
+        // Cookieless TURN Allocate still gets the RFC 8489 §11 500.
+        let allocate_type = protocol::message_type(turn::ALLOCATE_METHOD, MessageClass::Request);
+        let allocate = classic_frame(allocate_type, cookie, [0x62; 12], &[]);
+        client
+            .send(&allocate)
+            .await
+            .expect("DTLS send cookieless Allocate");
+        let length = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buffer))
+            .await
+            .expect("timed out waiting for 500")
+            .expect("DTLS recv");
+        let response = buffer[..length].to_vec();
+        assert_eq!(response.len(), 40);
+        assert_eq!(&response[8..20], &[0x62; 12]);
+        assert_eq!(error_attribute_types(&response).0, 500);
+        assert_eq!(
+            u16::from_be_bytes([response[0], response[1]]),
+            protocol::message_type(turn::ALLOCATE_METHOD, MessageClass::ErrorResponse)
+        );
+
+        // Modern Binding request: silent too, and the connection survives.
+        client
+            .send(&binding_request([0x63; 12]))
+            .await
+            .expect("DTLS send Binding");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), client.recv(&mut buffer))
+                .await
+                .is_err(),
+            "Binding must get no response under --no-stun"
+        );
+
+        // A modern TURN Allocate still reaches the auth path → 401; signed → 200.
+        let challenge = dtls_exchange(&client, &allocate_request([0x64; 12])).await;
+        let (code, _) = error_attribute_types(&challenge);
+        assert_eq!(code, 401);
+        let nonce = nonce_of(&challenge);
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let success = dtls_exchange(
+            &client,
+            &authenticated_allocate([0x65; 12], &nonce, &identity),
+        )
+        .await;
+        assert_eq!(
+            protocol::message_class(u16::from_be_bytes([success[0], success[1]])),
+            MessageClass::SuccessResponse
+        );
+
+        let buckets = stats.buckets(Transport::Udp);
+        assert_eq!(buckets.ignored, 2, "both Binding requests are ignored");
+        assert_eq!(
+            buckets.ok, 3,
+            "cookieless 500 + Allocate 401 + Allocate 200"
+        );
+        assert_eq!(buckets.error, 0);
+        assert_eq!(stats.counters(), (5, 3, 0));
+
+        let _ = client.close().await;
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn no_udp_runs_with_only_a_secure_listener_and_leaves_plain_sockets_free() {
+        let (dir, _loaded) = ecdsa_test_material("no-udp-secure-only", false);
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let Some(plain_address) = free_dual_port_addr().await else {
+            return;
+        };
+        let Some(tls_port) = free_tcp_port_excluding(plain_address.port()) else {
+            return;
+        };
+        let tls_address: SocketAddr = SocketAddr::from(([127, 0, 0, 1], tls_port));
+        let args = Args {
+            listen: vec![plain_address],
+            no_udp: true,
+            turn: true,
+            realm: Some("example.org".into()),
+            auth_secret: Some("secret".into()),
+            auth_user: Some("user".into()),
+            auth_pass: Some("pass".into()),
+            turn_tls_listen: vec![tls_address],
+            tls_cert: Some(cert),
+            tls_key: Some(key),
+            ..Args::default()
+        };
+        let task = tokio::spawn(run(args, Vec::new()));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut tls = loop {
+            match tls_connect(tls_address, &[b"stun.turn"]).await {
+                Ok(tls) => break tls,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("TURN TLS listener never came up: {error}"),
+            }
+        };
+        tls.write_all(&binding_request([0xab; 12])).await.unwrap();
+        let challenge = read_stream_frame(&mut tls).await;
+        assert_eq!(error_attribute_types(&challenge).0, 401);
+
+        // Neither plain UDP nor plain TCP was bound on the --listen address.
+        let udp_probe = std::net::UdpSocket::bind(plain_address)
+            .expect("plain UDP must stay unbound with --no-udp");
+        drop(udp_probe);
+        let tcp_probe = std::net::TcpListener::bind(plain_address)
+            .expect("plain TCP must stay unbound without --tcp");
+
+        task.abort();
+        let _ = task.await;
+        drop(tcp_probe);
+        let _ = tls.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
 #[cfg(test)]
 mod cluster_config_tests {
     use super::*;

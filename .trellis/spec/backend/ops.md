@@ -9,6 +9,7 @@
 - 修改 `src/main.rs` 的安全监听启动/材料与 ALPN 配置（`--stun-tls-listen` / `--stun-dtls-listen` /
   `--turn-tls-listen` / `--turn-dtls-listen`、`SharedMaterial`、`SecureStats`）；
 - 新增指标、端点、环境变量、drain 行为；
+- 修改运维模式开关（`--allow-anonymous-stun` / `--no-stun` / `--no-udp`、对应 `RSTUN_*`）与启动校验/日志/监听绑定；
 - 任何会改变「不配 `--health-listen` 时字节/监听」的改动。
 - 说明：`rfc8489-auth-compliance` 未新增任何 CLI flag/env/指标/端点（`--auth-*` 与
   `--nonce-lifetime` 语义不变），运维面契约无需改动；仅 401/438 字节随 35 字符 nonce 变为 108B。
@@ -27,7 +28,8 @@
 **名额在排空结束后才释放**：一条连接（无论 200 还是 503）都占用名额至多 `HTTP_DRAIN_TIMEOUT`（200ms）；
 客户端读到响应即关时排空立刻 EOF、成本≈0。设很小的上限时，吞吐 ≈ `cap / 200ms`（默认 64 ≈ 290 次/秒）|
 | 绑定失败 | **启动失败（exit 1）**；只有运行期 listener panic/abort 才让 `/healthz` 变 503 |
-| env | 每个 flag 都有 `RSTUN_<FLAG>`；CLI 优先（按 `value_source`）；**空字符串视为未设置**；非法值启动失败并指明来源（含 `RSTUN_FINGERPRINT` / `RSTUN_NO_SOFTWARE_ATTRIBUTE` / `RSTUN_RFC3489_COMPAT` / `RSTUN_STUN_TLS_LISTEN` / `RSTUN_STUN_DTLS_LISTEN`）|
+| env | 每个 flag 都有 `RSTUN_<FLAG>`；CLI 优先（按 `value_source`）；**空字符串视为未设置**；非法值启动失败并指明来源（含 `RSTUN_FINGERPRINT` / `RSTUN_NO_SOFTWARE_ATTRIBUTE` / `RSTUN_RFC3489_COMPAT` / `RSTUN_STUN_TLS_LISTEN` / `RSTUN_STUN_DTLS_LISTEN` / `RSTUN_ALLOW_ANONYMOUS_STUN` / `RSTUN_NO_STUN` / `RSTUN_NO_UDP`；后三者均为 `EnvKind::Switch`，`1/true/yes/on` 生效，空值/falsy 视为未给）|
+| 运维模式校验 | `validate_mode_switches` 在绑定任何 socket 之前执行（位于 `validate_alternate`/`validate_rfc3489_compat` 之后、`validate_secure_listeners` 之前）：`--allow-anonymous-stun` 需 `--turn` 且拒绝 `--no-stun`/`--alternate-*`；`--no-stun` 需 `--turn` 且拒绝 STUN-only 监听/选项/alternate/RFC 5780；`--no-udp` 拒绝 `--rfc3489-compat` 与 RFC 5780 `--alt-*` 且至少保留一个其他客户端入口（`--tcp` 或任一 TLS/DTLS 监听）。开启时启动日志各有明确 info 行 |
 
 ## 3. Contracts
 
@@ -70,6 +72,8 @@
   标签集合保持固定。TLS/DTLS 连接的请求计数沿用 `transport="tcp"`/`"udp"`。
 - `/healthz` 的 `listeners` 计数包含所有已启动监听：普通 UDP/TCP、TURN TLS/DTLS、独立 STUN
   TLS/DTLS（`--stun-tls-listen`/`--stun-dtls-listen`）以及可选 `--health-listen` 之外的监听任务。
+  `--no-udp` 时不绑定普通明文 UDP、不创建 `serve_udp` 任务，计数只反映实际启动的监听（显式
+  `--turn-dtls-listen`/`--stun-dtls-listen` 与 TURN 中继内部 UDP socket 不受影响）。
 
 ### drain
 
@@ -90,6 +94,8 @@ SIGTERM → 标记 draining（/healthz 503 draining）
 | 条件 | 行为 |
 | --- | --- |
 | 不配 `--health-listen` | **零新监听、零新任务、字节不变**（与旧二进制逐字节一致）|
+| `--allow-anonymous-stun` / `--no-stun` / `--no-udp` 校验失败 | 启动失败（exit 1）发生在任何绑定之前；日志含 `invalid operation mode configuration`，不出现 `failed to bind` |
+| `--no-udp` 无其他入口 | 启动失败并列出可接受入口 flag（避免无服务进程）；默认（不开 `--no-udp`）仍绑定普通 UDP |
 | `RSTUN_LISTEN` + `--listen` | CLI 胜出（`value_source`）|
 | `RSTUN_X=""` | 视为未设置，不报错 |
 | `RSTUN_X` 非法 | 启动失败，错误信息含变量名 |
@@ -134,6 +140,7 @@ SIGTERM → 标记 draining（/healthz 503 draining）
 8. 清单：`docker compose config`、`helm lint`、k8s YAML 解析。
 9. 证书指标作用域：无 secure 两族都不出现；仅 TURN 只出 `rstun_turn_tls_*`；仅 STUN 只出
    `rstun_stun_tls_*`；两者都配两族都出且同计数/到期值。`/healthz` listeners 计数包含新监听。
+10. 运维模式开关：三个 env 映射/CLI 优先/空值/falsy/非法值；校验矩阵与先于绑定（占用端口不掩盖配置错误）；`run()` 级 `--no-stun --stun-tls-listen` 在 lean/full 都报 `invalid operation mode configuration`（含 `--stun-tls-listen`、无 feature 错误文案）；`--no-stun` 的 Binding 仍受限速/在途准入（未超限计 `ignored` 且无响应，超限计 `dropped` + `rate_limited_ip`：`no_stun_binding_still_obeys_admission_limits`）；`--no-udp --tcp` 真实启动后同端口 UDP 仍可绑定、TCP Binding 正常且 `/healthz` listeners=1；full 下仅 `--turn-tls-listen` 可启动且普通 UDP/TCP 空闲；开启开关的启动日志各出现一次；默认关闭时监听集合/字节/指标不变。
 
 ## 7. Wrong vs Correct
 

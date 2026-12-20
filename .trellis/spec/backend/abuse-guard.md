@@ -62,6 +62,8 @@
 | 反射拒绝 | `reflect_rejected` 与 `dropped` 同时 +1；发出 400 时 `answered` 也 +1 ⇒ `received = answered + dropped` **不成立** |
 | 名单 deny 命中 | 拒绝且记 `denied`（不被记成 `inflight_dropped`）|
 | `--allow` 命中 | 跳过每源桶与反射防护；**仍计全局速率与在途** |
+| `--allow-anonymous-stun` + 反射防护 | 匿名 Binding 仍受限速/在途/反射防护/FINGERPRINT 顺序约束；估算取匿名成功响应（28B RESPONSE-PORT 探针在 ratio 2.0 下放行，不再按 108B 401 拒绝） |
+| `--no-stun` 的 Binding | 无响应；准入通过后计 `ignored`（不进 `answered`/`dropped`/`error`），准入拒绝（限速/在途/反射）仍计 `dropped` 与对应 admission 计数；`received` 已计，退出日志 `received != answered + dropped` 的既有语义不变；malformed 仍走 `error` |
 
 ## 5. Good / Base / Bad
 
@@ -86,6 +88,8 @@
    （显式 MD5 KDF + MI 请求也仍只 36B 且用 MD5 key 做 HMAC-SHA256）；28B RESPONSE-PORT 探针在
    auth 开启时被 108B 挑战估算拒绝（400/40B），与实发一致。估算接口是保守上界：畸形
    `PASSWORD-*` 实际回未签名 400（可高估），合法认证路径才保证估算=实发。
+10. `--allow-anonymous-stun` 估算：auth 开启 + 该开关时 28B RESPONSE-PORT 探针按匿名成功响应放行（未签名 200，`reflect_rejected==0`），不把不会发出的 401 挑战算进上限；默认不开时仍按 401 拒绝。
+11. `--no-stun` 统计：Binding 计 `ignored`、不增 `ok`/`dropped`/`error`；malformed 仍计 `error`；限速/在途仍生效（`no_stun_binding_still_obeys_admission_limits`：超限计 `dropped` + `rate_limited_ip` 且无响应）。
 
 ## 7. Wrong vs Correct
 

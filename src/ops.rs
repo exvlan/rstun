@@ -1124,6 +1124,9 @@ const ENV_FLAGS: &[(&str, EnvKind)] = &[
     ("tcp", EnvKind::Switch),
     ("mapped_address", EnvKind::Switch),
     ("rfc3489_compat", EnvKind::Switch),
+    ("allow_anonymous_stun", EnvKind::Switch),
+    ("no_stun", EnvKind::Switch),
+    ("no_udp", EnvKind::Switch),
     ("no_software_attribute", EnvKind::Switch),
     ("check_fingerprint", EnvKind::Switch),
     ("fingerprint_action", EnvKind::Value),
@@ -1301,6 +1304,9 @@ fn overlay(args: &mut Args, from_env: &mut Args, matches: &ArgMatches) {
         tcp,
         mapped_address,
         rfc3489_compat,
+        allow_anonymous_stun,
+        no_stun,
+        no_udp,
         no_software_attribute,
         check_fingerprint,
         fingerprint_action,
@@ -1729,6 +1735,62 @@ mod tests {
                 "RSTUN_RFC3489_COMPAT={raw:?}"
             );
             assert!(!args.rfc3489_compat, "RSTUN_RFC3489_COMPAT={raw:?}");
+        }
+    }
+
+    #[test]
+    fn mode_switches_are_mapped_from_the_environment() {
+        let (args, applied) = with_env(
+            &[],
+            &[
+                ("RSTUN_ALLOW_ANONYMOUS_STUN", "1"),
+                ("RSTUN_NO_STUN", "true"),
+                ("RSTUN_NO_UDP", "yes"),
+            ],
+        );
+        assert_eq!(
+            applied.expect("env must parse"),
+            vec![
+                "RSTUN_ALLOW_ANONYMOUS_STUN",
+                "RSTUN_NO_STUN",
+                "RSTUN_NO_UDP"
+            ]
+        );
+        assert!(args.allow_anonymous_stun);
+        assert!(args.no_stun);
+        assert!(args.no_udp);
+
+        // The CLI flag wins over the environment variable.
+        let (args, applied) = with_env(
+            &["--allow-anonymous-stun", "--no-stun", "--no-udp"],
+            &[
+                ("RSTUN_ALLOW_ANONYMOUS_STUN", "0"),
+                ("RSTUN_NO_STUN", "0"),
+                ("RSTUN_NO_UDP", "0"),
+            ],
+        );
+        assert!(applied.expect("env must parse").is_empty());
+        assert!(args.allow_anonymous_stun);
+        assert!(args.no_stun);
+        assert!(args.no_udp);
+
+        // Empty and falsy/unknown switch values behave as "not given".
+        for raw in ["", "0", "false", "off", "maybe"] {
+            let (args, applied) = with_env(
+                &[],
+                &[
+                    ("RSTUN_ALLOW_ANONYMOUS_STUN", raw),
+                    ("RSTUN_NO_STUN", raw),
+                    ("RSTUN_NO_UDP", raw),
+                ],
+            );
+            assert!(
+                applied.expect("falsy switch values are ignored").is_empty(),
+                "raw={raw:?}"
+            );
+            assert!(!args.allow_anonymous_stun, "raw={raw:?}");
+            assert!(!args.no_stun, "raw={raw:?}");
+            assert!(!args.no_udp, "raw={raw:?}");
         }
     }
 

@@ -1,8 +1,9 @@
 # 协议行为
 
 本页是协议的**唯一真源**：请求 → 响应表、RFC 覆盖子集、错误码矩阵、420 的「已知属性」表，
-以及默认关闭的兼容开关（`--mapped-address` / `--rfc3489-compat` / `--no-software-attribute` /
-`--check-fingerprint` / `--fingerprint` / `--alternate-server`）。README 只保留摘要与链接。改行为时先改这里，再跑
+以及默认关闭的协议与运维模式开关（`--mapped-address` / `--rfc3489-compat` / `--no-software-attribute` /
+`--check-fingerprint` / `--fingerprint` / `--alternate-server` / `--allow-anonymous-stun` /
+`--no-stun` / `--no-udp`）。README 只保留摘要与链接。改行为时先改这里，再跑
 `bash script/ci/check-docs.sh`。
 
 > 鉴权见 [鉴权](auth.md)，NAT 行为发现见 [RFC 5780](nat-discovery.md)，
@@ -15,6 +16,8 @@
 | 同上，且**启用了 `--no-software-attribute`**                                                         | 成功响应**不带** `SOFTWARE`（其余属性不变；错误响应本就不带，TURN 成功响应仍带 `SOFTWARE`）                                                                                                 |
 | 同上，且**启用了 `--fingerprint`**                                                                   | `decide_guarded` 决策路径的所有响应（200/300/400/401/420/438 及反射拒绝 400，以及不支持方法时该 method 自己的 `400` 错误响应）追加 `FINGERPRINT`（`0x8028`）为**最后一个属性**（在 `SOFTWARE`/`PADDING`/`MESSAGE-INTEGRITY` 之后）；`500 Server Error` 与 TURN 响应**不追加** |
 | 同上，且**启用了 `--mapped-address`**                                                               | 额外带 `MAPPED-ADDRESS`（`0x0001`，RFC 5389 §15.1 的**非 XOR** 形式），位置紧跟 `XOR-MAPPED-ADDRESS` 之后；**只影响现代响应**，不接受无 magic cookie 的 RFC 3489 客户端（后者用 `--rfc3489-compat`）                  |
+| `Binding Request`（现代路径），且**启用了 `--allow-anonymous-stun`** | 无论是否配置凭据或携带伪造/错误凭据属性，均按匿名请求处理：未签名 200 + `XOR-MAPPED-ADDRESS` + `SOFTWARE`（仍受 `--mapped-address` / `--fingerprint` / `--no-software-attribute` / RFC 5780 影响）；不查凭据、不计 auth 计数，不返回 401/438。仅 `--turn` 下可用；TURN 方法仍强制长期凭据 |
+| `Binding Request`（现代路径），且**启用了 `--no-stun`** | **无响应**；准入通过后计入 `ignored`（不经 200/300/401/420），准入拒绝仍计 `dropped`。stream（TCP/TLS/DTLS）连接保持打开，后续 TURN 帧照常处理；畸形帧仍按既有错误路径计数。TURN 仅模式，要求 `--turn` |
 | `Binding Request`（现代路径），且**启用了 RFC 5780** 并落在**四 socket** 之一                     | 额外带 `MAPPED-ADDRESS`（`0x0001`，RFC 5780 §6.1 要求它与 `XOR-MAPPED-ADDRESS` 同时出现）+ `RESPONSE-ORIGIN`（本响应发出的 `IP:端口`）+ `OTHER-ADDRESS`（另一个 IP + 另一个端口）。其余地址（多 `--listen`、所有 `--listen-v6`）**不带**这些属性。集群 `--alt-peer` 联邦下仅 UDP 的联邦 socket 如此（见下方联邦例外） |
 | `Binding Request` + `CHANGE-REQUEST`（仅 UDP，且落在四 socket 之一）                                | 从**被请求的那个 socket** 发出响应（换 IP / 换端口 / 两者），仍带 `XOR-MAPPED-ADDRESS` + `MAPPED-ADDRESS` + `RESPONSE-ORIGIN` + `OTHER-ADDRESS`；UDP 上落在没有第二地址/端口的 socket（未启 `--alt-listen`/联邦，或普通 `--listen`/`--listen-v6`、联邦非环地址）时按 RFC 5780 §6 回 `420` + `UNKNOWN-ATTRIBUTES` 列出 `CHANGE-REQUEST`（0x0003） |
 | `Binding Request` + `RESPONSE-PORT`（仅 UDP）                                                       | 响应**发往**「请求的源 IP + `RESPONSE-PORT` 端口」：只改**目的端口**，**源 IP/源端口不变**（仍从收到请求的 socket 发出，`RESPONSE-ORIGIN` 也仍是它）；端口无需已绑定，任意 `0–65535` 都照发 |
@@ -33,7 +36,7 @@
 | **任意** `Binding Request`（显式 `--alternate-server` + `--alternate-allow-anonymous`）                     | 保留旧行为：鉴权**之前**对所有 Binding 请求回**未签名**的 `300` + `ALTERNATE-SERVER`（仍做同址族筛选；优先于 RFC 5780 与 420）。这是与 RFC 5389 §15.6 / RFC 8489 §14.8 MUST 冲突的**已知偏离**，默认关闭 |
 | `Binding Request` 在 `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256` 之后又带其它属性（见下方「MI 之后属性」） | 按 RFC 5389 §15.4 / RFC 8489 §9 **忽略**这些属性（例外：MI 后的 `MESSAGE-INTEGRITY-SHA256` 与 `FINGERPRINT`；无 MI 时 MI-SHA256 之后只保留 `FINGERPRINT`）——不触发 420、不参与鉴权查找、`PADDING`/`RESPONSE-PORT`/`CHANGE-REQUEST` 也不生效 |
 | 内部失败（`send_to` 失败，且错误不属于客户端地址问题）                                              | `500 Server Error`（固定文案、固定 **40 字节**），`io::Error` 细节只进日志；即使开了 `--fingerprint` 也**不追加** `FINGERPRINT` |
-| DTLS 会话内无 magic cookie 的**结构合法** STUN 请求（独立 STUN DTLS / TURN DTLS）                    | `500 Server Error`（标准 STUN header：带 magic cookie + 请求 `bytes[8..20]` 的 12 字节 transaction id，method 取自请求；固定 40 字节）。无 cookie indication 静默丢弃；无法识别为 STUN 或畸形报文维持现有错误计数/丢弃路径；`--rfc3489-compat` **绝不**作用于 DTLS |
+| DTLS 会话内无 magic cookie 的**结构合法** STUN 请求（独立 STUN DTLS / TURN DTLS）                    | `500 Server Error`（标准 STUN header：带 magic cookie + 请求 `bytes[8..20]` 的 12 字节 transaction id，method 取自请求；固定 40 字节）。无 cookie indication 静默丢弃；无法识别为 STUN 或畸形报文维持现有错误计数/丢弃路径；`--rfc3489-compat` **绝不**作用于 DTLS。TURN DTLS 上开启 `--no-stun` 时无 cookie **Binding** 请求改为静默并计 `ignored`，无 cookie TURN 方法仍回 500 |
 | indication / response                                                                               | 静默丢弃（服务端不是客户端）                                                                                                                                                                |
 | 畸形包（短于头部、magic cookie 错、长度不对齐、属性越界）                                            | 丢弃并计数，**不 panic、不打挂监听**（默认路径 cookie 错仍为 `BadCookie` 丢弃；`--rfc3489-compat` 开启时仅普通明文 UDP 上无/错 cookie 的结构合法经典帧走经典路径）                                                                                                                                                        |
 
@@ -85,10 +88,13 @@
 | `500` | 响应编码不变量被破坏、`send_to` 失败、内部不可恢复错误；**DTLS 已建立会话内的无 magic cookie STUN 请求**（RFC 8489 §11） | 固定文案 `Server Error`，固定 **40 字节**，不泄露 `io::Error`；**不签名**（在 `decide` 之下、identity 已不可得，已登记）；DTLS 项为**标准 header**（带 magic cookie 与请求后 12 字节 transaction id，method 取自请求） |
 
 `--check-fingerprint` / `--fingerprint` / `--no-software-attribute` / `--alternate-server` /
-`--rfc3489-compat` 五个开关**默认关闭**：
+`--rfc3489-compat` / `--allow-anonymous-stun` / `--no-stun` / `--no-udp` 开关**默认关闭**：
 不给它们时，任何请求的响应字节与 `26.410.100` 完全一致（`plain_response_bytes_are_frozen` 与 68 组
 「旧二进制 vs 新二进制」逐字节对照：17 个请求 × 默认 / `--mapped-address` / `--alt-listen` /
-`--check-fingerprint`）。默认 `protocol::parse` 仍以 `BadCookie` 拒绝无/错 magic cookie 请求。
+`--check-fingerprint`）。其中三个运维模式开关默认关闭时：`--allow-anonymous-stun` 只改变“配了凭据时
+Binding 是否要求认证”的判定，`--no-stun` 只让 Binding 静默（计 `ignored`），`--no-udp` 只影响启动时
+是否绑定普通 UDP 监听；三者默认关闭时监听集合、响应字节、指标与环境变量行为均不变。默认
+`protocol::parse` 仍以 `BadCookie` 拒绝无/错 magic cookie 请求。
 
 ## 420 与「已知属性」表
 

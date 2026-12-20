@@ -100,20 +100,20 @@
 
 ## Acceptance Criteria
 
-- [ ] `--allow-anonymous-stun`：真实 UDP + TURN 环境下匿名/带错凭据 Binding 均 200 未签名，
+- [x] `--allow-anonymous-stun`：真实 UDP + TURN 环境下匿名/带错凭据 Binding 均 200 未签名，
       TURN `Allocate` 仍 401 挑战且合法长期凭据可成功；TURN TLS/DTLS 或独立安全监听真实连接验证
       同一共享决策路径（按 feature 覆盖）；启动校验拒绝无 `--turn`、`--no-stun`、
       `--alternate-server` 组合；默认关闭时现有 401/438/签名测试不变。
-- [ ] `--no-stun`：真实 UDP/TCP（及 full 下 TURN TLS/DTLS）Binding 无响应并计 `ignored`，
+- [x] `--no-stun`：真实 UDP/TCP（及 full 下 TURN TLS/DTLS）Binding 无响应并计 `ignored`，
       同连接后续 TURN 请求仍得到 401/成功；DTLS 无 cookie Binding 不再 500、无 cookie TURN 仍
       500；启动校验拒绝所有列出的冲突项且要求 `--turn`；TURN 全量测试不回归。
-- [ ] `--no-udp`：真实启动验证普通 UDP 端口未绑定且 `--tcp` 回应正常；`--no-udp` 仅配安全
+- [x] `--no-udp`：真实启动验证普通 UDP 端口未绑定且 `--tcp` 回应正常；`--no-udp` 仅配安全
       监听可用（full）；启动校验拒绝无其它入口、`--rfc3489-compat`、RFC 5780 组合；默认绑定不变。
-- [ ] 三个 env 映射/CLI 优先/空值/开关值测试通过；启动校验先于绑定；日志含新开关。
-- [ ] 文档/规格/README/help 片段同步，`check-docs --no-build` 通过，测试计数与实测一致。
-- [ ] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`（并确认
+- [x] 三个 env 映射/CLI 优先/空值/开关值测试通过；启动校验先于绑定；日志含新开关。
+- [x] 文档/规格/README/help 片段同步，`check-docs --no-build` 通过，测试计数与实测一致。
+- [x] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`（并确认
       lean、`--features tls` 无警告）、`cargo test`、`cargo test --all-features`、
       `git diff --check` 全过；lab `rstun-interop.sh probe/auth`、`rstun-abuse.sh`、
       `rstun-turn.sh --tls --dtls` 全绿。
-- [ ] 独立冷复核达到 `0 Blocking / 0 Should-fix / 0 Nit`，验证记录落盘，任务提交/推送/归档后
+- [x] 独立冷复核达到 `0 Blocking / 0 Should-fix / 0 Nit`，验证记录落盘，任务提交/推送/归档后
       CI、Docs、Schedule guard 全绿。

@@ -276,6 +276,8 @@
     与 `--all-features`、clippy/fmt、lab probe/auth/abuse/turn 回归；文档 `400` 非 Binding 偏离
     正确引用 RFC 5389 §7.3 / RFC 8489 §6.3。
 
+11. **coturn 运维对等门禁**：`--allow-anonymous-stun` / `--no-stun` / `--no-udp`（含三个 `RSTUN_*` 映射）默认关闭、校验先于绑定、启动日志、真实 UDP/TCP 与 full 下 TURN TLS/DTLS 连接测试全部覆盖；`docs/book/src/cli.md` 两个 help 片段用真实二进制重生成并逐 token 一致；`check-docs.sh --no-build` 通过，coturn 非 rstun 对照 flag（`--secure-stun` / `--no-tcp` / `--no-tls` / `--no-dtls` / `--stun-only`）仅在 `ALLOW_NON_RSTUN` 逐条登记理由，不绕过 allowlist；测试计数与实测一致（lean 418 / full 446），全量 fmt/clippy（lean、`--features tls`、`--all-targets --all-features`）/test/`git diff --check` 与 lab `probe`/`auth`/`abuse`/`turn --tls --dtls` 全绿。
+
 ## 7. Wrong vs Correct
 
 #### Wrong

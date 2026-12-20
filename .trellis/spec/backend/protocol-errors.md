@@ -23,7 +23,7 @@
 | PADDING 预留 | `binding_success_response_reserved(response, reserve)` 为之后追加的**单一**完整性属性（`MI` 24B 或 `MI-SHA256` 36B）+ 响应 `FINGERPRINT` 预留字节并 clamp `PADDING`；`decide` 成功路径按已认证 `Identity.integrity` 精确预留，`reflect_guard` 用 `Auth::response_integrity_overhead` 取保守上界（畸形/篡改 `PASSWORD-*` 实际 bid-down 400 不签名，可高估但不可低估）。默认 `reserve=0` 保持字节冻结 |
 | `server_error_for(&io::Error)` | `ConnectionRefused / NetworkUnreachable / AddrNotAvailable → None`；其余（含 `InvalidInput`/EINVAL）→ `500` |
 | `alternate_server_response` | `300 Try Alternate` + `ALTERNATE-SERVER`（`0 | family | port | address`）；IPv4 56B / IPv6 68B；严格模式再经 `seal_answer` 按单一完整性属性规则签名（legacy 无 `PASSWORD-*` → `MI`，显式合法协商 → `MI-SHA256`） |
-| 开关 | `--check-fingerprint`（默认关，校验请求）、`--fingerprint`（默认关，输出响应指纹）、`--fingerprint-action answer|drop`（`drop` 需前者）、`--no-software-attribute`（默认关，STUN 成功响应省略 SOFTWARE）、`--alternate-server <ip:port>`（默认严格，需鉴权）、`--alternate-allow-anonymous`（显式偏离，需前者）、`--rfc3489-compat`（默认关，仅普通明文 UDP 接受 RFC 3489 经典无 cookie 请求；与鉴权/`--turn`/`--alternate-server` 互斥且先于绑定启动失败） |
+| 开关 | `--check-fingerprint`（默认关，校验请求）、`--fingerprint`（默认关，输出响应指纹）、`--fingerprint-action answer|drop`（`drop` 需前者）、`--no-software-attribute`（默认关，STUN 成功响应省略 SOFTWARE）、`--alternate-server <ip:port>`（默认严格，需鉴权）、`--alternate-allow-anonymous`（显式偏离，需前者）、`--rfc3489-compat`（默认关，仅普通明文 UDP 接受 RFC 3489 经典无 cookie 请求；与鉴权/`--turn`/`--alternate-server` 互斥且先于绑定启动失败）、`--allow-anonymous-stun`（默认关；需 `--turn`；所有传输上 Binding 匿名未签名 200、不查凭据/不计数，TURN 仍认证；与 `--no-stun`/`--alternate-*` 互斥）、`--no-stun`（默认关；需 `--turn`；Binding 无响应并计 `ignored`，stream 连接保持；TURN DTLS 无 cookie Binding 不 500；拒绝 STUN-only 监听/选项） |
 | RFC 3489 经典 API | `parse_classic` 校验同 `parse` 结构规则但不要求 magic cookie，`cookie`=bytes[4..8]、`transaction_id`=bytes[8..20]；`classic_binding_success_response` 只带 `MAPPED-ADDRESS` 且原样复制 request bytes[4..8] 与 bytes[8..20]；`classic_error_response` 构造经典 `<method> Error Response` + `ERROR-CODE`（+`UNKNOWN-ATTRIBUTES`）。默认 `parse` 仍对坏 cookie 返回 `BadCookie`，默认字节/行为不变 |
 | DTLS 无 cookie | `inspect_cookieless(bytes)` 仅识别结构合法（前导位/4 对齐/帧长/TLV 合法）且 cookie≠MAGIC_COOKIE 的 Request/Indication；DTLS 会话内 Request → 标准 header `500`（带 MAGIC_COOKIE + request bytes[8..20] + 请求 method，固定 40B），Indication 静默计数 ignored；`--rfc3489-compat` 不影响 DTLS |
 | 鉴权属性边界 | `USERNAME` < 509 UTF-8 字节；`REALM`/`NONCE`/`SOFTWARE`/reason phrase < 128 字符；运行期越界/非 UTF-8 按值错误 401（保留既有顺序）；启动配置 `--realm` <128 字符、CLI/`--auth-file` 用户名 <509 UTF-8 字节，违反启动失败；服务端生成文案由测试锁定 |
@@ -31,6 +31,7 @@
 ## 3. Contracts（判定顺序与响应）
 
 默认判定顺序：**准入（限速/反射）→ FINGERPRINT → （匿名 opt-in 300）→ 鉴权 →（严格 300）→ 420（含无 plan CHANGE-REQUEST）→ PADDING+RESPONSE-PORT 400 → 200**。
+`--no-stun` 在 method 检查之后、alternate/鉴权之前对 Binding Request 返回 `Decision::Ignore`（无响应、`ignored` 计数）；`--allow-anonymous-stun` 在鉴权段把 Binding 直接视为匿名 `identity=None`（不校验、不计数），响应不签名。
 
 | 输入 | 默认配置 | `--check-fingerprint` | `--alternate-server`（严格，已配鉴权） |
 | --- | --- | --- | --- |
@@ -68,6 +69,9 @@ Binding 返回未签名 300，优先于认证与 420；目标是已知 RFC 偏�
 | 条件 | 行为 |
 | --- | --- |
 | 默认（协议开关都关、不给 `--fingerprint` / `--no-software-attribute`）| 与旧版本**逐字节一致**（51 组对照已验证）；RFC 5780 路径新增 `MAPPED-ADDRESS` 但普通路径冻结不变 |
+| 三个运维模式开关默认关闭 | `--allow-anonymous-stun` 只改变“配凭据时 Binding 是否认证”，`--no-stun` 只让 Binding 静默计 `ignored`，`--no-udp` 只影响启动绑定；默认时与旧版字节/指标/监听集合一致 |
+| `--allow-anonymous-stun` 开启 | Binding（含带伪造/错误凭据属性）一律未签名 200，不返回 401/438；TURN 方法仍 401/200；反射估算按匿名成功响应 |
+| `--no-stun` 开启 | 所有入口现代 Binding 无响应并计 `ignored`；TURN DTLS 无 cookie Binding 不 500（无 cookie TURN 仍 500）；stream 连接保持；畸形仍计 `error` |
 | `--fingerprint` 开启 | `decide_guarded` 决策响应统一 finalize：Binding 200/300/400/401/420/438 与反射 400，以及不支持方法的 `<method> Error Response 400`，最后一个属性是有效 `FINGERPRINT`；顺序 `… MI(-SHA256) [PADDING] FINGERPRINT`（认证响应最多一个完整性属性）；`--check-fingerprint` 400（或 drop）同样按 finalize；`Decision::Ignore` / TURN `Bind`/`BoundRemote` 不变 |
 | `--fingerprint` + 超大 PADDING | builder 为单一完整性属性（MI 24B 或 MI-SHA256 36B）+ FINGERPRINT 预留（clamp PADDING 到仍能编码），响应可编码、末位指纹有效；合法认证路径预留=实发，MI(-SHA256) 与 FINGERPRINT 同时存在时仍可验签 |
 | `--fingerprint` + 反射防护 | 估算与实发都把 +8 计入（成功 / 401 挑战 / 300 严格与匿名 / 400 拒绝）；28B alt-listen 探针 68+8=76 压线放行，40B 探针 88+8=96 超 `allowed(40)=88` 拒绝；拒绝 400 的严格放大检查按 48B 计 |

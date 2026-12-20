@@ -158,7 +158,7 @@
 | --- | --- |
 | TLS | `--turn-tls-listen` + `--tls-cert`/`--tls-key`；材料在**启动时**解析，缺失/不可读/不配对 → exit 1（**不降级明文**）；TLS 与明文**不共用端口**；通告 ALPN **`stun.turn`**（RFC 7443：匹配则协商、无 ALPN 兼容握手、仅不匹配则握手失败）；独立 STUN TLS（`--stun-tls-listen`）另用 ALPN `stun.nat-discovery`，两者共享同一 cert/key 材料与热载槽位、各自持有按角色配置的 `ServerConfig`；握手 **5s** 超时，失败计数（退出日志 `handshake_failed`，仅 TURN 监听），日志不含证书内容 |
 | DTLS | `--turn-dtls-listen` / `--stun-dtls-listen` + 同材料；DTLS **1.2**（`webrtc-dtls`）；**一个 datagram = 一个 STUN/TURN 消息或一个 `ChannelData`**（无 4 字节对齐）；5 元组 client transport = `ClientTransport::Dtls`；握手在每客户端任务里（5s），不阻塞 accept；**不协商 ALPN**（`webrtc-dtls 0.12` 无 ALPN API；STUN DTLS 与 TURN DTLS 保持专用端口，不新增依赖/不改上游） |
-| DTLS 无 cookie（RFC 8489 §11） | 独立 STUN DTLS 与 TURN DTLS 在已建立会话内收到 `inspect_cookieless` 判定的无 cookie Request → 标准 header `500 Server Error`（MAGIC_COOKIE + 请求 bytes[8..20] + 请求 method，固定 40B；TURN DTLS 经 writer `try_send`，满则 `count_dropped(Udp)`）；无 cookie Indication 静默 `count_ignored(Udp)`；畸形/带 cookie 请求保持原路径；**`--rfc3489-compat` 绝不作用于 DTLS**；正常 TURN/Binding 语义与字节不变 |
+| DTLS 无 cookie（RFC 8489 §11） | 独立 STUN DTLS 与 TURN DTLS 在已建立会话内收到 `inspect_cookieless` 判定的无 cookie Request → 标准 header `500 Server Error`（MAGIC_COOKIE + 请求 bytes[8..20] + 请求 method，固定 40B；TURN DTLS 经 writer `try_send`，满则 `count_dropped(Udp)`）；无 cookie Indication 静默 `count_ignored(Udp)`；畸形/带 cookie 请求保持原路径；**`--rfc3489-compat` 绝不作用于 DTLS**；正常 TURN/Binding 语义与字节不变。**例外**：`--no-stun` 下 TURN DTLS 的无 cookie **Binding** Request 改为 `count_ignored(Udp)` 且不发 500，无 cookie TURN 方法仍发 500 |
 | DTLS 私钥 | 必须 PKCS#8 + **ECDSA P-256 / Ed25519**（`webrtc-dtls` 的硬限制）；启动时明确报错，不得静默跳过 DTLS |
 | **证书热加载** | `SIGHUP`（`cfg(unix)`，独立任务，不塞进 `wait_for_shutdown`）+ **文件轮询**（`(mtime,len)` 去重；间隔由 `--tls-cert-poll <秒>` 决定：**默认 30s**、`0` = **不启动轮询**、只认 `SIGHUP`、其它正整数 = 该间隔；Windows 无 `SIGHUP` ⇒ 轮询是唯一触发，`0` **启动即拒绝**）共用同一个 `reload`，该 reload **必须**调用 `load_secure_material`（不得另写校验）；成功后**一次** `Arc` swap 整个 `SharedMaterial`（角色配置 `tls_turn`/`tls_stun` 两份 `Arc<ServerConfig>` + DTLS `Config`），对 TURN 与独立 STUN 监听同时生效；失败后 1s 重试一次，两次都失败才计 failed 并保留旧材料；SIGHUP 立即重试，轮询只在 `(mtime,len)` 变化时解析。`--tls-cert-poll` 属 secure-material 组：给了却没有任何安全监听（`--turn-tls-listen` / `--turn-dtls-listen` / `--stun-tls-listen` / `--stun-dtls-listen`）→ 启动失败；lean 构建给出 → `` `tls` feature `` 错误。仅配置独立 STUN 安全监听时 reloader 同样启动。**启动时**打一行 `rstun: certificate reloader started poll=Some(30s)|None`（即 `?setup.poll` 的原值；SIGHUP 注册失败时按 `poll` 分支：`Some` → warn「falls back to polling」，`None` → error「不再自动轮换」），lab 用它断言 `0` 真的没装定时器（只等 4s 抓不到 30s 定时器的变异体：`setup.poll.or(Some(30s))` 必须让 `poll=None` 断言变红）。**生效范围**：新连接/新 DTLS 会话用新材料，已建立会话持旧材料（无重协商）；路径不可运行期修改。日志含路径与 mtime/notAfter，不含私钥。**`SIGHUP` 是稳定接口**：`--tls-cert-poll 0` 的部署（写文件 + 主动发信号）完全依赖它，移除/改名/语义变化按**破坏性变更**处理（CHANGELOG + 发版前通知）|
 | **材料校验范围** | DTLS 的密钥规则**只在该次启动真的配了任一 DTLS 监听（`--turn-dtls-listen` 或 `--stun-dtls-listen`）时**才应用。只开 TLS 监听（TURN 或 STUN）时 RSA 证书必须被接受（Let's Encrypt 的默认形态）；`--features tls`（无 dtls）单独构建同理。反例：同时配任一 DTLS 监听 + RSA → 启动失败（热载沿用同一 `needs_dtls`）。四类安全监听（两个 TURN + 两个 STUN）共享 `--tls-cert`/`--tls-key` 成对材料与 `--tls-cert-poll`；无任一安全监听时给 materials/poll → 启动失败；`--turn-tls-listen`/`--turn-dtls-listen` 仍要求 `--turn` 与长期凭据，`--stun-tls-listen`/`--stun-dtls-listen` 不需要 |
@@ -284,6 +284,26 @@ HELLO v2/v1/v3 拒绝，v4 往返/长度严格校验）；RFC 5780 联邦（`val
 `PUSH_CLIENT` 回推（源 = 入口），STUN 在入口直接应答。每实例 IPv6 TURN、成员在线迁移、同机多实例下
 `--alt-listen` 仍不在范围（集群模式拒绝；需要 RFC 5780 时用 `--alt-peer` 联邦，每成员仅一个 IP）；
 lab 的假 LB 覆盖 NAT 形态，`multi-instance` 探针的 connected 段覆盖直连形态。
+
+## 5d. 运维模式契约（`--allow-anonymous-stun` / `--no-stun` / `--no-udp`）
+
+> 来源：2026-12-21 `coturn-ops-parity`；三个开关默认关闭，启动校验先于绑定，默认路径字节/监听/指标冻结。
+
+| 项 | 契约 |
+| --- | --- |
+| `--allow-anonymous-stun` | 需 `--turn`（长期凭据）；拒绝 `--no-stun`、`--alternate-server`、`--alternate-allow-anonymous`。`decide` 用 `binding_requires_auth() = auth.is_some() && !allow_anonymous_stun` 决定是否 `auth.verify`：开启后所有传输（明文 UDP/TCP、TURN TLS/DTLS 回退、独立 STUN TLS/DTLS）上 Binding 直接匿名未签名 200（带伪造凭据属性也不 401/438），不计 auth 计数；TURN `handle_request` 仍用 `context.auth` 完全不变；`reflect_guard` 按匿名成功响应估算（不计 401 挑战） |
+| `--no-stun` | 需 `--turn`；拒绝 `--allow-anonymous-stun`、`--rfc3489-compat`、`--stun-tls-listen`、`--stun-dtls-listen`、`--alternate-server` / `--alternate-allow-anonymous`、RFC 5780 `--alt-listen`/`--alt-peer`/`--alt-port`、`--mapped-address`、`--no-software-attribute`、`--check-fingerprint`、`--fingerprint`、`--reflect-min-request`、`--reflect-ratio`。运行期：所有入口（明文 UDP/TCP、TURN TLS/DTLS）的现代 Binding Request 在 `decide`（method 检查后、alternate/鉴权前）返回 `Decision::Ignore("--no-stun: Binding disabled")` → 无响应并计 `ignored`；stream 连接保持打开，后续 TURN 帧照常处理；TURN DTLS 无 cookie Binding 静默计 `ignored`，无 cookie TURN 方法仍 500；malformed 仍计 `error`。TURN 方法/ChannelData/中继/配额/指标完全不变 |
+| `--no-udp` | 不绑定普通明文 UDP（`--listen`/`--listen-v6` 与默认 `0.0.0.0:3478`）；`bind(..., udp_enabled=false, ...)` 跳过 UDP、`Bound.udp` 为空、不 spawn `serve_udp`；TCP 逻辑不变；TURN 中继内部 UDP socket 与显式 `--turn-dtls-listen`/`--stun-dtls-listen` 保留。拒绝 `--rfc3489-compat` 与 RFC 5780 `--alt-listen`/`--alt-peer`/`--alt-port`；必须至少保留一个其他客户端入口（`--tcp` 或任一 TURN/STUN TLS/DTLS 监听），否则启动失败。`/healthz` listeners 与实际任务数一致 |
+| 启动校验/日志 | `validate_mode_switches` 在 `validate_alternate`/`validate_rfc3489_compat` 之后、`validate_secure_listeners` 之前、绑定之前调用（lean/full 都先报模式冲突）；错误列出冲突 flag 且不泄露 secret；开启时各打印一条 info 启动日志 |
+| env | `RSTUN_ALLOW_ANONYMOUS_STUN`、`RSTUN_NO_STUN`、`RSTUN_NO_UDP`：`EnvKind::Switch`，`1/true/yes/on` 生效，空值/falsy 视为未给，CLI 优先，应用名进入 `applied_env` |
+
+### Tests Required（运维模式断言点）
+
+1. 校验矩阵与先于绑定：允许/拒绝组合及错误关键字；`--no-stun --stun-tls-listen` 在 lean/full 都报模式冲突；占用端口不掩盖模式错误。
+2. 匿名 Binding：真实 UDP + TURN 下匿名/带伪造凭据属性均未签名 200、auth 计数不增长、TURN Allocate 仍 401→长期凭据成功；反射估算按匿名成功响应；full 下真实 TURN TLS 与 TURN DTLS 同一路径；默认关闭时既有 401/438/签名测试不变。
+3. `--no-stun`：真实 UDP/TCP 与 full 的 TURN TLS/DTLS 上 Binding 无响应且 `ignored` 增长、stream 连接保持、同连接后续 Allocate 401→成功；`--no-stun` 的 Binding 仍受限速/在途准入（未超限计 `ignored`、超限被拒计 `dropped` 且无响应，`no_stun_binding_still_obeys_admission_limits`）；TURN DTLS 无 cookie Binding 不 500、无 cookie Allocate 仍 500；畸形仍计 `error`。
+4. `--no-udp`：真实 `--no-udp --tcp` 启动后同端口 UDP bind 成功、TCP Binding 正常、`/healthz` listeners=1；full 下仅安全监听可启动且普通 UDP/TCP 空闲；`bind(..., udp=false)` 单测；默认仍绑 UDP；校验失败用例（无入口/`--rfc3489-compat`/RFC 5780）。
+5. env 三项映射/CLI 优先/空值/falsy/非法值；启动日志各出现；默认关闭监听/字节/指标不变。
 
 ## 6. Wrong vs Correct
 

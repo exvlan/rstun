@@ -31,6 +31,10 @@ RFC 6062 的 TCP allocation（`--turn-tcp-relay`，默认关）也支持，**出
 负载均衡后仍能正确服务（前提与端口规划见 [`docs/book/src/turn.md`](docs/book/src/turn.md) 的「多实例」）。
 集群每个成员只有一个 IP 时，可用 `--alt-peer` 组成联邦环代发 RFC 5780 四地址响应（见
 [`docs/book/src/nat-discovery.md`](docs/book/src/nat-discovery.md) 的「多实例集群」）。
+运维侧也提供 coturn 对等开关（默认关闭）：`--allow-anonymous-stun`（配了凭据/TURN 时仍允许匿名
+Binding，TURN 方法仍强制长期凭据）、`--no-stun`（TURN-only，Binding 静默忽略）与 `--no-udp`
+（不绑定普通明文 UDP，保留显式 DTLS 与其他客户端入口）；三者均映射 `RSTUN_*` 环境变量并有
+启动期互斥校验。
 **不做**：ACME/OCSP、租户/数据库/配置文件。需要这些时请用 coturn。
 
 **命名**：crate 与二进制都叫 `rstun`。**绝对不能改叫 `stun`** —— Debian 的 `stun-client`
@@ -65,12 +69,12 @@ Release 的 `rstun-full-*` 或镜像）：
 
 | 主题 | 内容 | 文档 |
 | --- | --- | --- |
-| 协议行为 | 请求 → 响应表、RFC 5389/5780/8489/8445 覆盖、错误码矩阵（300/400/401/420/438/500）、420 的已知属性表、`--mapped-address` / `--rfc3489-compat`（`RSTUN_RFC3489_COMPAT`，opt-in RFC 3489 经典 UDP）/ `--no-software-attribute` / `--check-fingerprint` / `--fingerprint` / `--alternate-server` | [`docs/book/src/protocol.md`](docs/book/src/protocol.md) |
-| 鉴权 | 短期 / 长期凭据、`--auth-file`、`MESSAGE-INTEGRITY-SHA256`、单响应完整性属性、nonce cookie / 源端口绑定、bid-down | [`docs/book/src/auth.md`](docs/book/src/auth.md) |
+| 协议行为 | 请求 → 响应表、RFC 5389/5780/8489/8445 覆盖、错误码矩阵（300/400/401/420/438/500）、420 的已知属性表、`--mapped-address` / `--rfc3489-compat`（`RSTUN_RFC3489_COMPAT`，opt-in RFC 3489 经典 UDP）/ `--no-software-attribute` / `--check-fingerprint` / `--fingerprint` / `--alternate-server` / `--allow-anonymous-stun` / `--no-stun` | [`docs/book/src/protocol.md`](docs/book/src/protocol.md) |
+| 鉴权 | 短期 / 长期凭据、`--auth-file`、`MESSAGE-INTEGRITY-SHA256`、单响应完整性属性、nonce cookie / 源端口绑定、bid-down、默认保护 Binding 与 `--allow-anonymous-stun` | [`docs/book/src/auth.md`](docs/book/src/auth.md) |
 | RFC 5780 | 四 socket、`CHANGE-REQUEST` / `RESPONSE-PORT` / `PADDING` | [`docs/book/src/nat-discovery.md`](docs/book/src/nat-discovery.md) |
 | 抗滥用 | 限速、在途上限、反射防护、allow/deny | [`docs/book/src/rate-limit.md`](docs/book/src/rate-limit.md) |
-| TURN | `--turn`、`turns:`(TLS)、DTLS、REST、带宽、与 coturn 的差异 | [`docs/book/src/turn.md`](docs/book/src/turn.md) |
-| 命令行 | `rstun --help` / `rstun server --help` 全量输出 | [`docs/book/src/cli.md`](docs/book/src/cli.md) |
+| TURN | `--turn`、`turns:`(TLS)、DTLS、REST、带宽、`--no-stun` / `--no-udp`、与 coturn 的差异 | [`docs/book/src/turn.md`](docs/book/src/turn.md) |
+| 命令行 | `rstun --help` / `rstun server --help` 全量输出与运维模式开关 | [`docs/book/src/cli.md`](docs/book/src/cli.md) |
 
 默认关闭的三件事：鉴权、限速族、TURN —— 都不改变默认路径的响应字节
 （`protocol::tests::plain_response_bytes_are_frozen` 锁住）。文档与实现是否漂移由
@@ -327,7 +331,10 @@ RSTUN_LISTEN=0.0.0.0:3478 RSTUN_TCP=1 RSTUN_REALM=example.org \
   **列表不合并**：命令行给了 `--listen` 就以命令行为准，`RSTUN_LISTEN` 整条被忽略。
   独立 STUN 安全监听同样映射：`RSTUN_STUN_TLS_LISTEN` / `RSTUN_STUN_DTLS_LISTEN`。
 - 开关型：`1/true/yes/on` 为开，`0/false/no/off`（含空串）为关；例如 `--rfc3489-compat` ⇔
-  `RSTUN_RFC3489_COMPAT`（`RSTUN_FINGERPRINT` / `RSTUN_NO_SOFTWARE_ATTRIBUTE` 等同理）。
+  `RSTUN_RFC3489_COMPAT`（`RSTUN_FINGERPRINT` / `RSTUN_NO_SOFTWARE_ATTRIBUTE` 同理）。
+  运维模式开关同样映射：`--allow-anonymous-stun` ⇔ `RSTUN_ALLOW_ANONYMOUS_STUN`、`--no-stun` ⇔
+  `RSTUN_NO_STUN`、`--no-udp` ⇔ `RSTUN_NO_UDP`（默认关闭；CLI 优先；空值视为未设置；非法/假值按
+  既有开关规则视为未给）。
 - **空字符串 = 未设置**：compose 里 `${RSTUN_REALM:-}` 这种写法会把变量留成空串，它不会被当成
   「显式空值」而启动失败（`--realm ""` 那种显式空值仍由 flag 校验拒绝）。
 - 解析失败 → **启动失败并指明来源**（`RSTUN_ALT_PORT: invalid value …`），不会静默忽略。
@@ -553,10 +560,10 @@ OpenSSL/libssl-dev）。引入它们的原因：鉴权要 HMAC-SHA1、HMAC-SHA25
 ## 测试
 
 ```bash
-cargo test                        # lean（默认）：406 个单测
-cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：429 个
-# lean：3 crc32 + 43 protocol + 12 rfc5780 + 32 auth + 27 limit + 37 ops + 70 turn + 40 cluster + 5 cluster_config + 129 服务测试 + 8 interop
-# full：服务测试 129→150（+23 个 TLS/DTLS/材料用例，−2 个 lean-only 拒绝用例）+ ops 37→39（+2 个证书作用域用例），共 429
+cargo test                        # lean（默认）：418 个单测
+cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：446 个
+# lean：3 crc32 + 43 protocol + 12 rfc5780 + 32 auth + 27 limit + 38 ops + 70 turn + 40 cluster + 5 cluster_config + 140 服务测试 + 8 interop
+# full：服务测试 140→166（TLS/DTLS/材料用例 21 个 + 新增 full-only 运维开关用例 5 个）+ ops 38→40（+2 个证书作用域用例），共 446
 ```
 
 覆盖：
@@ -648,6 +655,18 @@ cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验�
 - **Binding over TLS/DTLS（full）**：真实 `tokio-rustls` / `webrtc-dtls` 连接 -> `--turn` TLS/DTLS
   监听上的非 TURN Binding 帧落到 `decide_guarded`：匿名得到 401 挑战（REALM/NONCE/
   PASSWORD-ALGORITHMS），长期凭据签名得到 200 + `XOR-MAPPED-ADDRESS` + 可验签 `MESSAGE-INTEGRITY`。
+- **coturn 运维对等开关**：`--allow-anonymous-stun`（env `RSTUN_ALLOW_ANONYMOUS_STUN`）：
+  明文 UDP 上匿名/带伪造凭据属性的 Binding 均 200 未签名且 auth 计数不增长，TURN Allocate 仍
+  401 → 合法长期凭据成功；反射估算按匿名成功响应（28B 探针不再被 108B 的 401 高估拒绝）；
+  full 下真实 TURN TLS/DTLS 握手复验同一路径。`--no-stun`（`RSTUN_NO_STUN`）：明文 UDP/TCP 与
+  full 的 TURN TLS/DTLS 上 Binding 无响应且计 `ignored`，stream 连接保持、同连接后续 Allocate
+  仍 401→成功；`--no-stun` 的 Binding 仍受限速/在途准入（未超限计 `ignored` 且无响应，超限被拒
+  计 `dropped` + `rate_limited_ip`）；TURN DTLS 无 cookie Binding 不再 500、无 cookie Allocate 仍 500；
+  畸形帧仍计 error。`--no-udp`（`RSTUN_NO_UDP`）：`bind` 跳过普通 UDP、`--no-udp --tcp` 真实启动后
+  同端口 UDP 仍可绑定、TCP Binding 正常且 `/healthz` 只计 1 个 listener；full 下仅 `--turn-tls-listen`
+  可启动且普通 UDP/TCP 保持空闲。三个开关的校验矩阵（允许/拒绝/依赖/错误关键字）、校验先于
+  绑定（含 `run()` 级 `--no-stun --stun-tls-listen` 在 lean/full 都先报模式冲突）、启动日志与
+  env 映射/CLI 优先/空值/falsy 均有覆盖。
 - **独立 STUN over TLS/DTLS 与 ALPN（full）**：新 flag/共享校验（无需 `--turn`、half cert/key、
   无安全监听给 cert/poll、lean 拒绝含 feature 与 `--features tls,dtls`、TURN 专属仍要求 `--turn`、
   `RSTUN_STUN_TLS_LISTEN`/`RSTUN_STUN_DTLS_LISTEN` 映射/CLI 优先/空值/非法值）；真实 TLS：

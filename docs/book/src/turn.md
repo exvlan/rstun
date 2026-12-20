@@ -70,7 +70,24 @@ rstun server \
   单一完整性属性（legacy `MESSAGE-INTEGRITY` / 显式协商 `MESSAGE-INTEGRITY-SHA256`）。单测 `binding_over_tls_uses_the_stun_auth_path`（`tls` feature）与
   `binding_over_dtls_uses_the_stun_auth_path`（`dtls` feature）用真实 TLS/DTLS 连接覆盖这条路径。
   TURN 方法本身仍走 TURN 状态机，`--fingerprint` / `--no-software-attribute` 不改变
-  TURN 响应（TURN 成功响应仍带 `SOFTWARE`）。
+  TURN 响应（TURN 成功响应仍带 `SOFTWARE`）。开启 `--allow-anonymous-stun` 后，这些监听上的
+  Binding 回退与明文路径共享同一决策：匿名或带错误凭据属性也直接未签名 200（不查凭据、不计 auth
+  计数），TURN 方法仍要求长期凭据（`allow_anonymous_stun_over_tls_answers_unsigned_and_keeps_turn_auth`
+  与 `allow_anonymous_stun_over_dtls_answers_unsigned_and_keeps_turn_auth` 真实连接验证）。
+- **TURN-only（`--no-stun`）**：所有入口（明文 UDP/TCP、TURN TLS/DTLS）上的现代 Binding 请求
+  **无响应**并计 `ignored`；stream 连接保持打开（后续 TURN 帧照常处理）。TURN 方法、ChannelData、
+  中继/配额/指标完全不变。TURN DTLS 上无 magic cookie 的 **Binding** 请求也不返回 500（计入
+  `ignored`），无 cookie 的 TURN 方法仍按 RFC 8489 §11 返回标准 `500 Server Error`。该模式要求
+  `--turn`，并与 `--allow-anonymous-stun`、`--rfc3489-compat`、独立 STUN TLS/DTLS 监听、
+  `--alternate-server`/`--alternate-allow-anonymous`、RFC 5780 `--alt-listen`/`--alt-peer`/
+  `--alt-port` 以及 STUN-only 选项（`--mapped-address` / `--no-software-attribute` /
+  `--check-fingerprint` / `--fingerprint` / `--reflect-min-request` / `--reflect-ratio`）互斥；
+  `--tcp`、TURN TLS/DTLS、配额/REST/集群与限速/在途/`--allow`/`--deny` 允许。
+- **关闭普通 UDP（`--no-udp`）**：不绑定 `--listen`/`--listen-v6` 与默认 `0.0.0.0:3478` 的普通
+  明文 UDP 监听；TURN 中继内部 UDP socket 不受影响，显式 `--turn-dtls-listen` /
+  `--stun-dtls-listen` 的 DTLS 监听仍保留。必须至少保留一个其他客户端入口（`--tcp` 或任一
+  TURN/STUN TLS/DTLS 监听），且不能与 `--rfc3489-compat` 或 RFC 5780 `--alt-listen`/`--alt-peer`/
+  `--alt-port` 组合。可与 `--turn --turn-tls-listen` 得到 TLS-only 部署。
 - **独立 STUN over TLS/DTLS（`--stun-tls-listen` / `--stun-dtls-listen`）**：不依赖 `--turn`/凭据
   的独立加密 STUN 监听；只做 STUN Binding 决策（复用 `decide_guarded`，含鉴权/401/438、300、
   FINGERPRINT/SOFTWARE 开关、限速/在途/5s 握手超时），不提供 TURN/ChannelData。TLS 使用 STUN
@@ -269,6 +286,7 @@ bash script/lab/rstun-turn.sh --only rfc5780-federation-ring    # RFC 5780 联�
 | 协议 | RFC 5389 Binding + `SOFTWARE`（`--no-software-attribute` 可省，仅 STUN）+ `MAPPED-ADDRESS`（可选）+ `UNKNOWN-ATTRIBUTES`/420 + `FINGERPRINT`（`--check-fingerprint` 校验请求 / `--fingerprint` 输出响应）/300/500（开关）+ 鉴权（短期/长期，默认关闭）；RFC 5780 的 `CHANGE-REQUEST` / `RESPONSE-ORIGIN` / `OTHER-ADDRESS` / `RESPONSE-PORT` / `PADDING`；RFC 8656 中继（UDP/TCP 客户端传输、`turns:` TLS、DTLS 1.2、REST 凭据、带宽配额）；RFC 6062 TCP allocation **双向**（`--turn-tcp-relay`：出站 `Connect` + 被动 `ConnectionAttempt`），无被动入站的 `-P` 丢包差异见下 | RFC 5389 / 5780 全量 / TURN（含 TCP allocation 双向、ACME 等） |
 | 配置 | 纯命令行参数（无配置文件） | 上百行 `turnserver.conf`、数据库/鉴权后端 |
 | 鉴权 | 短期 / 长期凭据 + RFC 8489 SHA256、USERHASH；用户来自 `--auth-user` 或 `--auth-file`，**无数据库**；TURN 复用同一套长期凭据，或 `--rest-secret`（可并存，REST 优先）| 长期凭据 + 数据库/Redis/文件后端，TURN 也受保护；`use-auth-secret` 与静态用户**互斥** |
+| 运维开关 | 配凭据即保护 Binding（等价 coturn 常开 `--secure-stun`）；`--allow-anonymous-stun`（opt-in）保留匿名 Binding（等价 coturn 未开 `--secure-stun`，TURN 仍认证）；`--no-stun`（TURN-only，Binding 静默）；`--no-udp`（关闭普通明文 UDP，保留显式 DTLS 监听与其他客户端入口）。coturn 的 `--no-tcp` / `--no-tls` / `--no-dtls` 在 rstun 对应“不传 opt-in 监听 flag”，`--stun-only` 对应“不传 `--turn`” | `--secure-stun`（opt-in）、`--no-stun`、`--no-udp`、`--no-tcp`、`--no-tls`、`--no-dtls`、`--stun-only` 等 |
 | 依赖 | 纯 Rust，无 OpenSSL/libevent | 依赖 libevent/OpenSSL + 系统配置 |
 | 部署 | 单二进制 / 一个几十 MB 的镜像 | 发行版包 / 官方镜像 + 配置卷 |
 | 用途 | 需要「公网 STUN 映射 + NAT 行为发现」，以及**小规模**的 TURN 中继（UDP 中继 + RFC 6062 双向 TCP 中继） | 需要完整 TURN（TCP allocation 双向、多租户、ACME）的基础设施 |

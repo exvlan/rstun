@@ -98,6 +98,9 @@ async fn start_on(bind: &str, config: Config, auth: auth::Auth) -> Harness {
         alternate_server: None,
         alternate_allow_anonymous: false,
         auth: Some(auth),
+
+        allow_anonymous_stun: false,
+        no_stun: false,
     });
     tokio::spawn(crate::serve_udp(
         socket,
@@ -1097,6 +1100,9 @@ async fn tcp_transport_relays_and_frames_channel_data() {
         alternate_server: None,
         alternate_allow_anonymous: false,
         auth: Some(long_term_auth()),
+
+        allow_anonymous_stun: false,
+        no_stun: false,
     });
     tokio::spawn(crate::serve_tcp(
         listener,
@@ -2272,6 +2278,9 @@ async fn turn_metrics_appear_only_when_enabled() {
         alternate_server: None,
         alternate_allow_anonymous: false,
         auth: None,
+
+        allow_anonymous_stun: false,
+        no_stun: false,
     });
     let state = crate::ops::OpsState::new(Vec::new(), plain, context);
     assert!(!state.metrics().contains("rstun_turn"));
@@ -2383,6 +2392,9 @@ async fn start_tcp_on(bind: &str, config: Config, auth: auth::Auth) -> TcpHarnes
         alternate_server: None,
         alternate_allow_anonymous: false,
         auth: Some(auth),
+
+        allow_anonymous_stun: false,
+        no_stun: false,
     });
     tokio::spawn(crate::serve_tcp(
         listener,

@@ -105,7 +105,9 @@ TURN 复用同一套长期凭据，另有 `--rest-secret`（见 [TURN](turn.md)�
   → 正常应答**。默认严格模式下 `300` 在鉴权**之后**且按上文的单一完整性属性规则签名（legacy
   请求 MI、显式协商 MI-SHA256；RFC 5389 §15.6 / RFC 8489 §14.8 要求有效凭据与受完整性保护的
   300）；FINGERPRINT 先于鉴权（先证消息完整、再证凭据）；`401`/`438` 本身也先过了限速桶，所以
-  401 洪水不会绕过准入；401/438 失败响应不签名。
+  401 洪水不会绕过准入；401/438 失败响应不签名。`--no-stun` 时 Binding 在 method 检查后、
+  alternate/鉴权前直接静默（`Decision::Ignore`）；`--allow-anonymous-stun` 时鉴权段对 Binding
+  直接取匿名 `identity=None`（不校验、不计 auth 计数），TURN 方法仍走完整长期鉴权。
 - **MI 之后属性忽略**（RFC 5389 §15.4 / RFC 8489 §9）：请求里跟在 `MESSAGE-INTEGRITY` 之后的
   属性不参与认证查找（仅 `MESSAGE-INTEGRITY-SHA256` 与 `FINGERPRINT` 例外；无 MI 时
   MI-SHA256 之后只保留 `FINGERPRINT`）；伪造的 `USERNAME` / `REALM` / `NONCE` /
@@ -137,9 +139,22 @@ TURN 复用同一套长期凭据，另有 `--rest-secret`（见 [TURN](turn.md)�
 **对既有能力的影响**
 
 - **ICE**：开鉴权后，无凭据的 ICE 连通性检查会收到 401 —— 注意 **coturn 默认并不这样**：
-  coturn 需要额外开启 `--secure-stun` 才会对无凭据的 Binding 强制认证，默认匿名 Binding 仍回 200
-  （本服务是“配了凭据即对所有 Binding 强制认证”）。需要匿名 ICE 就不要开鉴权 —— 这也是它默认
-  关闭的原因。
+  coturn 需要额外开启 `--secure-stun` 才会对无凭据的 Binding 强制认证，默认匿名 Binding 仍回 200。
+  本服务默认“配了凭据即对所有 Binding 强制认证”（等价 coturn 常开 `--secure-stun`）；需要在配了
+  TURN 长期凭据的同时保留匿名 Binding，可显式开启 `--allow-anonymous-stun`（opt-in）：所有传输
+  （明文 UDP/TCP、TURN TLS/DTLS 的 Binding 回退、独立 STUN TLS/DTLS）上的 Binding 都直接按匿名
+  处理，返回未签名的 200 + `XOR-MAPPED-ADDRESS` + `SOFTWARE`（仍受 `--mapped-address` /
+  `--fingerprint` / `--no-software-attribute` / RFC 5780 影响）；即使请求携带伪造或错误凭据属性
+  也按匿名处理（不返回 401/438），且不查凭据、不计 auth 计数。TURN 方法（Allocate/Refresh/
+  CreatePermission/ChannelBind/Connect/ConnectionBind）、ChannelData、TURN 鉴权与 REST 完全不变，
+  仍强制长期凭据。该开关要求 `--turn`，并与 `--no-stun`、`--alternate-server` /
+  `--alternate-allow-anonymous` 互斥；反射防护按实际匿名成功响应估算（不把不会发出的 401 算进
+  上限），准入/限速/在途/FINGERPRINT 顺序不变。默认关闭时（含仅配凭据不开此开关）所有既有
+  401/438/签名 200 与字节冻结不变。
+- **TURN-only**：`--no-stun` 让所有入口上的 STUN Binding 静默无响应（计入 `ignored`，stream
+  连接保持打开、后续 TURN 帧照常处理）；TURN 方法、ChannelData、中继/配额/指标完全不变。
+  TURN DTLS 上无 magic cookie 的 Binding 请求同样不返回 500（无 cookie 的 TURN 请求仍按
+  RFC 8489 §11 返回 500）。详见 [TURN](turn.md)。
 - **RFC 5780**：`CHANGE-REQUEST` / `RESPONSE-PORT` 与鉴权正交，带凭据即可正常使用；
   反射防护先于鉴权，所以小于门槛的重定向探针仍可能先被 400/静默丢弃。UDP 上
   `CHANGE-REQUEST` 落在无法换源的 socket 时按 RFC 5780 §6 回 `420` + `UNKNOWN-ATTRIBUTES`
@@ -155,10 +170,13 @@ TURN 复用同一套长期凭据，另有 `--rest-secret`（见 [TURN](turn.md)�
 - **安全监听上的 Binding（TLS/DTLS）**：鉴权逻辑与传输无关。独立 STUN 监听
   （`--stun-tls-listen` / `--stun-dtls-listen`，不需要 `--turn` 或凭据）与 TURN 安全监听上的
   Binding 回退都走 `decide_guarded`：配置凭据后同样经受 401 挑战 → 签名 200 / 438 / bid-down
-  400；不配凭据时匿名 Binding 直接 200。TLS/DTLS 的 ALPN（`stun.nat-discovery` / `stun.turn`）
-  只表示监听角色，**不改变**鉴权语义；DTLS 不协商 ALPN 也不影响其上的 Binding 鉴权。
-  `--fingerprint` / `--no-software-attribute` 组合在 TLS/DTLS 上同样生效（`decide_guarded` 统一
-  finalize）；TURN 成功响应仍不受 `--no-software-attribute`/`--fingerprint` 影响。
-  真实连接测试：`binding_over_tls_uses_the_stun_auth_path`、
+  400；不配凭据时匿名 Binding 直接 200；开启 `--allow-anonymous-stun` 时同一共享决策路径按
+  匿名 200 处理（TURN 安全监听上的 TURN 方法仍认证）。TLS/DTLS 的 ALPN（`stun.nat-discovery` /
+  `stun.turn`）只表示监听角色，**不改变**鉴权语义；DTLS 不协商 ALPN 也不影响其上的 Binding
+  鉴权。`--fingerprint` / `--no-software-attribute` 组合在 TLS/DTLS 上同样生效
+  （`decide_guarded` 统一 finalize）；TURN 成功响应仍不受 `--no-software-attribute` /
+  `--fingerprint` 影响。真实连接测试：`binding_over_tls_uses_the_stun_auth_path`、
   `binding_over_dtls_uses_the_stun_auth_path`、`stun_over_tls_uses_the_shared_decision_path`、
-  `stun_over_dtls_uses_the_stun_auth_path`。
+  `stun_over_dtls_uses_the_stun_auth_path`，以及
+  `allow_anonymous_stun_over_tls_answers_unsigned_and_keeps_turn_auth` /
+  `allow_anonymous_stun_over_dtls_answers_unsigned_and_keeps_turn_auth`。

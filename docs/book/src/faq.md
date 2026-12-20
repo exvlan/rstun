@@ -29,8 +29,28 @@ bash script/ci/rstun-smoke.sh <ip>:3478 --tcp
 
 **预期行为**：开鉴权后无凭据的 ICE 连通性检查会收到 401。注意 **coturn 默认不这样**：
 coturn 需要额外开启 `--secure-stun` 才会对无凭据 Binding 强制认证，默认匿名 Binding 仍回 200。
-需要匿名 ICE 就不要开鉴权 —— 这也是它默认关闭的原因。放大面（401 = 108 字节）要求**同时**
-开限速，见[鉴权](auth.md)。
+本服务默认“配了凭据即保护 Binding”（等价 coturn 常开 `--secure-stun`）；需要在配了 TURN 长期
+凭据的同时保留匿名 ICE/Binding，可显式开启 `--allow-anonymous-stun`（仅 `--turn` 下可用，TURN
+方法仍强制长期凭据，带错误凭据属性的 Binding 也按匿名 200 处理；与 `--no-stun`、
+`--alternate-server` 互斥）。只做 STUN 且要匿名就不要配凭据。放大面（401 = 108 字节）要求
+**同时**开限速，见[鉴权](auth.md)。
+
+## 只想跑 TURN（应答 TURN 但忽略 STUN Binding）？
+
+开启 `--no-stun`（要求 `--turn`）：所有入口（明文 UDP/TCP、TURN TLS/DTLS）上的现代 Binding
+请求都**无响应**并计入 `ignored`，TURN 方法、ChannelData、中继/配额/指标不变；TURN DTLS 上无
+cookie 的 Binding 也不回 500（无 cookie TURN 方法仍回 500）。stream 连接保持打开，后续 TURN
+帧照常处理。它与 `--allow-anonymous-stun`、`--rfc3489-compat`、独立 STUN TLS/DTLS、
+`--alternate-server`/`--alternate-allow-anonymous`、RFC 5780 `--alt-*` 与 STUN-only 选项互斥。
+
+## 怎么做到只开 TCP 或只开 TLS/DTLS（关闭普通明文 UDP）？
+
+加 `--no-udp`：不绑定普通明文 UDP 监听（含默认 `0.0.0.0:3478`），但 TURN 中继内部 UDP socket
+与显式 `--turn-dtls-listen` / `--stun-dtls-listen` 保留。必须至少保留一个其他客户端入口，例如
+`--no-udp --tcp`（TCP-only STUN/TURN），或 `--turn --turn-tls-listen <addr> --tls-cert ... --tls-key ...`
+（TLS-only）。`--no-udp` 不能与 `--rfc3489-compat`、RFC 5780 `--alt-listen`/`--alt-peer`/
+`--alt-port` 组合。coturn 的 `--no-tcp`/`--no-tls`/`--no-dtls` 在 rstun 对应“不传相应 opt-in
+监听 flag”，`--stun-only` 对应“不传 `--turn`”。详见 [CLI](cli.md) 与 [TURN](turn.md)。
 
 ## 限速是不是误伤了 NAT 后的用户？
 
