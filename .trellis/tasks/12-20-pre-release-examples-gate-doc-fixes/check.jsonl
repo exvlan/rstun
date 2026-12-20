@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/distribution.md", "reason": "核查 check-docs/示例/分发契约与变更一致性"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "核查门禁脚本/CI/preflight 与证据"}
+{"file": ".trellis/tasks/12-20-pre-release-examples-gate-doc-fixes/prd.md", "reason": "逐项核对 PRD 验收标准"}
+{"file": ".trellis/tasks/12-20-pre-release-examples-gate-doc-fixes/design.md", "reason": "核对设计约束与反证"}
