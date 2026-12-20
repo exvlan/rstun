@@ -1,0 +1,5 @@
+{"file":".trellis/spec/backend/distribution.md","reason":"Helm chart 分发契约、模板期校验、默认渲染字节不变与 check-helm 测试门槛"}
+{"file":".trellis/spec/backend/quality-gates.md","reason":"验收门禁、CI 与证据记录规范"}
+{"file":".trellis/tasks/12-20-helm-rfc5780-federation/prd.md","reason":"Helm RFC 5780 联邦需求与验收标准"}
+{"file":".trellis/tasks/12-20-helm-rfc5780-federation/design.md","reason":"values 契约、模板 helper/校验规则、fixtures 与负例矩阵"}
+{"file":".trellis/tasks/archive/2026-12/12-20-rfc5780-cluster-federation/design.md","reason":"二进制集群联邦 --alt-peer/--alt-port 的参数、拓扑与运行期契约"}

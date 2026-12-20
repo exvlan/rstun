@@ -1,0 +1,4 @@
+{"file":".trellis/spec/backend/distribution.md","reason":"对照 Helm 契约与 tests required 核查实现/测试/文档同步"}
+{"file":".trellis/spec/backend/quality-gates.md","reason":"核查验收命令、CI 全绿与证据记录"}
+{"file":".trellis/tasks/12-20-helm-rfc5780-federation/prd.md","reason":"逐项核对需求与验收标准"}
+{"file":".trellis/tasks/12-20-helm-rfc5780-federation/design.md","reason":"核对 values/校验/渲染/负例矩阵与默认字节兼容"}
