@@ -113,3 +113,12 @@ $ git diff --check
   `cargo deny` 0 errors / 17 warnings；`cargo audit` 3 条 unmaintained；测试 340/349 与
   模块 breakdown 逐项吻合；体积 4,656,232 / 9,129,096 / 2,874,192 / 5,492,592 字节；
   全部门禁与 YAML/TOML 解析通过；范围无越界。
+
+## 远端 CI（提交 `3360e5a`）
+
+- CI run `50579959947`（https://github.com/exvlan/rstun/actions/runs/50579959947）：success
+  （含 `workflow pins`、`docs`、`contrib examples`、`helm chart`、`version pins`、`test` 矩阵、
+  `packaging`、`deny` 等全部作业）。
+- Docs run `50579959944`（https://github.com/exvlan/rstun/actions/runs/50579959944）：success
+  （`docs/book/src/docker.md` 变更命中 `docs/book/**` 路径，重建并部署 Pages）。
+- Schedule guard run `50579959945`：success。
