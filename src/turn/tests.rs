@@ -93,6 +93,7 @@ async fn start_on(bind: &str, config: Config, auth: auth::Auth) -> Harness {
         admission: None,
         fingerprint: None,
         alternate_server: None,
+        alternate_allow_anonymous: false,
         auth: Some(auth),
     });
     tokio::spawn(crate::serve_udp(
@@ -1086,6 +1087,7 @@ async fn tcp_transport_relays_and_frames_channel_data() {
         admission: None,
         fingerprint: None,
         alternate_server: None,
+        alternate_allow_anonymous: false,
         auth: Some(long_term_auth()),
     });
     tokio::spawn(crate::serve_tcp(
@@ -2172,6 +2174,7 @@ async fn turn_metrics_appear_only_when_enabled() {
         admission: None,
         fingerprint: None,
         alternate_server: None,
+        alternate_allow_anonymous: false,
         auth: None,
     });
     let state = crate::ops::OpsState::new(Vec::new(), plain, context);
@@ -2279,6 +2282,7 @@ async fn start_tcp_on(bind: &str, config: Config, auth: auth::Auth) -> TcpHarnes
         admission: None,
         fingerprint: None,
         alternate_server: None,
+        alternate_allow_anonymous: false,
         auth: Some(auth),
     });
     tokio::spawn(crate::serve_tcp(

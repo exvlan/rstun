@@ -4,6 +4,11 @@
 //!
 //! Two mechanisms, selected by configuration (never by the request):
 //!
+//! Attributes after `MESSAGE-INTEGRITY` (or after `MESSAGE-INTEGRITY-SHA256`
+//! without `MESSAGE-INTEGRITY`) are ignored per RFC 5389 §15.4 / RFC 8489 §9:
+//! all request attribute lookups go through `protocol::effective_attributes`,
+//! while [`verify_integrity`] still scans the raw frame for the MAC offset.
+//!
 //! * **short-term** (`--auth-user` / `--auth-pass`): the key *is* the password
 //!   (RFC 5389 §15.4), the only integrity attribute is `MESSAGE-INTEGRITY`
 //!   (HMAC-SHA1), and there is no realm / nonce.
@@ -821,6 +826,23 @@ pub fn seal(frame: Vec<u8>, identity: &Identity) -> Vec<u8> {
     frame
 }
 
+/// Test helper: append `MESSAGE-INTEGRITY` at the end of a request frame
+/// without moving a `PADDING` attribute (a client that puts `PADDING` last
+/// before computing the MAC). [`seal`] splits a trailing `PADDING` to keep it
+/// last in a *response*; that is not what a request with attributes after
+/// `PADDING` needs.
+#[cfg(test)]
+pub(crate) fn append_integrity(frame: Vec<u8>, key: &[u8]) -> Vec<u8> {
+    let mut frame = frame;
+    let adjusted = (frame.len() - HEADER_LEN + KeyAlgorithm::Md5.attribute_size()) as u16;
+    frame[2..4].copy_from_slice(&adjusted.to_be_bytes());
+    let mac = hmac_sha1(key, &frame);
+    frame.extend_from_slice(&ATTR_MESSAGE_INTEGRITY.to_be_bytes());
+    frame.extend_from_slice(&(mac.len() as u16).to_be_bytes());
+    frame.extend_from_slice(&mac);
+    frame
+}
+
 /// Split an encoded frame into `(everything before a trailing PADDING, the
 /// PADDING attribute)`. No trailing `PADDING` → `(frame, empty)`.
 fn split_trailing_padding(frame: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
@@ -977,8 +999,14 @@ fn password_algorithm(body: &[u8]) -> Result<Option<KeyAlgorithm>, ()> {
 
 /// First value of `attr_type` in `body` (attribute order is preserved by the
 /// encoder, so "first" is the meaningful one for every attribute we read).
+///
+/// Reads through [`protocol::effective_attributes`], so RFC 5389 §15.4 /
+/// RFC 8489 §9 applies: an attribute written after `MESSAGE-INTEGRITY` (or
+/// after `MESSAGE-INTEGRITY-SHA256` without `MESSAGE-INTEGRITY`) is ignored —
+/// a client cannot forge `USERNAME`/`REALM`/`NONCE`/`PASSWORD-ALGORITHM` by
+/// appending them after the MAC.
 fn attribute(body: &[u8], attr_type: u16) -> Option<&[u8]> {
-    protocol::attributes(body)
+    protocol::effective_attributes(body)
         .find(|attribute| attribute.attr_type == attr_type)
         .map(|attribute| attribute.value)
 }
@@ -1421,6 +1449,135 @@ mod tests {
 
     fn rest_auth() -> Auth {
         auth().with_rest_secret(b"turn-test-secret".to_vec())
+    }
+
+    /// Long-term request whose MAC covers the given prefix attributes;
+    /// `tail` attributes are appended *after* `MESSAGE-INTEGRITY`, where
+    /// RFC 5389 §15.4 says they must be ignored.
+    fn long_term_request_with_tail(
+        username: &str,
+        realm: &str,
+        nonce: &str,
+        tail: &[(u16, &[u8])],
+        key: &[u8],
+    ) -> Vec<u8> {
+        let transaction_id = TransactionId([0x5b; 12]);
+        let mut body = Vec::new();
+        if !username.is_empty() {
+            protocol::push_attribute(&mut body, ATTR_USERNAME, username.as_bytes());
+        }
+        if !realm.is_empty() {
+            protocol::push_attribute(&mut body, ATTR_REALM, realm.as_bytes());
+        }
+        if !nonce.is_empty() {
+            protocol::push_attribute(&mut body, ATTR_NONCE, nonce.as_bytes());
+        }
+        let mut frame = protocol::encode_message(
+            protocol::message_type(0x0003, protocol::MessageClass::Request),
+            &transaction_id,
+            &body,
+        );
+        let adjusted = (frame.len() - HEADER_LEN + KeyAlgorithm::Md5.attribute_size()) as u16;
+        frame[2..4].copy_from_slice(&adjusted.to_be_bytes());
+        let mac = hmac_sha1(key, &frame);
+        frame.extend_from_slice(&ATTR_MESSAGE_INTEGRITY.to_be_bytes());
+        frame.extend_from_slice(&(mac.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&mac);
+        for (attr_type, value) in tail {
+            protocol::push_attribute(&mut frame, *attr_type, value);
+        }
+        let total = (frame.len() - HEADER_LEN) as u16;
+        frame[2..4].copy_from_slice(&total.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn attributes_after_message_integrity_are_ignored_by_authentication() {
+        let auth = auth();
+        let now = at(1_700_000_000);
+        let nonce = auth.issue_nonce(CLIENT, now);
+        let key = long_term_key(KeyAlgorithm::Md5, "user", "example.org", "pass");
+
+        // Forged USERNAME / REALM / NONCE / PASSWORD-ALGORITHM (an unknown
+        // algorithm, too) after MESSAGE-INTEGRITY: the valid prefix still
+        // authenticates as `user` with MD5.
+        let frame = long_term_request_with_tail(
+            "user",
+            "example.org",
+            &nonce,
+            &[
+                (ATTR_USERNAME, b"attacker"),
+                (ATTR_REALM, b"evil.example"),
+                (ATTR_NONCE, b"not-a-nonce"),
+                (ATTR_PASSWORD_ALGORITHM, &[0, 3, 0, 0]),
+                (0x0033, b"\x01\x02\x03\x04"),
+            ],
+            &key,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            auth.verify(&frame, &message, CLIENT, now),
+            Ok(Identity {
+                username: "user".to_string(),
+                keys: vec![(KeyAlgorithm::Md5, key.clone())],
+            })
+        );
+        // ...and the forged unknown comprehension-required attribute is not
+        // reported to the 420 decision either.
+        assert!(protocol::unknown_attributes(message.body).is_empty());
+
+        // Only forged credentials after MESSAGE-INTEGRITY: the effective prefix
+        // has no USERNAME/REALM/NONCE at all → 400 Bad Request, not a 401 that
+        // would send a client into a retry loop.
+        let frame = long_term_request_with_tail(
+            "",
+            "",
+            "",
+            &[
+                (ATTR_USERNAME, b"user"),
+                (ATTR_REALM, b"example.org"),
+                (ATTR_NONCE, nonce.as_bytes()),
+            ],
+            &key,
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            auth.verify(&frame, &message, CLIENT, now),
+            Err(Rejection::BadRequest)
+        );
+
+        // RFC 8489 dual integrity: MESSAGE-INTEGRITY followed by
+        // MESSAGE-INTEGRITY-SHA256 is still recognized and both verify.
+        let transaction_id = TransactionId([0x5c; 12]);
+        let mut body = Vec::new();
+        protocol::push_attribute(&mut body, ATTR_USERNAME, b"user");
+        protocol::push_attribute(&mut body, ATTR_REALM, b"example.org");
+        protocol::push_attribute(&mut body, ATTR_NONCE, nonce.as_bytes());
+        let frame = protocol::encode_message(
+            protocol::message_type(0x0003, protocol::MessageClass::Request),
+            &transaction_id,
+            &body,
+        );
+        let sha_key = long_term_key(KeyAlgorithm::Sha256, "user", "example.org", "pass");
+        let frame = seal(
+            frame,
+            &Identity {
+                username: "user".to_string(),
+                keys: vec![
+                    (KeyAlgorithm::Md5, key.clone()),
+                    (KeyAlgorithm::Sha256, sha_key.clone()),
+                ],
+            },
+        );
+        let message = protocol::parse(&frame).unwrap();
+        assert_eq!(
+            auth.verify(&frame, &message, CLIENT, now),
+            Ok(Identity {
+                username: "user".to_string(),
+                keys: vec![(KeyAlgorithm::Md5, key), (KeyAlgorithm::Sha256, sha_key)],
+            })
+        );
+        assert_eq!(integrity_overhead(&message), 24 + 36);
     }
 
     fn at(seconds: u64) -> SystemTime {

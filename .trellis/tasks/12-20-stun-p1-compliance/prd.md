@@ -52,14 +52,14 @@
 
 ## Acceptance Criteria
 
-- [ ] 默认严格模式：未配置鉴权 + `--alternate-server` 启动报错；无凭据请求得 401/400；有效凭据请求得
+- [x] 默认严格模式：未配置鉴权 + `--alternate-server` 启动报错；无凭据请求得 401/400；有效凭据请求得
       带匹配完整性属性签名的 300；请求源与目标不同址族时不发 300；`--alternate-allow-anonymous`
       保留旧行为并需配合 `--alternate-server`；相关单测/启动校验测试覆盖。
-- [ ] RFC 5780：`--alt-listen` 响应含 `MAPPED-ADDRESS` + `XOR-MAPPED-ADDRESS`；无 plan/非 plan
+- [x] RFC 5780：`--alt-listen` 响应含 `MAPPED-ADDRESS` + `XOR-MAPPED-ADDRESS`；无 plan/非 plan
       socket 的 UDP `CHANGE-REQUEST` 回 420 + `UNKNOWN-ATTRIBUTES(0x0003)`（认证请求签名）；
       `--alt-listen --tcp` 绑定并可达四 TCP 地址，`OTHER-ADDRESS` 可达；相关单测与文档更新。
-- [ ] MI 后属性：`MI + 未知必需属性` 不再 420 而按忽略处理（认证时正常 200 并签名）；MI 后的
+- [x] MI 后属性：`MI + 未知必需属性` 不再 420 而按忽略处理（认证时正常 200 并签名）；MI 后的
       身份/nonce/算法属性不被读取；MI-SHA256/FINGERPRINT 例外保持；相关单测覆盖。
-- [ ] 默认响应字节冻结、既有测试/新增测试、`cargo fmt --check`、`cargo clippy`、
+- [x] 默认响应字节冻结、既有测试/新增测试、`cargo fmt --check`、`cargo clippy`、
       `cargo test`（含 full/tls+dtls 若可用）、`bash script/ci/check-docs.sh --no-build`、
       `git diff --check` 全绿；提交推送后 CI 成功并归档任务。

@@ -26,7 +26,7 @@
 ## 3. Contracts（判定顺序与拒绝码）
 
 ```
-准入（限速/反射） → FINGERPRINT → 300 → 鉴权 → 420 → PADDING+RESPONSE-PORT(400) → 应答
+准入（限速/反射） → FINGERPRINT → （匿名 opt-in 300）→ 鉴权 → （严格 300）→ 420 → PADDING+RESPONSE-PORT(400) → 应答
 ```
 
 | 请求状态 | 响应 |
@@ -37,8 +37,11 @@
 | 长期：realm 不符 / 未知用户 / MAC 不匹配 | 401 |
 | 长期：nonce 过期 | **438** + 新 `NONCE`（+ REALM + PASSWORD-ALGORITHMS）|
 | 短期：缺 `USERNAME` 或 `MESSAGE-INTEGRITY` | 400（RFC 5389 §10.1.2）|
-| 认证通过后的 200 / 420 / PADDING+RESPONSE-PORT 400 | **均需签名**；500 不签名（拿不到 identity，已在 README 登记）|
+| 认证通过后的 200 / 420 / PADDING+RESPONSE-PORT 400 / **严格 300** | **均需签名**；500 不签名（拿不到 identity，已在 README 登记）|
+| 严格 `--alternate-server` + 有效凭据（同址族） | **签名 300**（请求所用 MI / MI-SHA256；无凭据先走 401/400/438）|
+| 匿名 opt-in `--alternate-allow-anonymous` | pre-auth **未签名 300**（已知 RFC 偏离；需 `--alternate-server`）|
 | `--auth-require-sha256` + MD5 凭据 | 401（广告列表只有 SHA256）|
+| MI 后属性（§15.4/§9）| 不参与鉴权查找；伪造 `USERNAME`/`REALM`/`NONCE`/`PASSWORD-ALGORITHM` 无效；MI-SHA256/FINGERPRINT 例外保留；`verify_integrity` 原始扫描不变 |
 
 ## 4. Validation & Error Matrix
 
@@ -49,11 +52,12 @@
 | nonce 换 secret / 篡改 / 错 IP | 401 |
 | 401/438 | **必须计入限速桶**；未开限速时启动打印告警 |
 | 401 体积 | ~96B（realm `example.org`），对 28B 请求 **3.43×**；README 要求「开鉴权须配限速」|
+| `--alternate-server` 严格模式未配鉴权 | 启动失败（先于端口绑定；提示长期或短期凭据或 `--alternate-allow-anonymous`）|
 | `--auth-file` | 每行 `user:password`；只去行尾 `\r`，**保留口令首尾空格**；`#` 注释 |
 
 ## 5. Good / Base / Bad
 
-- **Good**：`USERHASH` 用完整 32 字节摘要；缺属性 400、值错 401；响应签名覆盖 200/420/400。
+- **Good**：`USERHASH` 用完整 32 字节摘要；缺属性 400、值错 401；响应签名覆盖 200/420/400/严格 300。
 - **Base**：只测「自己客户端 + 自己服务端」的 USERHASH（共享错误约定会自证）。
 - **Bad**：`USERHASH` 取 `digest[..16]` —— 对 RFC 合规客户端全部 401，且自家测试仍绿。
 
@@ -81,6 +85,9 @@
 8. 不配凭据：17 请求 × 4 配置与旧二进制逐字节一致（68 组）。
 9. REST：有效 200 / 过期 401 / 错 secret 401 / 无冒号名走用户表 / 同名用户 REST 优先；
    `base64_encode` 与 RFC 4648 向量一致。
+10. MI 后属性：伪造 `USERNAME`/`REALM`/`NONCE`/`PASSWORD-ALGORITHM` 在 MI 之后无效；
+    缺有效前缀返回 400 而非 401 重试循环；合法前缀 + MI 后垃圾仍 200 并签名；
+    RFC 8489 双完整性（MI + MI-SHA256）继续校验通过。
 
 ## 7. Wrong vs Correct
 

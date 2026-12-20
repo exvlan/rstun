@@ -525,10 +525,10 @@ OpenSSL/libssl-dev）。引入它们的原因：鉴权要 HMAC-SHA1、HMAC-SHA25
 ## 测试
 
 ```bash
-cargo test                        # lean（默认）：340 个单测
-cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：349 个
-# lean：3 crc32 + 30 protocol + 12 rfc5780 + 19 auth + 27 limit + 33 ops + 69 turn + 40 cluster + 5 cluster_config + 94 服务测试 + 8 interop
-# full：服务测试 94→102（+10 个 TLS/DTLS/证书用例、少 2 个 lean-only 拒绝用例）、ops 33→34（+1 个证书用例），共 349
+cargo test                        # lean（默认）：351 个单测
+cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：360 个
+# lean：3 crc32 + 31 protocol + 12 rfc5780 + 20 auth + 27 limit + 34 ops + 69 turn + 40 cluster + 5 cluster_config + 102 服务测试 + 8 interop
+# full：服务测试 102→110（+10 个 TLS/DTLS/证书用例、少 2 个 lean-only 拒绝用例）、ops 34→35（+1 个证书用例），共 360
 ```
 
 覆盖：
@@ -543,18 +543,23 @@ cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验�
   `2×N`：N=1/2/3 → 2/4/6 字节，wire 上 value+padding 分别 4/4/8；padding 不计入 Length，
   不重复末项）；400 不带 `UNKNOWN-ATTRIBUTES`；indication 仍静默；ICE / 鉴权
   属性（`USERNAME` / `MESSAGE-INTEGRITY` / `PRIORITY` / `USE-CANDIDATE` / `ICE-CONTROLLING` /
-  `FINGERPRINT`）不触发 420；`--mapped-address` 开/关的字节差异与属性顺序；
+  `FINGERPRINT`）不触发 420；`MESSAGE-INTEGRITY` 之后的属性按 RFC 5389 §15.4 / RFC 8489 §9
+  忽略（仅 MI-SHA256 / FINGERPRINT 例外；MI 后伪造凭据与未知必需属性不生效）；
+  `--mapped-address` 开/关的字节差异与属性顺序；
   `PADDING` 回声长度（0 / 4 / 37 / 128 / 1400 / 2048 / `u16::MAX` 夹取）与「必须是最后一个属性」。
 - **服务器**：畸形包（短包/坏 cookie/长度不对齐/属性越界）不打死监听、TCP 分帧与流水、
   非 Binding → 400（保留请求的 method）、indication 忽略、v6-only 不抢占 v4 端口、
   未启用 RFC 5780 时**不含**那两个属性、UDP 上 PADDING 回声（无 `--alt-listen` 也生效）。
 - **RFC 5780（回环上真跑四个 socket）**：无 `CHANGE-REQUEST` → 响应源地址 == 目标地址、
-  `RESPONSE-ORIGIN` == 它、`OTHER-ADDRESS` == `(127.0.0.2, alt_port)`；
-  `change-port` → 响应的**源端口**是 alt 端口；`change-ip` → **源 IP** 是第二 IP；
-  两者同时 → 对角线 socket；从「另一个地址」进来时四个地址仍互指；`RESPONSE-PORT=p`
+  `RESPONSE-ORIGIN` == 它、`OTHER-ADDRESS` == `(127.0.0.2, alt_port)`，成功响应同时含
+  `MAPPED-ADDRESS` + `XOR-MAPPED-ADDRESS`；`change-port` → 响应的**源端口**是 alt 端口；
+  `change-ip` → **源 IP** 是第二 IP；两者同时 → 对角线 socket；从「另一个地址」进来时四个地址
+  仍互指；无 plan / 非 plan socket 的 UDP `CHANGE-REQUEST` → `420` +
+  `UNKNOWN-ATTRIBUTES(0x0003)`（认证后签名）；`RESPONSE-PORT=p`
   → 回包**发往** `(源 IP, p)`（客户端在另一个 socket 上收到）、**源地址/源端口不变**；
   未绑定端口乃至 `0` 也照样作为目的端口（不 panic、不回 400）；`RESPONSE-PORT` + `PADDING`
-  → `400 Bad Request`；TCP 上 `RESPONSE-PORT` 被忽略。上述断言全部基于 `recv_from` 的
+  → `400 Bad Request`；TCP 上 `RESPONSE-PORT` / `CHANGE-REQUEST` 被忽略，但 `--alt-listen --tcp`
+  绑定四个 TCP listener、`OTHER-ADDRESS` 真实可达。上述断言全部基于 `recv_from` 的
   源地址与收包 socket（也就是客户端能看到的东西），不只看报文里的属性。
 - **CLI**：`0.0.0.0` / `[::]` 作为 `--listen` + `--alt-listen` 启动失败并给出明确提示、
   **primary = 命令行顺序里第一个 IPv4 `--listen`**（用第二个地址在前的顺序锁住「不能先排序再选」）、
@@ -563,7 +568,8 @@ cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验�
 - **多地址共存（生产形态：`.1` primary / `.2` alt / `.3` 普通 v4 / `[::]` 普通 v6）**：
   primary 上 `0x02` / `0x04` / `0x06` 三种 `CHANGE-REQUEST` 的回包源与
   `RESPONSE-ORIGIN`/`OTHER-ADDRESS` 全对；直接打 alt 地址得到计划内的应答（不主动换源）；
-  普通 `.3` 上绑定与 `CHANGE-REQUEST` 都只得到 5389 响应（回包源不变、无那两个属性）；
+  普通 `.3` 上绑定得到 5389 响应，`CHANGE-REQUEST` 得到 `420` + `UNKNOWN-ATTRIBUTES(0x0003)`
+  （回包源不变、无那两个属性）；
   `[::]` 上 UDP/TCP 都只做普通 Binding 且**不会**出现 v4 的 `RESPONSE-ORIGIN`/`OTHER-ADDRESS`
   （显式断言地址族 `0x02`）；`--tcp` 在全部监听上生效，TCP 的 `CHANGE-REQUEST` 一律忽略；
   重复地址（alt socket 又写进 `--listen`）不会绑两次。
@@ -586,7 +592,9 @@ cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验�
 - **协议闭环**：`crc32` 用 RFC 5769 §2.1 的 FINGERPRINT 常量锁死（`crc32(prefix)^0x5354554e
   == 0xe57a3bcf`）；`check_fingerprint` 覆盖 absent / 合法 / 错值 / 非末位 / 重复 / 长度非 4；
   UDP e2e 五态（合法 200、错值 400、非末位 400、drop 无响应且有计数、默认关闭时字节不变）；
-  `300` 的IPv4/IPv6 编码与 `stun-types` 解码、重定向优先于 `CHANGE-REQUEST`、
+  `300` 双模式（默认严格：需鉴权且响应按请求所用 MI/MI-SHA256 签名、目标同址族、无凭据
+  401/400；显式 `--alternate-allow-anonymous` 保留未签名的 pre-auth 300，需配合
+  `--alternate-server`；启动校验拒绝半配置）、重定向优先于 `CHANGE-REQUEST`/420、
   非 Binding 仍 400；`500` 的映射表（三种地址错误不映射、其余映射）与 40 字节响应，
   以及 Linux 上真实 `send_to` 失败（`RESPONSE-PORT 0`）触发 500 的 e2e。
 - **抗滥用（`limit`）**：令牌桶速率/突发边界、空闲超 TTL 重置、**时钟回退不多发令牌**、
@@ -594,7 +602,7 @@ cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验�
   v4-mapped 归一化、`--allow` 只跳过每源桶（全局限速/在途上限不跳过）、
   `try_acquire` 满时拒绝且 permit 归还后可再生、TCP 的「连接持有槽位 + 请求查速率」两段式
   （不重复占槽、放开连接即归还）、反射防护的三种结局（静默丢弃 / 400 / 放行）、
-  `max(len×ratio, len+32)` 的边界（比例项 vs 余量项）、小请求省略 `SOFTWARE`
+  `max(len×ratio, len+48)` 的边界（比例项 vs 余量项）、小请求省略 `SOFTWARE`
   （28 字节无、40 字节有、普通 Binding 有、关闭防护时有）与「开/关准入的字节一致」。
 
 ## 运维验证
@@ -616,7 +624,7 @@ cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验�
 | `stun-types` 2.0.5                  | 编解码 oracle（`[dev-dependencies]`，不进运行时）；长凭证请求 → 我们的 200 可被它 `validate_integrity` 验签 |
 | `rstun-interop-probe.py auth-long-term` | 独立实现（`hashlib`/`hmac`）的长期凭据客户端：self-computed key/MAC |
 
-结论：四方**双向**全绿（42 项子用例 / 203 条断言，`probe` 新增 `fingerprint` /
+结论：四方**双向**全绿（42 项子用例 / 204 条断言，`probe` 新增 `fingerprint` /
 `fingerprint-drop` / `alternate` 三项，`auth` 项覆盖长期凭据的完整 401 → MI → 200 流程），
 RFC 5769 四段标准字节全通过，`cargo-fuzz` 解析路径 600 s 零 panic / 零挂死。
 

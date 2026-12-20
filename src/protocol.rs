@@ -43,8 +43,11 @@
 //! Two attributes exist purely for compliance and compatibility:
 //!
 //! * `MAPPED-ADDRESS` (RFC 5389 §15.1) — the pre-XOR form of the client address,
-//!   still read by RFC 3489-era clients. Off by default (`--mapped-address`),
-//!   because it only duplicates `XOR-MAPPED-ADDRESS` for anything modern.
+//!   still read by RFC 3489-era clients. Off by default (`--mapped-address`)
+//!   on the plain path, because it only duplicates `XOR-MAPPED-ADDRESS` for
+//!   anything modern; RFC 5780 §6.1 makes it mandatory next to
+//!   `XOR-MAPPED-ADDRESS` on a NAT behaviour discovery answer, so the RFC 5780
+//!   path emits it regardless.
 //! * `UNKNOWN-ATTRIBUTES` (RFC 5389 §15.9) — the list that accompanies a
 //!   `420 Unknown Attribute` response. Without it, a request carrying an
 //!   attribute this server does not implement (RFC 5389 §7.3.1 says it must be
@@ -68,6 +71,12 @@
 //! 0x5354554e`, where the prefix is the message **as sent** minus the attribute —
 //! the header `Length` already counts the attribute, as §15.5 requires. The
 //! `crate::crc32` module provides the IEEE CRC-32 (RFC 5769's vectors lock it).
+//!
+//! RFC 5389 §15.4 / RFC 8489 §9: attributes after `MESSAGE-INTEGRITY` are
+//! ignored (except `MESSAGE-INTEGRITY-SHA256` and `FINGERPRINT`; without
+//! `MESSAGE-INTEGRITY`, after `MESSAGE-INTEGRITY-SHA256` only `FINGERPRINT`).
+//! Request consumers read through [`effective_attributes`]; [`attributes`]
+//! stays the raw view for integrity/fingerprint byte addressing.
 
 use std::{
     fmt,
@@ -368,6 +377,14 @@ fn validate_attributes(body: &[u8]) -> Result<(), ParseError> {
 ///
 /// Stops at the first attribute that would overrun the body, so this is safe on
 /// arbitrary input even though strict callers should prefer [`parse`].
+///
+/// This is the **raw** wire order view. It is what integrity verification
+/// ([`crate::auth::verify_integrity`]) and [`check_fingerprint`] need (they
+/// address attributes by their exact byte offset), and what tests use to
+/// inspect a message as sent. Protocol consumers that *read* a request
+/// (`unknown_attributes`, `padding_len`, `response_port`, `change_request`, the
+/// authentication attribute lookup) must use [`effective_attributes`] instead,
+/// which applies the RFC 5389 §15.4 / RFC 8489 §9 ignore-after-integrity rule.
 pub fn attributes(body: &[u8]) -> Attributes<'_> {
     Attributes { body, offset: 0 }
 }
@@ -377,6 +394,83 @@ pub fn attributes(body: &[u8]) -> Attributes<'_> {
 pub struct Attributes<'a> {
     body: &'a [u8],
     offset: usize,
+}
+
+/// Iterate the attributes that are *effective* for request processing.
+///
+/// RFC 5389 §15.4 and RFC 8489 §9 require a server to ignore every attribute
+/// that follows `MESSAGE-INTEGRITY` (0x0008), except for:
+///
+/// * `MESSAGE-INTEGRITY-SHA256` (0x001C) — RFC 8489 lets a request carry both
+///   integrity attributes (the SHA-256 one follows `MESSAGE-INTEGRITY`), and
+/// * `FINGERPRINT` (0x8028) — always allowed as the trailing checksum.
+///
+/// When a request has no `MESSAGE-INTEGRITY` but does carry
+/// `MESSAGE-INTEGRITY-SHA256`, RFC 8489 §9 says the same: after that attribute
+/// only `FINGERPRINT` is honoured.
+///
+/// Everything else after the first integrity attribute is invisible to the
+/// 420 decision, to the authentication lookup, and to the RFC 5780 attribute
+/// parsers — a client cannot smuggle a `USERNAME`, `PADDING`, `CHANGE-REQUEST`
+/// or an unknown comprehension-required attribute past the MAC.
+pub fn effective_attributes(body: &[u8]) -> EffectiveAttributes<'_> {
+    EffectiveAttributes {
+        inner: attributes(body),
+        state: IntegrityState::Open,
+    }
+}
+
+/// Where the effective-attributes iterator is relative to the first integrity
+/// attribute it has seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntegrityState {
+    /// No `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256` seen yet.
+    Open,
+    /// `MESSAGE-INTEGRITY` was seen: only `MESSAGE-INTEGRITY-SHA256` and
+    /// `FINGERPRINT` may still follow.
+    AfterIntegrity,
+    /// `MESSAGE-INTEGRITY-SHA256` was seen without `MESSAGE-INTEGRITY`: only
+    /// `FINGERPRINT` may still follow.
+    AfterSha256Only,
+}
+
+/// Iterator returned by [`effective_attributes`].
+#[derive(Debug, Clone)]
+pub struct EffectiveAttributes<'a> {
+    inner: Attributes<'a>,
+    state: IntegrityState,
+}
+
+impl<'a> Iterator for EffectiveAttributes<'a> {
+    type Item = Attribute<'a>;
+
+    fn next(&mut self) -> Option<Attribute<'a>> {
+        loop {
+            let attribute = self.inner.next()?;
+            match self.state {
+                IntegrityState::Open => {
+                    match attribute.attr_type {
+                        ATTR_MESSAGE_INTEGRITY => {
+                            self.state = IntegrityState::AfterIntegrity;
+                        }
+                        ATTR_MESSAGE_INTEGRITY_SHA256 => {
+                            self.state = IntegrityState::AfterSha256Only;
+                        }
+                        _ => {}
+                    }
+                    return Some(attribute);
+                }
+                IntegrityState::AfterIntegrity => match attribute.attr_type {
+                    ATTR_MESSAGE_INTEGRITY_SHA256 | ATTR_FINGERPRINT => return Some(attribute),
+                    _ => continue,
+                },
+                IntegrityState::AfterSha256Only => match attribute.attr_type {
+                    ATTR_FINGERPRINT => return Some(attribute),
+                    _ => continue,
+                },
+            }
+        }
+    }
 }
 
 impl<'a> Iterator for Attributes<'a> {
@@ -471,7 +565,7 @@ pub const fn is_known_attribute(attr_type: u16) -> bool {
 /// stop sending.
 pub fn unknown_attributes(body: &[u8]) -> Vec<u16> {
     let mut unknown: Vec<u16> = Vec::new();
-    for attribute in attributes(body) {
+    for attribute in effective_attributes(body) {
         if is_comprehension_required(attribute.attr_type)
             && !is_known_attribute(attribute.attr_type)
             && !unknown.contains(&attribute.attr_type)
@@ -488,7 +582,7 @@ pub fn unknown_attributes(body: &[u8]) -> Vec<u16> {
 /// the attribute exists to push a datagram past the path MTU and the answer has
 /// to be equally large for the probe to mean anything.
 pub fn padding_len(body: &[u8]) -> Option<u16> {
-    attributes(body)
+    effective_attributes(body)
         .find(|attribute| attribute.attr_type == ATTR_PADDING)
         // The wire length is a u16, so this cannot truncate.
         .map(|attribute| attribute.value.len() as u16)
@@ -506,7 +600,7 @@ pub fn padding_len(body: &[u8]) -> Option<u16> {
 /// attribute a destination, so `0` (and any other unbound port) is passed
 /// through and left for the kernel to reject. This function only decodes.
 pub fn response_port(body: &[u8]) -> Option<u16> {
-    let value = attributes(body)
+    let value = effective_attributes(body)
         .find(|attribute| attribute.attr_type == ATTR_RESPONSE_PORT)?
         .value;
     let port: [u8; 2] = value.get(..2)?.try_into().ok()?;
@@ -542,7 +636,7 @@ impl ChangeRequest {
 /// low half) are ignored for the same reason: only `A` (`0x04`) and `B` (`0x02`)
 /// are meaningful, and a future extension must not break a Binding probe.
 pub fn change_request(body: &[u8]) -> Option<ChangeRequest> {
-    let value = attributes(body)
+    let value = effective_attributes(body)
         .find(|attribute| attribute.attr_type == ATTR_CHANGE_REQUEST)?
         .value;
     let flags: [u8; CHANGE_REQUEST_LEN] = value.get(..CHANGE_REQUEST_LEN)?.try_into().ok()?;
@@ -1337,18 +1431,49 @@ mod tests {
         assert_eq!(
             unknown_attributes(&body_with(&[
                 ATTR_USERNAME,
-                ATTR_MESSAGE_INTEGRITY,
                 ATTR_PRIORITY,
                 ATTR_USE_CANDIDATE,
-                ATTR_FINGERPRINT,
                 ATTR_ICE_CONTROLLING,
                 ATTR_CHANGE_REQUEST,
                 ATTR_PADDING,
                 ATTR_RESPONSE_PORT,
                 ATTR_XOR_MAPPED_ADDRESS,
                 0x0042,
+                ATTR_MESSAGE_INTEGRITY,
+                ATTR_FINGERPRINT,
             ])),
             vec![0x0042]
+        );
+        // RFC 5389 §15.4 / RFC 8489 §9: after MESSAGE-INTEGRITY only
+        // MESSAGE-INTEGRITY-SHA256 and FINGERPRINT are effective, so an
+        // unknown comprehension-required attribute placed after it is ignored
+        // rather than answered with 420.
+        assert_eq!(
+            unknown_attributes(&body_with(&[
+                ATTR_USERNAME,
+                ATTR_MESSAGE_INTEGRITY,
+                0x0033,
+                ATTR_MESSAGE_INTEGRITY_SHA256,
+                0x1234,
+                ATTR_FINGERPRINT,
+            ])),
+            Vec::<u16>::new()
+        );
+        // Without MESSAGE-INTEGRITY, MESSAGE-INTEGRITY-SHA256 is the cutoff:
+        // only FINGERPRINT may follow it.
+        assert_eq!(
+            unknown_attributes(&body_with(&[
+                ATTR_MESSAGE_INTEGRITY_SHA256,
+                0x0033,
+                ATTR_FINGERPRINT,
+            ])),
+            Vec::<u16>::new()
+        );
+        // An unknown attribute before the integrity attribute still gets 420,
+        // even when another one sits after it.
+        assert_eq!(
+            unknown_attributes(&body_with(&[0x0035, ATTR_MESSAGE_INTEGRITY, 0x0033,])),
+            vec![0x0035]
         );
         // The table itself: everything a real client is known to send.
         for known in [
@@ -2114,6 +2239,93 @@ mod tests {
                 .length(),
             8
         );
+    }
+
+    #[test]
+    fn effective_attributes_ignore_everything_after_integrity() {
+        // Raw wire order: still everything, because integrity/fingerprint byte
+        // addressing and callers inspecting an as-sent frame need it.
+        let mut body = Vec::new();
+        push_attribute(&mut body, ATTR_PADDING, &[0_u8; 4]);
+        push_attribute(&mut body, ATTR_MESSAGE_INTEGRITY, &[0_u8; 20]);
+        push_attribute(&mut body, ATTR_PADDING, &[0_u8; 8]);
+        push_attribute(&mut body, ATTR_RESPONSE_PORT, &3479_u16.to_be_bytes());
+        push_attribute(&mut body, ATTR_MESSAGE_INTEGRITY_SHA256, &[0_u8; 32]);
+        push_attribute(&mut body, ATTR_CHANGE_REQUEST, &CHANGE_IP.to_be_bytes());
+        push_attribute(&mut body, ATTR_FINGERPRINT, &[0_u8; 4]);
+        let raw: Vec<u16> = attributes(&body).map(|attr| attr.attr_type).collect();
+        assert_eq!(
+            raw,
+            vec![
+                ATTR_PADDING,
+                ATTR_MESSAGE_INTEGRITY,
+                ATTR_PADDING,
+                ATTR_RESPONSE_PORT,
+                ATTR_MESSAGE_INTEGRITY_SHA256,
+                ATTR_CHANGE_REQUEST,
+                ATTR_FINGERPRINT,
+            ]
+        );
+
+        // Effective view (RFC 5389 §15.4 / RFC 8489 §9): before MI everything,
+        // after MI only MI-SHA256 and FINGERPRINT survive.
+        let effective: Vec<u16> = effective_attributes(&body)
+            .map(|attr| attr.attr_type)
+            .collect();
+        assert_eq!(
+            effective,
+            vec![
+                ATTR_PADDING,
+                ATTR_MESSAGE_INTEGRITY,
+                ATTR_MESSAGE_INTEGRITY_SHA256,
+                ATTR_FINGERPRINT,
+            ]
+        );
+
+        // Request attribute parsers read the effective view: a PADDING /
+        // RESPONSE-PORT / CHANGE-REQUEST written after MI is ignored.
+        assert_eq!(padding_len(&body), Some(4), "the pre-MI PADDING still wins");
+        assert_eq!(response_port(&body), None);
+        assert_eq!(change_request(&body), None);
+
+        let mut after_mi = Vec::new();
+        push_attribute(&mut after_mi, ATTR_MESSAGE_INTEGRITY, &[0_u8; 20]);
+        push_attribute(&mut after_mi, ATTR_PADDING, &[0_u8; 8]);
+        push_attribute(&mut after_mi, ATTR_RESPONSE_PORT, &3479_u16.to_be_bytes());
+        push_attribute(&mut after_mi, ATTR_CHANGE_REQUEST, &CHANGE_IP.to_be_bytes());
+        assert_eq!(padding_len(&after_mi), None);
+        assert_eq!(response_port(&after_mi), None);
+        assert_eq!(change_request(&after_mi), None);
+        // The exceptions still pass through.
+        let mut exceptions = Vec::new();
+        push_attribute(&mut exceptions, ATTR_MESSAGE_INTEGRITY, &[0_u8; 20]);
+        push_attribute(&mut exceptions, ATTR_MESSAGE_INTEGRITY_SHA256, &[0_u8; 32]);
+        push_attribute(&mut exceptions, ATTR_FINGERPRINT, &[0_u8; 4]);
+        let kinds: Vec<u16> = effective_attributes(&exceptions)
+            .map(|attr| attr.attr_type)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ATTR_MESSAGE_INTEGRITY,
+                ATTR_MESSAGE_INTEGRITY_SHA256,
+                ATTR_FINGERPRINT
+            ]
+        );
+
+        // Without MESSAGE-INTEGRITY, MI-SHA256 is the cutoff: only FINGERPRINT
+        // may follow it.
+        let mut sha_only = Vec::new();
+        push_attribute(&mut sha_only, ATTR_MESSAGE_INTEGRITY_SHA256, &[0_u8; 32]);
+        push_attribute(&mut sha_only, ATTR_PADDING, &[0_u8; 8]);
+        push_attribute(&mut sha_only, ATTR_RESPONSE_PORT, &3479_u16.to_be_bytes());
+        push_attribute(&mut sha_only, ATTR_FINGERPRINT, &[0_u8; 4]);
+        let kinds: Vec<u16> = effective_attributes(&sha_only)
+            .map(|attr| attr.attr_type)
+            .collect();
+        assert_eq!(kinds, vec![ATTR_MESSAGE_INTEGRITY_SHA256, ATTR_FINGERPRINT]);
+        assert_eq!(padding_len(&sha_only), None);
+        assert_eq!(response_port(&sha_only), None);
     }
 
     #[test]

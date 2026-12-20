@@ -19,9 +19,9 @@ This directory contains guidelines for backend development. Fill in each file wi
 | [Error Handling](./error-handling.md) | Error types, handling strategies | To fill |
 | [Quality Guidelines](./quality-guidelines.md) | Code standards, forbidden patterns | To fill |
 | [发布物契约](./release-artifacts.md) | Release 资产可执行位、tag↔资产↔digest、双架构 manifest、public 仓扫描 | Done |
-| [抗滥用契约](./abuse-guard.md) | 放大上界 `max(len×ratio, len+32)`、省略 SOFTWARE 的域=防护域、默认关闭零变化、统计口径 | Done |
-| [协议错误路径](./protocol-errors.md) | FINGERPRINT 的 Length/CRC 语义、300 优先级与放大面、500 映射、错误码矩阵 | Done |
-| [鉴权契约](./auth.md) | 短期/长期 key 派生、USERHASH 32B、nonce 无状态、400 vs 401、响应签名与顺序 | Done |
+| [抗滥用契约](./abuse-guard.md) | 放大上界 `max(len×ratio, len+48)`、省略 SOFTWARE 的域=防护域、默认关闭零变化、统计口径 | Done |
+| [协议错误路径](./protocol-errors.md) | FINGERPRINT 的 Length/CRC 语义、300 双模式/签名/同址族、MI 后属性忽略、RFC 5780 420/TCP、500 映射、错误码矩阵 | Done |
+| [鉴权契约](./auth.md) | 短期/长期 key 派生、USERHASH 32B、nonce 无状态、400 vs 401、响应签名与顺序（严格 300 在鉴权后签名）、MI 后忽略 | Done |
 | [运维面契约](./ops.md) | health/metrics 端点契约、整条连接总时限、并发上限、env 优先级、drain 语义 | Done |
 | [质量门禁契约](./quality-gates.md) | 基准口径（p99 不可按 ±10% 复现）、混沌整数界 ≥3σ、缺计数硬失败、覆盖率排除、定时任务权限、单测时序稳定性 | Done |
 | [分发契约](./distribution.md) | 行为表单一真源、check-docs 守什么/不守什么、deb 走 musl、SBOM 全图、deny 与 audit 双门禁 | Done |

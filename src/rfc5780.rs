@@ -140,15 +140,14 @@ impl Plan {
 
     /// The addresses to bind TCP listeners on (with `--tcp`).
     ///
-    /// RFC 5780 only defines behaviour discovery over UDP, so TCP keeps the two
-    /// IPs on the *primary* port: enough for a client that only wants to learn
-    /// its mapped address over TCP, without a second pair of listeners whose
-    /// `CHANGE-REQUEST` we would have to ignore anyway.
-    pub fn tcp_listeners(&self) -> [SocketAddr; 2] {
-        [
-            self.primary,
-            SocketAddr::new(self.other_ip, self.primary.port()),
-        ]
+    /// The same four transport addresses as [`Plan::sockets`]: both IPs on both
+    /// ports. RFC 5780 §3.1 allows the mapping behaviour tests over TCP too
+    /// (only the §3.2 filtering test is UDP-only, because a TCP answer can only
+    /// return on the connection it arrived on). Binding all four also makes the
+    /// `OTHER-ADDRESS` emitted on a TCP Binding response reachable — a client
+    /// that follows it must not hit `ConnectionRefused`.
+    pub fn tcp_listeners(&self) -> [SocketAddr; 4] {
+        self.sockets()
     }
 
     /// Where the client should probe *instead of* `local`: the other IP and the
@@ -330,10 +329,16 @@ mod tests {
                 "203.0.113.50:3479",
             ]
         );
-        // ...and TCP only takes the primary port on both IPs.
+        // ...and TCP binds the same four transport addresses so the
+        // OTHER-ADDRESS reported over TCP is actually reachable.
         assert_eq!(
             addrs(&plan().tcp_listeners()),
-            vec!["203.0.113.5:3478", "203.0.113.50:3478"]
+            vec![
+                "203.0.113.5:3478",
+                "203.0.113.50:3478",
+                "203.0.113.5:3479",
+                "203.0.113.50:3479",
+            ]
         );
     }
 

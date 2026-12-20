@@ -1,7 +1,8 @@
 # RFC 5780（NAT 行为发现）
 
 四 socket 布局、`CHANGE-REQUEST` / `RESPONSE-PORT` / `PADDING` 的语义，以及部署前必须确认的
-回程可用性（EIP 1:1 NAT、丢 UDP 回程的地址）。
+回程可用性（EIP 1:1 NAT、丢 UDP 回程的地址）。RFC 5780 §3.1 的映射测试也可走 TCP
+（`--tcp` 同时绑定四个 TCP listener），§3.2 的过滤测试只在 UDP 上生效。
 
 RFC 5780 让客户端判断自己处于**哪种 NAT**（映射行为 / 过滤行为），是 P2P 打洞策略的输入。
 它需要服务器在**两个公网 IP × 两个端口 = 四个传输地址**上应答：
@@ -30,9 +31,10 @@ rstun server \
 - 两个 IP 必须同族（v4/v4 或 v6/v6）、互不相同；两个端口必须不同。校验失败一律启动即退出。
 - **多地址共存**：`--listen` 可重复，`--listen-v6` 可重复；除 primary 与 alt 之外的所有地址
   （其余 v4 `--listen` + 全部 `--listen-v6`）**只做普通 Binding** —— 不带
-  `RESPONSE-ORIGIN` / `OTHER-ADDRESS`，收到 `CHANGE-REQUEST` 也按 RFC 5780 §5 忽略
-  （仍从原 socket 回包）。`--alt-listen` 存在时**必须至少有一个 IPv4 `--listen`**：
-  `--listen-v6` 不计入 primary 选择（`change-ip` 是 v4 语义）。
+  `RESPONSE-ORIGIN` / `OTHER-ADDRESS` / 强制的 `MAPPED-ADDRESS`；UDP 上收到
+  `CHANGE-REQUEST` 时按 RFC 5780 §6 回 **`420` + `UNKNOWN-ATTRIBUTES` 列出 `CHANGE-REQUEST`
+  （0x0003）**（该 socket 无法换源；TCP 上仍忽略并沿原连接回 200）。`--alt-listen` 存在时
+  **必须至少有一个 IPv4 `--listen`**：`--listen-v6` 不计入 primary 选择（`change-ip` 是 v4 语义）。
 
 > **为什么 wildcard 必须拒绝（不是「实现限制」而是「必然错答」）**：绑 `0.0.0.0` 时本机所有
 > 地址共用一个 socket，回包源地址由内核按默认路由 / 策略路由**替我们挑**（通常是主 IP）。
@@ -59,6 +61,10 @@ rstun server \
 
 ## 实现要点：四个 socket，不要 `IP_PKTINFO`
 
+本服务单实例 `--alt-listen` 在 UDP 上绑定四地址；`--tcp` 同时绑定**四个 TCP listener**
+（`ip1:p1`、`ip1:p2`、`ip2:p1`、`ip2:p2`），使 TCP 响应里的 `OTHER-ADDRESS` 真正可达
+（RFC 5780 §3.1 的映射测试可走 TCP；§3.2 过滤测试的 `CHANGE-REQUEST` 在 TCP 上仍被忽略）。
+
 常见做法是绑一个 `0.0.0.0` 的通配 socket，再用 `IP_PKTINFO` / `IPV6_RECVPKTINFO` 取出每个
 datagram 的**目的地址**。那是平台相关代码（Linux/Windows/BSD 各一套，Rust 标准库不给）。
 
@@ -73,7 +79,14 @@ datagram 的**目的地址**。那是平台相关代码（Linux/Windows/BSD 各�
 
 `CHANGE-REQUEST`（0x0003，4 字节：`0x04` 换 IP、`0x02` 换端口，可同时置位；未知位与保留位
 忽略）只改**选哪个 socket 回包**，不改报文内容 —— 所以 `XOR-MAPPED-ADDRESS` 仍是客户端地址，
-客户端用「回包源地址」就能验证。
+客户端用「回包源地址」就能验证。若请求落在**没有第二地址/端口**的 socket 上（未启
+`--alt-listen`/联邦，或普通 `--listen`/`--listen-v6`、联邦非环地址），UDP 上回
+`420` + `UNKNOWN-ATTRIBUTES` 列出 `CHANGE-REQUEST`（0x0003）—— 让客户端明确知道该机制不可用；
+TCP 上该属性仍被忽略（§3.2 过滤测试只定义于 UDP）。
+
+**RFC 5780 响应必带 `MAPPED-ADDRESS`**：§6.1 要求 NAT 行为发现响应同时包含
+`XOR-MAPPED-ADDRESS` 与 `MAPPED-ADDRESS`，因此有效 RFC 5780 路径（四 socket / 联邦 UDP）的成功
+响应**总是**同时带两者（无论 `--mapped-address` 是否开启；普通监听路径仍默认不带，字节冻结不变）。
 
 `RESPONSE-PORT`（0x0027，2 字节端口 + 2 字节填充）按 §7.5 / §6 原文实现：响应**发往**
 「请求的源 IP + `RESPONSE-PORT` 给的端口」—— 它只改**目的端口**，**源地址与源端口不变**，
@@ -204,7 +217,8 @@ bash script/lab/rstun-turn.sh --only rfc5780-federation-ring   # 三实例环 a�
   所有参与者共用同一个**显式** `--alt-port`，并放行 `listen_ipv4:alt_port/udp`。
 - **同机 loopback 只是演示**：生产应让每个成员位于不同主机 / netns 并使用真实可达 IP；无论哪种
   形态都要保持 `listen IP == cluster-peer IP`、共同 `altPort` 与防火墙放行。
-- `--tcp` 下联邦成员的 TCP Binding 不返回 RFC 5780 属性（RFC 5780 只走 UDP）。
+- `--tcp` 下联邦成员的 TCP Binding 不返回 RFC 5780 属性（RFC 5780 联邦只走 UDP；单实例
+  `--alt-listen --tcp` 的四 TCP listener 行为不受影响）。
 
 ### Helm chart 用法（`rfc5780.federation`）
 

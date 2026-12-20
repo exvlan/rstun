@@ -61,19 +61,21 @@ pub const DEFAULT_REFLECT_MIN_REQUEST: usize = crate::protocol::HEADER_LEN;
 pub const DEFAULT_REFLECT_RATIO: f64 = 2.0;
 /// Fixed growth a redirect answer is allowed on top of the ratio.
 ///
-/// A redirect answer always carries `XOR-MAPPED-ADDRESS` (12 bytes) and, with
-/// `--alt-listen`, `RESPONSE-ORIGIN` + `OTHER-ADDRESS` (24 bytes) = **32 bytes**
-/// that the request does not pay for; `SOFTWARE` (20) is *optional* and is left
-/// out of small redirect answers on purpose (see `main::answer_software`), so it
-/// is not part of the allowance.
+/// A redirect answer always carries `XOR-MAPPED-ADDRESS` (12 bytes) and an
+/// RFC 5780 answer also `MAPPED-ADDRESS` (12 bytes, RFC 5780 §6.1 requires it
+/// next to `XOR-MAPPED-ADDRESS`) plus `RESPONSE-ORIGIN` + `OTHER-ADDRESS`
+/// (24 bytes) = **48 bytes** that the request does not pay for; `SOFTWARE`
+/// (20) is *optional* and is left out of small redirect answers on purpose
+/// (see `main::answer_software`), so it is not part of the allowance.
 ///
-/// 32 is therefore the irreducible overhead of a redirect answer: a 28-byte
-/// RFC 5780 probe gets a 32-byte answer without `--alt-listen` and 56 bytes with
-/// it (2.0x), and the ratio still bounds anything the client can scale. The
-/// guard thus accepts the fixed attributes and rejects real growth
-/// (`> max(len × ratio, len + 32)`), which is what makes it a guard rather than
-/// a formality.
-pub const REFLECT_ALLOWANCE: usize = 32;
+/// 48 is therefore the irreducible overhead of an RFC 5780 redirect answer: a
+/// 28-byte RFC 5780 probe gets a 32-byte plain answer and 68 bytes with the
+/// RFC 5780 trio (2.43x, inside 28 + 48 = 76), a 40-byte probe with SOFTWARE
+/// gets 88 bytes (inside 40 + 48 = 88), and the ratio still bounds anything the
+/// client can scale. The guard thus accepts the fixed attributes and rejects
+/// real growth (`> max(len × ratio, len + 48)`), which is what makes it a guard
+/// rather than a formality.
+pub const REFLECT_ALLOWANCE: usize = 48;
 
 const SHARD_CAPACITY: usize = MAX_ENTRIES / SHARDS;
 
@@ -905,11 +907,11 @@ mod tests {
     fn reflect_defaults_are_the_documented_ones() {
         // `--reflect-min-request` is only the "is this a STUN frame" floor; a
         // 28-byte RFC 5780 probe must pass it. The ratio alone would reject
-        // every real probe (see the allowance test), hence 2.0 + 32 bytes.
+        // every real probe (see the allowance test), hence 2.0 + 48 bytes.
         assert_eq!(DEFAULT_REFLECT_MIN_REQUEST, 20);
         assert_eq!(DEFAULT_REFLECT_MIN_REQUEST, crate::protocol::HEADER_LEN);
         assert_eq!(DEFAULT_REFLECT_RATIO, 2.0);
-        assert_eq!(REFLECT_ALLOWANCE, 32);
+        assert_eq!(REFLECT_ALLOWANCE, 48);
     }
 
     #[test]
@@ -919,24 +921,30 @@ mod tests {
             ratio: DEFAULT_REFLECT_RATIO,
         };
 
-        // 28-byte RFC 5780 probe: 28 x 2 = 56, 28 + 32 = 60 -> the allowance
-        // dominates. A 32-byte answer (no `--alt-listen`, no SOFTWARE) and the
-        // 56-byte one with the RFC 5780 pair both fit; one byte more than the
-        // allowance does not.
-        assert_eq!(policy.allowed_response_len(28), 60.0);
+        // 28-byte RFC 5780 probe: 28 x 2 = 56, 28 + 48 = 76 -> the allowance
+        // dominates. A 32-byte answer (no RFC 5780 attributes, no SOFTWARE) and
+        // the 68-byte one with XOR + MAPPED + the RFC 5780 pair both fit; one
+        // byte more than the allowance does not.
+        assert_eq!(policy.allowed_response_len(28), 76.0);
         assert!(policy.allows_response(28, 32));
-        assert!(policy.allows_response(28, 56));
-        assert!(!policy.allows_response(28, 61));
+        assert!(policy.allows_response(28, 68));
+        assert!(!policy.allows_response(28, 77));
 
-        // For large requests the ratio term takes over: 1000 x 2 = 2000, not 1032.
+        // 40-byte probe with SOFTWARE: 40 + 48 = 88, exactly the RFC 5780
+        // answer with XOR + MAPPED + the pair + SOFTWARE.
+        assert_eq!(policy.allowed_response_len(40), 88.0);
+        assert!(policy.allows_response(40, 88));
+        assert!(!policy.allows_response(40, 89));
+
+        // For large requests the ratio term takes over: 1000 x 2 = 2000, not 1048.
         assert_eq!(policy.allowed_response_len(1000), 2000.0);
         assert!(policy.allows_response(1000, 2000));
         assert!(!policy.allows_response(1000, 2001));
 
-        // The crossover is len = allowance / (ratio - 1) = 32; below it the
+        // The crossover is len = allowance / (ratio - 1) = 48; below it the
         // allowance wins, above it the ratio does.
-        assert_eq!(policy.allowed_response_len(32), 64.0);
-        assert_eq!(policy.allowed_response_len(33), 66.0);
+        assert_eq!(policy.allowed_response_len(48), 96.0);
+        assert_eq!(policy.allowed_response_len(49), 98.0);
     }
 
     // ---------- token buckets ----------

@@ -74,7 +74,8 @@ list_items() {
                auth / unknown / padding(128,4000,8000) / response-port /
                padding-response-port / change(0x02,0x04,0x06) / rfc5780-attrs / tcp / ipv6 /
                fingerprint / fingerprint-drop / alternate。
-               起 7 个实例（主、mapped、RFC 5780 双 IP、IPv6、--alternate-server、
+               起 7 个实例（主、mapped、RFC 5780 双 IP、IPv6、legacy 匿名 300
+               `--alternate-server --alternate-allow-anonymous`、
                --check-fingerprint、--check-fingerprint --fingerprint-action drop）。
   pion         pion/stun（Go）作为第三方编解码 + 客户端：basic / ice / unknown /
                padding / response-port / tcp / rfc5780。
@@ -142,8 +143,9 @@ wait_ready() {
   return 1
 }
 
-# 同 wait_ready，但用调用方给的 mode：`--alternate-server` 的实例对任何 Binding 都回
-# 300，`basic` 会把它判成失败。其余参数原样传给探针。
+# 同 wait_ready，但用调用方给的 mode：legacy 匿名 `--alternate-server`（配合
+# `--alternate-allow-anonymous`）对任何 Binding 都回未签名 300，`basic` 会把它判成
+# 失败。其余参数原样传给探针。
 wait_ready_mode() {
   local mode="$1" address="$2" attempt
   shift 2
@@ -199,13 +201,15 @@ item_probe() {
   start_rstun probe-mapped --listen "$mapped" --mapped-address
   start_rstun probe-alt --listen "$alt" --alt-listen "127.0.0.2:$((PORT + 2))" --alt-port "$alt_port"
   start_rstun probe-v6 --listen-v6 "$v6"
-  start_rstun probe-alternate --listen "$alternate" --alternate-server 192.0.2.9:3478
+  start_rstun probe-alternate --listen "$alternate" \
+    --alternate-server 192.0.2.9:3478 --alternate-allow-anonymous
   start_rstun probe-fingerprint --listen "$fingerprint" --check-fingerprint
   start_rstun probe-fingerprint-drop --listen "$fingerprint_drop" \
     --check-fingerprint --fingerprint-action drop
 
-  # `--alternate-server` 对任何 Binding 都回 300，`basic` 会按 200 判定——就绪探测必须
-  # 用它自己的 mode，否则 wait_ready 永远等不到「成功响应」。
+  # `--alternate-server --alternate-allow-anonymous` 是显式 legacy opt-in（已登记的 RFC
+  # 偏离），对任何同址族 Binding 都回未签名 300；就绪探测必须用它自己的 mode，否则
+  # wait_ready 永远等不到「成功响应」。
   if ! wait_ready "$main" || ! wait_ready "$mapped" || ! wait_ready "$alt" \
     || ! wait_ready "$fingerprint" || ! wait_ready "$fingerprint_drop" \
     || ! wait_ready_mode alternate "$alternate" --alternate 192.0.2.9:3478; then

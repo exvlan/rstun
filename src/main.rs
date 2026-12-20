@@ -35,9 +35,11 @@
 //!
 //! The primary is the **first IPv4 `--listen` in command line order**; every
 //! other address (extra IPv4 `--listen`, all `--listen-v6`) is bound as a plain
-//! RFC 5389 socket: no `RESPONSE-ORIGIN`/`OTHER-ADDRESS`, and `CHANGE-REQUEST`
-//! is ignored there (RFC 5780 §5). See [`rfc5780`] for why the four sockets
-//! exist and [`protocol`] for the wire format.
+//! RFC 5389 socket: no `RESPONSE-ORIGIN`/`OTHER-ADDRESS`, and a UDP
+//! `CHANGE-REQUEST` there is answered with `420` + `UNKNOWN-ATTRIBUTES` listing
+//! `CHANGE-REQUEST` (RFC 5780 §6: this socket cannot honour the change). See
+//! [`rfc5780`] for why the four sockets exist and [`protocol`] for the wire
+//! format.
 //!
 //! Two RFC 5780 attributes work without `--alt-listen`, because they are not
 //! part of address discovery: `PADDING` (§7.6) is echoed back at the same length
@@ -46,7 +48,7 @@
 //! leaves from the socket the request arrived on.
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     process::ExitCode,
     sync::{
@@ -219,11 +221,20 @@ struct Args {
     #[arg(long, value_name = "ACTION", value_enum, default_value = "answer")]
     fingerprint_action: FingerprintAction,
 
-    /// answer every Binding request with `300 Try Alternate` + ALTERNATE-SERVER
-    /// (RFC 5389 §15.11), pointing at this instance; repeatable, only the first
-    /// address is used. Redirect wins over RFC 5780
+    /// answer authenticated Binding requests with `300 Try Alternate` +
+    /// ALTERNATE-SERVER (RFC 5389 §15.6 / §15.11, RFC 8489 §14.8) after
+    /// successful authentication, signed with the request's integrity key;
+    /// repeatable, only the first address is used. Requires authentication (or
+    /// --alternate-allow-anonymous); redirect wins over RFC 5780 and 420
     #[arg(long, value_name = "ADDR")]
     alternate_server: Vec<SocketAddr>,
+
+    /// allow anonymous 300 Try Alternate before authentication (still needs
+    /// --alternate-server). This keeps the pre-compliance unsigned redirect and
+    /// deviates from RFC 5389 §15.6 / RFC 8489 §14.8 (which require credentials
+    /// and a signed response); off by default
+    #[arg(long)]
+    alternate_allow_anonymous: bool,
 
     /// log every Binding request with its source and mapped address
     #[arg(long)]
@@ -259,9 +270,9 @@ struct Args {
     reflect_min_request: Option<usize>,
 
     /// refuse RESPONSE-PORT / CHANGE-REQUEST requests whose answer would exceed
-    /// `max(request x RATIO, request + 32)` (default 2.0; the 32 bytes are the
-    /// fixed XOR + RFC 5780 address attributes, SOFTWARE is omitted for small
-    /// probes). Enables the guard
+    /// `max(request x RATIO, request + 48)` (default 2.0; the 48 bytes are the
+    /// fixed XOR + MAPPED + RFC 5780 address attributes, SOFTWARE is omitted
+    /// for small probes). Enables the guard
     #[arg(long, value_name = "RATIO")]
     reflect_ratio: Option<f64>,
 
@@ -780,9 +791,14 @@ struct ServerContext {
     /// `--check-fingerprint`: validate `FINGERPRINT` and pick what an invalid one
     /// gets. `None` = off (the attribute is ignored, as before).
     fingerprint: Option<FingerprintAction>,
-    /// `--alternate-server`: answer every Binding request with `300 Try
-    /// Alternate` + `ALTERNATE-SERVER` pointing here.
+    /// `--alternate-server`: answer Binding requests with `300 Try Alternate` +
+    /// `ALTERNATE-SERVER` pointing here. Strict by default: only after an
+    /// authenticated request, signed, and only to a target of the peer's
+    /// address family.
     alternate_server: Option<SocketAddr>,
+    /// `--alternate-allow-anonymous`: keep the legacy pre-auth, unsigned 300
+    /// (an explicit RFC 5389 §15.6 / RFC 8489 §14.8 deviation). Off by default.
+    alternate_allow_anonymous: bool,
     /// Configured credentials; `None` (the default) means the authentication
     /// attributes are ignored exactly as before (RFC 5389 §10.2.2 allows a
     /// client to send them unprompted).
@@ -839,10 +855,6 @@ impl ServerContext {
 
     fn is_federated(&self) -> bool {
         self.federation.get().is_some()
-    }
-
-    fn is_rfc5780_enabled(&self) -> bool {
-        self.plan.is_some() || self.federation.get().is_some()
     }
 
     /// Is `local` the federated alt-port socket (STUN Binding only, no TURN)?
@@ -1063,7 +1075,7 @@ fn bind(
     tcp: bool,
 ) -> std::io::Result<Bound> {
     let mut udp_addresses: Vec<SocketAddr> = Vec::with_capacity(addresses.len() + 5);
-    let mut tcp_addresses: Vec<SocketAddr> = Vec::with_capacity(addresses.len() + 2);
+    let mut tcp_addresses: Vec<SocketAddr> = Vec::with_capacity(addresses.len() + 4);
     if let Some(plan) = plan {
         udp_addresses.extend(plan.sockets());
         if tcp {
@@ -1177,6 +1189,40 @@ fn fingerprint_policy(args: &Args) -> Result<Option<FingerprintAction>, String> 
 /// the first entry wins, the caller warns about the rest (no silent merge).
 fn alternate_server(args: &Args) -> Option<SocketAddr> {
     args.alternate_server.first().copied()
+}
+
+/// Is `server` a legal redirect target for a request from `peer`?
+///
+/// RFC 5389 §15.11 / RFC 8489 §10 require `ALTERNATE-SERVER` to be in the same
+/// address family as the request's source address. A different family target is
+/// dropped (the request falls back to a normal Binding answer) rather than
+/// emitting an attribute the client cannot use.
+fn alternate_target(peer: IpAddr, server: SocketAddr) -> Option<SocketAddr> {
+    (server.is_ipv4() == peer.is_ipv4()).then_some(server)
+}
+
+/// Validate the `--alternate-server` / `--alternate-allow-anonymous` pair.
+///
+/// Strict mode (the default) sends 300 only to an authenticated request, so it
+/// requires configured credentials (RFC 5389 §15.6 / RFC 8489 §14.8). The
+/// anonymous mode is an explicit opt-in deviation; it only makes sense together
+/// with `--alternate-server`. Half-configured combinations refuse to start, the
+/// same rule every other flag pair in this binary follows.
+fn validate_alternate(args: &Args, auth_configured: bool) -> Result<(), String> {
+    let target = alternate_server(args);
+    if args.alternate_allow_anonymous && target.is_none() {
+        return Err("--alternate-allow-anonymous needs --alternate-server".to_string());
+    }
+    if target.is_some() && !args.alternate_allow_anonymous && !auth_configured {
+        return Err(
+            "--alternate-server needs authentication: RFC 5389 §15.6 / RFC 8489 §14.8 only allow \
+             300 Try Alternate for a request with valid credentials and MESSAGE-INTEGRITY (add \
+             --realm/--auth-secret plus a user, or short-term --auth-user/--auth-pass, or opt into \
+             the legacy behaviour with --alternate-allow-anonymous)"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Turn the credential flags into an [`auth::Auth`], or explain why they are
@@ -1752,6 +1798,30 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         }
     };
 
+    // `--alternate-server` / 鉴权是启动期配置：必须在绑定任何 socket 之前校验完，
+    // 否则端口被占用会掩盖真正的配置错误（例：未配鉴权就写 `--alternate-server`）。
+    // `--alternate-server` 可重复但只取第一个，其余在启动日志里告警。
+    let alternate_server = alternate_server(&args);
+    if args.alternate_server.len() > 1 {
+        tracing::warn!(
+            ignored = ?&args.alternate_server[1..],
+            used = %args.alternate_server[0],
+            "rstun: only the first --alternate-server is used"
+        );
+    }
+    // 鉴权同样「不给凭据就不改任何字节」：`None` 时下面的路径与 26.410.100 一致。
+    let auth = match build_auth(&args) {
+        Ok(auth) => auth,
+        Err(message) => {
+            tracing::error!(%message, "rstun: invalid authentication configuration");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(message) = validate_alternate(&args, auth.is_some()) {
+        tracing::error!(%message, "rstun: invalid alternate-server configuration");
+        return ExitCode::FAILURE;
+    }
+
     let Bound { udp, tcp } = match bind(&addresses, plan, federation_socket, args.tcp) {
         Ok(bound) => bound,
         Err(error) => {
@@ -1767,22 +1837,6 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         Ok(policy) => policy,
         Err(message) => {
             tracing::error!(%message, "rstun: invalid protocol configuration");
-            return ExitCode::FAILURE;
-        }
-    };
-    let alternate_server = alternate_server(&args);
-    if args.alternate_server.len() > 1 {
-        tracing::warn!(
-            ignored = ?&args.alternate_server[1..],
-            used = %args.alternate_server[0],
-            "rstun: only the first --alternate-server is used"
-        );
-    }
-    // 鉴权同样「不给凭据就不改任何字节」：`None` 时下面的路径与 26.410.100 一致。
-    let auth = match build_auth(&args) {
-        Ok(auth) => auth,
-        Err(message) => {
-            tracing::error!(%message, "rstun: invalid authentication configuration");
             return ExitCode::FAILURE;
         }
     };
@@ -1858,6 +1912,7 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         admission: admission.clone(),
         fingerprint,
         alternate_server,
+        alternate_allow_anonymous: args.alternate_allow_anonymous,
         auth,
     });
     let mut tasks = Vec::new();
@@ -2087,7 +2142,11 @@ async fn run(args: Args, applied_env: Vec<String>) -> ExitCode {
         );
     }
     if let Some(server) = alternate_server {
-        tracing::info!(%server, "rstun: answering with 300 Try Alternate (--alternate-server)");
+        tracing::info!(
+            %server,
+            mode = if args.alternate_allow_anonymous { "anonymous" } else { "strict" },
+            "rstun: answering with 300 Try Alternate (--alternate-server)"
+        );
     }
     if let Some(auth) = &context.auth {
         tracing::info!(
@@ -2301,25 +2360,27 @@ const SMALL_REDIRECT_REQUEST: usize = 40;
 ///
 /// The guard only applies to **UDP** (a TCP answer can only reach the peer that
 /// opened the connection) and only to a redirect this server can actually
-/// honour: `RESPONSE-PORT` always can, `CHANGE-REQUEST` only when
-/// `--alt-listen` gave us a second address.
+/// honour: `RESPONSE-PORT` always can, `CHANGE-REQUEST` only when the socket it
+/// arrived on is part of a local `--alt-listen` plan or a validated `--alt-peer`
+/// federation ring (i.e. `changed_socket` answers `Some`). A `CHANGE-REQUEST`
+/// that cannot be honoured is answered with 420 by `decide` instead.
 ///
 /// [`answer_software`] uses the same predicate on purpose: the SOFTWARE rule
-/// must not be wider than the guard, otherwise a TCP probe or a
-/// `CHANGE-REQUEST` without a plan would lose its `SOFTWARE` for no reason.
+/// must not be wider than the guard, otherwise a TCP probe would lose its
+/// `SOFTWARE` for no reason.
 fn redirect_is_guarded(
     transport: Transport,
     message: &protocol::Message<'_>,
+    local: SocketAddr,
     context: &ServerContext,
 ) -> bool {
     if transport != Transport::Udp {
         return false;
     }
     protocol::response_port(message.body).is_some()
-        || (context.is_rfc5780_enabled()
-            && protocol::change_request(message.body)
-                .filter(protocol::ChangeRequest::any)
-                .is_some())
+        || protocol::change_request(message.body)
+            .filter(protocol::ChangeRequest::any)
+            .is_some_and(|request| context.changed_socket(local, request).is_some())
 }
 
 /// The `SOFTWARE` value to put into a Binding success answer.
@@ -2327,20 +2388,20 @@ fn redirect_is_guarded(
 /// `SOFTWARE` is optional (RFC 5389 §15.5.1) and costs 20 bytes on the wire.
 /// With the abuse guard on, a *small* probe **inside the guard's domain** (see
 /// [`redirect_is_guarded`]) gets an answer without it: the fixed part is then
-/// just `XOR-MAPPED-ADDRESS` (12) and, with `--alt-listen`, the RFC 5780 pair
-/// (24) — the 32 bytes [`limit::REFLECT_ALLOWANCE`] pays for. A 28-byte probe
-/// therefore gets 32 bytes instead of 52 (1.14x instead of 1.86x) and 56
-/// instead of 76 with `--alt-listen` (2.00x instead of 2.71x): the answer is at
-/// its irreducible size, which is what lets the ratio rule reject real growth.
+/// just `XOR-MAPPED-ADDRESS` (12), `MAPPED-ADDRESS` (12, mandatory in an
+/// RFC 5780 answer) and, with `--alt-listen`, the RFC 5780 pair (24). A 28-byte
+/// probe therefore gets 32 bytes plain or 68 bytes as an RFC 5780 answer, which
+/// is the irreducible size the [`limit::REFLECT_ALLOWANCE`] pays for.
 ///
 /// Everything else keeps the full `SOFTWARE`: plain Binding (byte-frozen), any
 /// request of [`SMALL_REDIRECT_REQUEST`] bytes or more, a TCP probe, and a
-/// `CHANGE-REQUEST` that cannot redirect because there is no plan. With the
-/// guard off the full value is always used, so the default path stays
+/// `CHANGE-REQUEST` that cannot redirect (it gets the small `420` instead).
+/// With the guard off the full value is always used, so the default path stays
 /// byte-for-byte the pre-guard one.
 fn answer_software<'a>(
     request_len: usize,
     message: &protocol::Message<'_>,
+    local: SocketAddr,
     transport: Transport,
     context: &ServerContext,
     software: &'a str,
@@ -2351,11 +2412,25 @@ fn answer_software<'a>(
         .is_some_and(|admission| admission.policy().reflect.is_some());
     if !guard_on
         || request_len >= SMALL_REDIRECT_REQUEST
-        || !redirect_is_guarded(transport, message, context)
+        || !redirect_is_guarded(transport, message, local, context)
     {
         return software;
     }
     ""
+}
+
+/// Does a success answer carry `MAPPED-ADDRESS`?
+///
+/// Explicit `--mapped-address`, **or** an RFC 5780 response: §6.1 requires both
+/// `MAPPED-ADDRESS` and `XOR-MAPPED-ADDRESS` whenever the server includes the
+/// `RESPONSE-ORIGIN` / `OTHER-ADDRESS` pair. The plain (non-5780) path keeps
+/// the byte-frozen default of omitting it. Both `decide` and `reflect_guard`
+/// call this helper so the estimate is measured on the same shape as the answer.
+fn has_mapped_address(
+    context: &ServerContext,
+    addresses: Option<protocol::ResponseAddresses>,
+) -> bool {
+    context.mapped_address || addresses.is_some()
 }
 
 /// Seal an answer with the request's integrity key(s), if the request was
@@ -2407,30 +2482,41 @@ fn decide(
         )));
     }
 
-    // `--alternate-server`: this instance only redirects. It deliberately comes
-    // before the extension checks below (design §4: *every* Binding request gets
-    // 300), including RFC 5780's redirect attributes — the point is to move the
-    // client to the real server, not to answer the probe ourselves.
-    if let Some(server) = context.alternate_server {
-        tracing::debug!(
-            %peer,
-            transaction_id = %message.transaction_id,
-            %server,
-            "rstun: answering 300 Try Alternate"
-        );
-        return Ok(Decision::Respond(protocol::alternate_server_response(
-            &message.transaction_id,
-            BINDING_METHOD,
-            server,
-        )));
+    // `--alternate-allow-anonymous` (explicit opt-in): keep the legacy
+    // pre-auth, unsigned redirect. It is a documented deviation from RFC 5389
+    // §15.6 / RFC 8489 §14.8, and still must not emit `ALTERNATE-SERVER` for a
+    // target of the wrong address family.
+    if context.alternate_allow_anonymous
+        && let Some(server) = context.alternate_server
+    {
+        match alternate_target(peer.ip(), server) {
+            Some(server) => {
+                tracing::debug!(
+                    %peer,
+                    transaction_id = %message.transaction_id,
+                    %server,
+                    "rstun: answering anonymous 300 Try Alternate"
+                );
+                return Ok(Decision::Respond(protocol::alternate_server_response(
+                    &message.transaction_id,
+                    BINDING_METHOD,
+                    server,
+                )));
+            }
+            None => tracing::debug!(
+                %peer,
+                transaction_id = %message.transaction_id,
+                %server,
+                "rstun: --alternate-server target is a different address family; \
+                 answering as a plain Binding request"
+            ),
+        }
     }
 
-    // RFC 5389 §10: authentication, when configured, comes here — after the
-    // redirect (a client that must move to another server does not need
-    // credentials for this one) and after FINGERPRINT (checked in
-    // [`decide_guarded`]: message integrity before credential integrity), but
-    // before every other attribute check, so an unauthenticated client cannot
-    // probe the 420/400 branches.
+    // RFC 5389 §10: authentication, when configured, comes after FINGERPRINT
+    // (checked in [`decide_guarded`]: message integrity before credential
+    // integrity), but before every other attribute check, so an unauthenticated
+    // client cannot probe the 420/400 branches.
     //
     // The rate-limit buckets have already run in the caller (`admit` /
     // `check_rates`), which is what keeps a 401 flood inside the guard: the
@@ -2475,11 +2561,60 @@ fn decide(
         }
     };
 
+    // Strict `--alternate-server` (default): RFC 5389 §15.6 / RFC 8489 §14.8
+    // only allow `300 Try Alternate` for an authenticated request, and the
+    // response must be protected by the same integrity attribute(s) the request
+    // used. It still wins over RFC 5780 routing attributes and 420.
+    if !context.alternate_allow_anonymous
+        && identity.is_some()
+        && let Some(server) = context.alternate_server
+    {
+        match alternate_target(peer.ip(), server) {
+            Some(server) => {
+                tracing::debug!(
+                    %peer,
+                    transaction_id = %message.transaction_id,
+                    %server,
+                    "rstun: answering 300 Try Alternate"
+                );
+                return Ok(Decision::Respond(seal_answer(
+                    protocol::alternate_server_response(
+                        &message.transaction_id,
+                        BINDING_METHOD,
+                        server,
+                    ),
+                    identity.as_ref(),
+                )));
+            }
+            None => tracing::debug!(
+                %peer,
+                transaction_id = %message.transaction_id,
+                %server,
+                "rstun: --alternate-server target is a different address family; \
+                 answering as a plain Binding request"
+            ),
+        }
+    }
+
     // RFC 5389 §7.3.1: a request carrying an attribute we do not implement must
     // be *rejected* with 420, not answered partially — a client that sends an
     // extension we ignore cannot tell "unsupported" from "malformed answer".
     // The list in the response says which attribute to stop sending.
-    let unknown = protocol::unknown_attributes(message.body);
+    //
+    // RFC 5780 §6: a UDP `CHANGE-REQUEST` this socket cannot honour (no plan /
+    // federation, or a plain `--listen`/`--listen-v6` socket) is also answered
+    // with `420` and `UNKNOWN-ATTRIBUTES` listing `CHANGE-REQUEST` (0x0003) —
+    // the client must learn that the change mechanism is unavailable, not get a
+    // 200 that looks like the change succeeded. TCP ignores CHANGE-REQUEST and
+    // answers on the same connection (§3.2 filtering is UDP-only).
+    let mut unknown = protocol::unknown_attributes(message.body);
+    if transport == Transport::Udp
+        && let Some(request) = protocol::change_request(message.body)
+        && context.changed_socket(local, request).is_none()
+        && !unknown.contains(&protocol::ATTR_CHANGE_REQUEST)
+    {
+        unknown.push(protocol::ATTR_CHANGE_REQUEST);
+    }
     if !unknown.is_empty() {
         tracing::debug!(
             %peer,
@@ -2548,9 +2683,16 @@ fn decide(
     let bytes = protocol::binding_success_response(&protocol::SuccessResponse {
         transaction_id: &message.transaction_id,
         peer,
-        software: answer_software(datagram.len(), &message, transport, context, software),
+        software: answer_software(
+            datagram.len(),
+            &message,
+            local,
+            transport,
+            context,
+            software,
+        ),
         addresses,
-        mapped_address: context.mapped_address,
+        mapped_address: has_mapped_address(context, addresses),
         padding,
     });
     // RFC 5389 §10.2.2 / RFC 8489 §9.2.4: *every* answer to an authenticated
@@ -2587,11 +2729,11 @@ fn response_route(
     let (from, to) = match transport {
         Transport::Tcp => (local, peer),
         Transport::Udp => {
-            // RFC 5780 §5: a server that cannot honour CHANGE-REQUEST simply
-            // answers from the socket the request arrived on. Only the active
-            // plan's sockets can honour it — `Plan::flipped` treats any other
-            // address as "primary", which would silently move the answer of a
-            // plain `--listen`/`--listen-v6` socket to a foreign address.
+            // RFC 5780 §6: a server that cannot honour CHANGE-REQUEST (a
+            // plain `--listen`/`--listen-v6` socket, or no plan at all) is
+            // answered with 420 in `decide` before reaching here; this fallback
+            // keeps the route on the entry socket for anything that slips past
+            // (e.g. an invalid CHANGE-REQUEST value, which is ignored).
             let from = protocol::change_request(message.body)
                 .filter(protocol::ChangeRequest::any)
                 .and_then(|request| context.changed_socket(local, request))
@@ -2759,7 +2901,7 @@ fn reflect_guard(
     //
     // `--alternate-server` changes that: every Binding request (even one with an
     // unknown comprehension-required attribute, which `decide` never reaches)
-    // gets the fixed 300. The guard therefore estimates *that* answer below.
+    // gets the 300/401 path. The guard therefore estimates *that* answer below.
     let alternate = inbound.context.alternate_server.is_some();
     if protocol::message_class(message.msg_type) != MessageClass::Request
         || protocol::message_method(message.msg_type) != BINDING_METHOD
@@ -2784,7 +2926,7 @@ fn reflect_guard(
     // `CHANGE-REQUEST` without a plan moves nothing, so it is not a reflection
     // vector and must not be gated — 28-byte RFC 5780 probes would otherwise be
     // refused for no reason. `answer_software` shares this predicate.
-    if !redirect_is_guarded(inbound.transport, message, inbound.context) {
+    if !redirect_is_guarded(inbound.transport, message, inbound.local, inbound.context) {
         return None;
     }
 
@@ -2797,49 +2939,69 @@ fn reflect_guard(
     let context = inbound.context;
     // Estimate with the very bytes `decide` will emit, otherwise the ratio would
     // be measured on a different message than the one we send: a 300 is fixed
-    // size and carries no redirect attributes, a success answer depends on
-    // SOFTWARE / RFC 5780 / PADDING.
-    let estimated = if let Some(server) = context.alternate_server {
-        protocol::alternate_server_response(&message.transaction_id, BINDING_METHOD, server).len()
-    } else {
-        let (_from, _to, addresses) = response_route(
+    // size, a success answer depends on SOFTWARE / RFC 5780 / PADDING.
+    //
+    // Normally the fallback is the success answer (plus the integrity overhead
+    // when auth is configured), but an unauthenticated request then gets the
+    // 401 challenge instead of a 400-byte 300/200. Take the upper bound of the
+    // two: an underestimate would let every ratio boundary be walked past.
+    let (_from, _to, addresses) = response_route(
+        message,
+        inbound.peer,
+        inbound.local,
+        inbound.transport,
+        context,
+    );
+    let success = protocol::binding_success_response(&protocol::SuccessResponse {
+        transaction_id: &message.transaction_id,
+        peer: inbound.peer,
+        software: answer_software(
+            inbound.datagram.len(),
             message,
-            inbound.peer,
             inbound.local,
             inbound.transport,
             context,
-        );
-        let sealed = protocol::binding_success_response(&protocol::SuccessResponse {
-            transaction_id: &message.transaction_id,
-            peer: inbound.peer,
-            software: answer_software(
-                inbound.datagram.len(),
-                message,
-                inbound.transport,
-                context,
-                inbound.software,
-            ),
-            addresses,
-            mapped_address: context.mapped_address,
-            padding,
-        });
-        // With authentication on, this request's answer is *not* necessarily the
-        // success response: an unauthenticated one gets a 401 (or a 438),
-        // which is much bigger than a 50-byte success. The guard cannot know
-        // whether the credentials verify without doing the whole check twice, so
-        // it takes the **largest** of the two candidates — an upper bound, never
-        // an underestimate (abuse-guard spec §5: estimate and actual must be the
-        // same message, or every ratio boundary can be walked past).
-        let success = sealed.len()
-            + if context.auth.is_some() {
-                auth::integrity_overhead(message)
+            inbound.software,
+        ),
+        addresses,
+        mapped_address: has_mapped_address(context, addresses),
+        padding,
+    })
+    .len()
+        + if context.auth.is_some() {
+            auth::integrity_overhead(message)
+        } else {
+            0
+        };
+    let success_estimate = match &context.auth {
+        Some(auth) => success.max(auth.challenge_len()),
+        None => success,
+    };
+    let estimated = match context.alternate_server {
+        Some(server) if alternate_target(inbound.peer.ip(), server).is_some() => {
+            if context.alternate_allow_anonymous {
+                // Legacy anonymous opt-in mode: 300 goes out before auth and is
+                // never signed, so this is the exact answer size.
+                protocol::alternate_server_response(&message.transaction_id, BINDING_METHOD, server)
+                    .len()
             } else {
-                0
-            };
-        match &context.auth {
-            Some(auth) => success.max(auth.challenge_len()),
-            None => success,
+                // Strict mode: authenticated requests get the signed 300, an
+                // unauthenticated one gets the 401 challenge. Take the upper
+                // bound, like the success/challenge pair above.
+                let signed = protocol::alternate_server_response(
+                    &message.transaction_id,
+                    BINDING_METHOD,
+                    server,
+                )
+                .len()
+                    + auth::integrity_overhead(message);
+                let challenge = context.auth.as_ref().map_or(0, auth::Auth::challenge_len);
+                signed.max(challenge)
+            }
         }
+        // No configured target, or a target of the other address family (which
+        // is never emitted): `decide` answers the ordinary success / challenge.
+        _ => success_estimate,
     };
     if !policy.allows_response(inbound.datagram.len(), estimated) {
         return Some(reflection_refusal(
@@ -4997,6 +5159,7 @@ mod tests {
             admission: None,
             fingerprint: None,
             alternate_server: None,
+            alternate_allow_anonymous: false,
             auth: None,
         });
         tokio::spawn(serve_udp(
@@ -5018,6 +5181,7 @@ mod tests {
             admission: None,
             fingerprint: None,
             alternate_server: None,
+            alternate_allow_anonymous: false,
             plan: Some(rfc5780::Plan::new(
                 "127.0.0.1:3478".parse().unwrap(),
                 "127.0.0.2".parse().unwrap(),
@@ -5090,6 +5254,7 @@ mod tests {
                 admission: None,
                 fingerprint: None,
                 alternate_server: None,
+                alternate_allow_anonymous: false,
                 auth: None,
             });
             let stats = Arc::new(ServerStats::default());
@@ -5211,6 +5376,7 @@ mod tests {
             admission: None,
             fingerprint: None,
             alternate_server: None,
+            alternate_allow_anonymous: false,
             auth: None,
         });
         tokio::spawn(serve_tcp(
@@ -5337,6 +5503,15 @@ mod tests {
             )
         );
         assert_binding_success(&response, TEST_TRANSACTION, rig.client_address());
+        // RFC 5780 §6.1: MAPPED-ADDRESS is mandatory next to
+        // XOR-MAPPED-ADDRESS in a NAT behaviour discovery response.
+        let mapped = protocol::attributes(message.body)
+            .find(|attribute| attribute.attr_type == protocol::ATTR_MAPPED_ADDRESS)
+            .expect("MAPPED-ADDRESS in an RFC 5780 response");
+        assert_eq!(
+            protocol::decode_address_value(mapped.value),
+            Some(rig.client_address())
+        );
     }
 
     #[tokio::test]
@@ -5519,6 +5694,7 @@ mod tests {
             admission: None,
             fingerprint: None,
             alternate_server: None,
+            alternate_allow_anonymous: false,
             auth: None,
         });
         let stats = Arc::new(ServerStats::default());
@@ -5731,13 +5907,29 @@ mod tests {
                 from, plain,
                 "普通 socket 必须从原 socket 回包（flags {flags:?}）"
             );
-            let message = protocol::parse(&response).unwrap();
-            assert_eq!(
-                response_addresses(&message),
-                (None, None),
-                "普通 socket 不得带 RESPONSE-ORIGIN/OTHER-ADDRESS（flags {flags:?}）"
-            );
-            assert_binding_success(&response, TEST_TRANSACTION, client.local_addr().unwrap());
+            match flags {
+                None => {
+                    let message = protocol::parse(&response).unwrap();
+                    assert_eq!(
+                        response_addresses(&message),
+                        (None, None),
+                        "普通 socket 不得带 RESPONSE-ORIGIN/OTHER-ADDRESS"
+                    );
+                    assert_binding_success(
+                        &response,
+                        TEST_TRANSACTION,
+                        client.local_addr().unwrap(),
+                    );
+                }
+                Some(_) => {
+                    // RFC 5780 §6: CHANGE-REQUEST on a socket without a second
+                    // address/port is answered with 420 + UNKNOWN-ATTRIBUTES
+                    // listing CHANGE-REQUEST (0x0003), not silently ignored.
+                    let (code, unknown) = error_details(&response);
+                    assert_eq!(code, 420, "flags {flags:?}");
+                    assert_eq!(unknown, vec![0x00, 0x03], "flags {flags:?}");
+                }
+            }
         }
     }
 
@@ -5878,6 +6070,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_four_rfc5780_listeners_are_reachable_and_other_address_works() {
+        let Some(port) = free_udp_port().await else {
+            return;
+        };
+        let Some(plan) = loopback_plan(port) else {
+            return;
+        };
+        if spawn_multi_address_server(&[plan.primary], plan)
+            .await
+            .is_none()
+        {
+            return;
+        }
+
+        // RFC 5780 §3.1 allows the mapping tests over TCP too; binding all four
+        // transport addresses makes the OTHER-ADDRESS emitted on a TCP Binding
+        // response actually reachable (a client that follows it must not get
+        // ConnectionRefused).
+        for (index, address) in plan.tcp_listeners().into_iter().enumerate() {
+            let mut stream = TcpStream::connect(address)
+                .await
+                .unwrap_or_else(|error| panic!("TCP listener {address} unreachable: {error}"));
+            let transaction_id = [0x7c_u8.wrapping_add(index as u8); 12];
+            let response = tcp_round_trip(&mut stream, &binding_request(transaction_id)).await;
+            assert_binding_success(&response, transaction_id, stream.local_addr().unwrap());
+            let message = protocol::parse(&response).unwrap();
+            assert_eq!(
+                response_addresses(&message),
+                (Some(address), Some(plan.other_of(address))),
+                "TCP {address}: RESPONSE-ORIGIN / OTHER-ADDRESS"
+            );
+            // The OTHER-ADDRESS this response advertises is itself listening.
+            let other = plan.other_of(address);
+            let mut other_stream = TcpStream::connect(other)
+                .await
+                .unwrap_or_else(|error| panic!("TCP OTHER-ADDRESS {other} unreachable: {error}"));
+            let response = tcp_round_trip(
+                &mut other_stream,
+                &binding_request([0x7d_u8.wrapping_add(index as u8); 12]),
+            )
+            .await;
+            assert_binding_success(
+                &response,
+                [0x7d_u8.wrapping_add(index as u8); 12],
+                other_stream.local_addr().unwrap(),
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn bind_dedupes_plan_sockets_listed_again_as_listen_addresses() {
         let probe = match udp_socket("127.0.0.1:0".parse().unwrap()) {
             Ok(probe) => probe,
@@ -5906,8 +6148,8 @@ mod tests {
         assert_eq!(bound.udp.len(), 4, "四 socket，多余地址全部去重");
         assert_eq!(
             bound.tcp.len(),
-            2,
-            "TCP = plan.tcp_listeners()，去重后仍是 2"
+            4,
+            "TCP = plan.tcp_listeners()（两 IP × 两端口），去重后仍是 4"
         );
         let mut udp: Vec<SocketAddr> = bound.udp.iter().map(|(local, _)| *local).collect();
         udp.sort_unstable();
@@ -6179,6 +6421,313 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn change_request_without_a_plan_or_on_a_plain_socket_gets_420() {
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let request = change_request(TEST_TRANSACTION, protocol::CHANGE_IP);
+
+        // No RFC 5780 plan at all: the change cannot be honoured -> 420 +
+        // UNKNOWN-ATTRIBUTES listing CHANGE-REQUEST (0x0003).
+        match decide(
+            &request,
+            peer,
+            "127.0.0.1:3478".parse().unwrap(),
+            Transport::Udp,
+            &ServerContext::default(),
+            TEST_SOFTWARE,
+        )
+        .unwrap()
+        {
+            Decision::Respond(response) => {
+                let (code, unknown) = error_details(&response);
+                assert_eq!(code, 420);
+                assert_eq!(unknown, vec![0x00, 0x03]);
+            }
+            other => panic!("expected a 420, got {other:?}"),
+        }
+
+        // A plan exists, but the request arrived on a plain `--listen` socket
+        // that is not one of the four plan sockets: same 420.
+        let context = rfc5780_context();
+        match decide(
+            &request,
+            peer,
+            "127.0.0.3:3478".parse().unwrap(),
+            Transport::Udp,
+            &context,
+            TEST_SOFTWARE,
+        )
+        .unwrap()
+        {
+            Decision::Respond(response) => {
+                let (code, unknown) = error_details(&response);
+                assert_eq!(code, 420);
+                assert_eq!(unknown, vec![0x00, 0x03]);
+            }
+            other => panic!("expected a 420 on a non-plan socket, got {other:?}"),
+        }
+
+        // A federated instance's non-ring local address is not a federation
+        // socket either.
+        let federated = ServerContext {
+            plan: None,
+            federation: OnceLock::new(),
+            ..ServerContext::default()
+        };
+        federated.set_federation(rfc5780::FederationPlan {
+            instance_id: "a".to_string(),
+            self_ip: Ipv4Addr::new(127, 0, 0, 1),
+            listen_port: 3478,
+            alt_port: 3479,
+            successor: rfc5780::FederationMember {
+                id: "b".to_string(),
+                ip: Ipv4Addr::new(127, 0, 0, 2),
+            },
+            predecessor: rfc5780::FederationMember {
+                id: "b".to_string(),
+                ip: Ipv4Addr::new(127, 0, 0, 2),
+            },
+        });
+        match decide(
+            &request,
+            peer,
+            "127.0.0.9:3478".parse().unwrap(),
+            Transport::Udp,
+            &federated,
+            TEST_SOFTWARE,
+        )
+        .unwrap()
+        {
+            Decision::Respond(response) => assert_eq!(error_details(&response).0, 420),
+            other => panic!("expected a 420 for a non-ring federated socket, got {other:?}"),
+        }
+
+        // A request carrying both CHANGE-REQUEST and another unknown
+        // comprehension-required attribute lists both in one 420.
+        let combined = request_with_attributes(
+            TEST_TRANSACTION,
+            &[
+                (
+                    protocol::ATTR_CHANGE_REQUEST,
+                    &protocol::CHANGE_PORT.to_be_bytes(),
+                ),
+                (0x0033, b"\xde\xad"),
+            ],
+        );
+        match decide(
+            &combined,
+            peer,
+            "127.0.0.1:3478".parse().unwrap(),
+            Transport::Udp,
+            &ServerContext::default(),
+            TEST_SOFTWARE,
+        )
+        .unwrap()
+        {
+            Decision::Respond(response) => {
+                let (code, unknown) = error_details(&response);
+                assert_eq!(code, 420);
+                assert!(
+                    unknown.windows(2).any(|pair| pair == [0x00, 0x03]),
+                    "CHANGE-REQUEST must be listed: {unknown:?}"
+                );
+                assert!(
+                    unknown.windows(2).any(|pair| pair == [0x00, 0x33]),
+                    "the unknown attribute must be listed too: {unknown:?}"
+                );
+            }
+            other => panic!("expected a 420, got {other:?}"),
+        }
+
+        // TCP ignores CHANGE-REQUEST and answers the normal Binding on the
+        // same connection (RFC 5780 §3.2 filtering tests are UDP-only).
+        match decide(
+            &request,
+            peer,
+            "127.0.0.1:3478".parse().unwrap(),
+            Transport::Tcp,
+            &ServerContext::default(),
+            TEST_SOFTWARE,
+        )
+        .unwrap()
+        {
+            Decision::Respond(response) => {
+                assert_binding_success(&response, TEST_TRANSACTION, peer)
+            }
+            other => panic!("TCP must answer in-band, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn authenticated_change_request_420_on_a_plain_socket_is_signed() {
+        let context = with_auth(long_term_auth(false));
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let nonce = context
+            .auth
+            .as_ref()
+            .unwrap()
+            .issue_nonce(peer.ip(), SystemTime::now());
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let signed = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (
+                    protocol::ATTR_CHANGE_REQUEST,
+                    &protocol::CHANGE_PORT.to_be_bytes(),
+                ),
+            ],
+            &identity,
+        );
+        let response = success_bytes(
+            decide(
+                &signed,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        let (code, unknown) = error_details(&response);
+        assert_eq!(code, 420);
+        assert_eq!(unknown, vec![0x00, 0x03]);
+        assert!(
+            auth::verify_integrity(&response, &identity.keys[0].1, auth::KeyAlgorithm::Md5),
+            "the 420 must be signed with the request's key"
+        );
+    }
+
+    #[test]
+    fn attributes_after_message_integrity_are_ignored_on_the_request_path() {
+        // Unauthenticated: MI + unknown comprehension-required attribute is
+        // ignored after MI (RFC 5389 §15.4) -> normal 200, not 420.
+        let request = request_with_attributes(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_MESSAGE_INTEGRITY, &[0_u8; 20]),
+                (0x0033, b"\xde\xad"),
+            ],
+        );
+        match decide(
+            &request,
+            "198.51.100.9:5000".parse().unwrap(),
+            "127.0.0.1:3478".parse().unwrap(),
+            Transport::Udp,
+            &ServerContext::default(),
+            TEST_SOFTWARE,
+        )
+        .unwrap()
+        {
+            Decision::Respond(response) => assert_binding_success(
+                &response,
+                TEST_TRANSACTION,
+                "198.51.100.9:5000".parse().unwrap(),
+            ),
+            other => panic!("expected a 200, got {other:?}"),
+        }
+
+        // MI + CHANGE-REQUEST on a socket without a plan is ignored too: no
+        // 420 for an attribute written after the MAC.
+        let request = request_with_attributes(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_MESSAGE_INTEGRITY, &[0_u8; 20]),
+                (
+                    protocol::ATTR_CHANGE_REQUEST,
+                    &protocol::CHANGE_PORT.to_be_bytes(),
+                ),
+            ],
+        );
+        match decide(
+            &request,
+            "198.51.100.9:5000".parse().unwrap(),
+            "127.0.0.1:3478".parse().unwrap(),
+            Transport::Udp,
+            &ServerContext::default(),
+            TEST_SOFTWARE,
+        )
+        .unwrap()
+        {
+            Decision::Respond(response) => {
+                assert_eq!(
+                    u16::from_be_bytes([response[0], response[1]]),
+                    protocol::BINDING_SUCCESS_RESPONSE
+                );
+            }
+            other => panic!("expected a 200, got {other:?}"),
+        }
+
+        // MI + PADDING + RESPONSE-PORT after the MAC: the combination check
+        // must not see them (otherwise it would answer 400).
+        let request = request_with_attributes(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_MESSAGE_INTEGRITY, &[0_u8; 20]),
+                (protocol::ATTR_PADDING, &[0_u8; 4]),
+                (protocol::ATTR_RESPONSE_PORT, &23480_u16.to_be_bytes()),
+            ],
+        );
+        match decide(
+            &request,
+            "198.51.100.9:5000".parse().unwrap(),
+            "127.0.0.1:3478".parse().unwrap(),
+            Transport::Udp,
+            &ServerContext::default(),
+            TEST_SOFTWARE,
+        )
+        .unwrap()
+        {
+            Decision::Respond(response) => assert_eq!(
+                u16::from_be_bytes([response[0], response[1]]),
+                protocol::BINDING_SUCCESS_RESPONSE
+            ),
+            other => panic!("expected a 200, got {other:?}"),
+        }
+
+        // With authentication: a valid signed request followed by an unknown
+        // attribute after MESSAGE-INTEGRITY gets 200 and the answer is signed.
+        let context = with_auth(long_term_auth(false));
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let nonce = context
+            .auth
+            .as_ref()
+            .unwrap()
+            .issue_nonce(peer.ip(), SystemTime::now());
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let request = request_with_attributes(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+            ],
+        );
+        let signed = auth::append_integrity(request, &identity.keys[0].1);
+        let signed = append_attribute(signed, 0x0033);
+        let response = success_bytes(
+            decide(
+                &signed,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_binding_success(&response, TEST_TRANSACTION, peer);
+        assert!(
+            auth::verify_integrity(&response, &identity.keys[0].1, auth::KeyAlgorithm::Md5),
+            "the 200 must be signed with the request's key"
+        );
+    }
+
     #[test]
     fn ice_and_auth_attributes_still_get_a_binding_response() {
         // 这些属性一个都不能触发 420：USERNAME / MESSAGE-INTEGRITY 是 RFC 3489 时代
@@ -6230,6 +6779,7 @@ mod tests {
                 admission: None,
                 fingerprint: None,
                 alternate_server: None,
+                alternate_allow_anonymous: false,
                 auth: None,
             };
             match decide(
@@ -6672,6 +7222,7 @@ mod tests {
             admission: Some(limit::Admission::new(policy).expect("policy must build")),
             fingerprint: None,
             alternate_server: None,
+            alternate_allow_anonymous: false,
             auth: None,
         }
     }
@@ -6734,10 +7285,10 @@ mod tests {
     #[test]
     fn reflect_defaults_cover_the_alt_listen_answer() {
         // The acceptance case: with --alt-listen the answer also carries
-        // RESPONSE-ORIGIN + OTHER-ADDRESS (24 bytes). Without SOFTWARE that is
-        // 56 bytes for a 28-byte probe = 2.00x, inside
-        // max(28 x 2.0, 28 + 32) = 60. (With SOFTWARE it would be 76 = 2.71x
-        // and the guard would refuse it — which is why the omission exists.)
+        // MAPPED-ADDRESS (12, RFC 5780 §6.1) + RESPONSE-ORIGIN + OTHER-ADDRESS
+        // (24 bytes). Without SOFTWARE that is 68 bytes for a 28-byte probe,
+        // inside max(28 x 2.0, 28 + 48) = 76. (With SOFTWARE it would be 88 and
+        // the guard would refuse it — which is why the omission exists.)
         let context = alt_listen_context(reflect_policy(
             limit::DEFAULT_REFLECT_MIN_REQUEST,
             limit::DEFAULT_REFLECT_RATIO,
@@ -6750,15 +7301,20 @@ mod tests {
             Transport::Udp,
             &context,
         ));
-        assert_eq!(bytes.len(), 56, "20 header + XOR 12 + the RFC 5780 pair");
+        assert_eq!(
+            bytes.len(),
+            68,
+            "20 header + XOR 12 + MAPPED 12 + the RFC 5780 pair 24"
+        );
         assert_eq!(
             attribute_types(&bytes),
             vec![
                 protocol::ATTR_XOR_MAPPED_ADDRESS,
+                protocol::ATTR_MAPPED_ADDRESS,
                 protocol::ATTR_RESPONSE_ORIGIN,
                 protocol::ATTR_OTHER_ADDRESS
             ],
-            "no SOFTWARE on a small redirect answer"
+            "RFC 5780 §6.1 requires MAPPED-ADDRESS; no SOFTWARE on a small redirect answer"
         );
         assert!(
             limit::Reflect {
@@ -6777,7 +7333,7 @@ mod tests {
         //   guard on + UDP + redirect that can be honoured + < 40 bytes -> no SOFTWARE
         //   guard on + UDP + redirect + >= 40                            -> SOFTWARE
         //   guard on + UDP + plain Binding                               -> SOFTWARE (byte-frozen)
-        //   guard on + UDP + CHANGE-REQUEST without a plan               -> SOFTWARE
+        //   guard on + UDP + CHANGE-REQUEST without a plan               -> 420 (fixed shape)
         //   guard on + TCP + redirect                                    -> SOFTWARE
         //   guard off + anything                                         -> SOFTWARE (26.410.100 bytes)
         let small = minimal_response_port_request(TEST_TRANSACTION, 23480);
@@ -6824,14 +7380,17 @@ mod tests {
             &guarded_ctx
         )));
         // 2. UDP without `--alt-listen`: CHANGE-REQUEST cannot redirect, so the
-        //    request is not guarded and keeps its SOFTWARE.
-        assert!(has_software(guarded(
+        //    response is the RFC 5780 §6 420 — not a redirect answer, and not
+        //    something the guard rejects or strips SOFTWARE from.
+        let response = success_bytes(guarded(
             &change,
             "198.51.100.9:5000",
             "127.0.0.1:3478",
             Transport::Udp,
-            &guarded_ctx
-        )));
+            &guarded_ctx,
+        ));
+        assert_eq!(error_details(&response).0, 420);
+        assert_eq!(admission_of(&guarded_ctx).counters().reflect_rejected, 0);
         // 3. UDP with `--alt-listen`: the same probe *is* guarded, so no SOFTWARE.
         assert!(!has_software(guarded(
             &change,
@@ -6859,8 +7418,9 @@ mod tests {
     fn the_guard_actually_rejects_a_padded_redirect_probe() {
         // The case that proves the ratio rule is not a formality: a 40-byte
         // request made of CHANGE-REQUEST (8) + PADDING 8 (12) with
-        // --alt-listen would get 76 + 12 = 88 bytes (84 with TEST_SOFTWARE),
-        // which is above max(40 x 2.0, 40 + 32) = 80.
+        // --alt-listen would get 20 + XOR 12 + MAPPED 12 + 24 (5780 pair) +
+        // SOFTWARE (16 with TEST_SOFTWARE, 20 in production) + PADDING 12 =
+        // 96/100 bytes, which is above max(40 x 2.0, 40 + 48) = 88.
         let context = alt_listen_context(reflect_policy(
             limit::DEFAULT_REFLECT_MIN_REQUEST,
             limit::DEFAULT_REFLECT_RATIO,
@@ -6905,9 +7465,10 @@ mod tests {
         assert_eq!(admission_of(&context).counters().reflect_rejected, 1);
         assert_eq!(stats.counters(), (0, 0, 1));
 
-        // More padding makes the request pay for the growth: PADDING 16 gives a
-        // 48-byte request, 92-byte answer and max(96, 80) = 96, so it passes —
-        // the rule is "answer no bigger than what you sent", not "no PADDING".
+        // More padding makes the request pay for the growth: PADDING 28 gives a
+        // 60-byte request, a 120-byte production answer (116 with TEST_SOFTWARE)
+        // and max(120, 108) = 120, so it passes — the rule is "answer no bigger
+        // than what you sent", not "no PADDING".
         let padded = request_with_attributes(
             TEST_TRANSACTION,
             &[
@@ -6915,10 +7476,10 @@ mod tests {
                     protocol::ATTR_CHANGE_REQUEST,
                     &protocol::CHANGE_PORT.to_be_bytes(),
                 ),
-                (protocol::ATTR_PADDING, &[0_u8; 16]),
+                (protocol::ATTR_PADDING, &[0_u8; 28]),
             ],
         );
-        assert_eq!(padded.len(), 48);
+        assert_eq!(padded.len(), 60);
         assert!(matches!(
             guarded(
                 &padded,
@@ -7069,12 +7630,15 @@ mod tests {
             Transport::Udp,
             &without_plan,
         ) {
-            Decision::Respond(response) => assert_binding_success(
-                &response,
-                TEST_TRANSACTION,
-                "198.51.100.9:5000".parse().unwrap(),
-            ),
-            other => panic!("CHANGE-REQUEST without a plan must be answered, got {other:?}"),
+            // No plan: the change cannot be honoured, so RFC 5780 §6 makes the
+            // answer a small 420 — not a large redirect, and not something the
+            // size floor should reject.
+            Decision::Respond(response) => {
+                let (code, unknown) = error_details(&response);
+                assert_eq!(code, 420);
+                assert_eq!(unknown, vec![0x00, 0x03]);
+            }
+            other => panic!("CHANGE-REQUEST without a plan must get a 420, got {other:?}"),
         }
         assert_eq!(admission_of(&without_plan).counters().reflect_rejected, 0);
 
@@ -7241,6 +7805,7 @@ mod tests {
             admission: Some(admission.clone()),
             fingerprint: None,
             alternate_server: None,
+            alternate_allow_anonymous: false,
             auth: None,
         });
         let stats = Arc::new(ServerStats::default());
@@ -7315,6 +7880,7 @@ mod tests {
             admission: Some(admission.clone()),
             fingerprint: None,
             alternate_server: None,
+            alternate_allow_anonymous: false,
             auth: None,
         });
         let stats = Arc::new(ServerStats::default());
@@ -7379,6 +7945,7 @@ mod tests {
             ),
             fingerprint: None,
             alternate_server: None,
+            alternate_allow_anonymous: false,
             auth: None,
         });
         let stats = Arc::new(ServerStats::default());
@@ -7460,11 +8027,13 @@ mod tests {
     async fn udp_server_with_protocol(
         fingerprint: Option<FingerprintAction>,
         alternate_server: Option<SocketAddr>,
+        alternate_allow_anonymous: bool,
     ) -> (SocketAddr, Arc<ServerStats>) {
         let socket = Arc::new(udp_socket("127.0.0.1:0".parse().unwrap()).unwrap());
         let address = socket.local_addr().unwrap();
         let context = Arc::new(ServerContext {
             udp: vec![(address, socket.clone())],
+            alternate_allow_anonymous,
             ..protocol_context(fingerprint, alternate_server)
         });
         let stats = Arc::new(ServerStats::default());
@@ -7513,7 +8082,7 @@ mod tests {
     #[tokio::test]
     async fn fingerprint_five_states_over_udp() {
         let (address, stats) =
-            udp_server_with_protocol(Some(FingerprintAction::Answer), None).await;
+            udp_server_with_protocol(Some(FingerprintAction::Answer), None, false).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let transaction_id = [0xa1; 12];
         let valid = request_with_fingerprint(transaction_id, &[]);
@@ -7543,7 +8112,7 @@ mod tests {
         // 4) `--fingerprint-action drop`: the same wrong CRC gets no answer,
         //    but is counted (both as a drop and as a fingerprint rejection).
         let (drop_address, drop_stats) =
-            udp_server_with_protocol(Some(FingerprintAction::Drop), None).await;
+            udp_server_with_protocol(Some(FingerprintAction::Drop), None, false).await;
         client.send_to(&mismatch, drop_address).await.unwrap();
         let mut buffer = [0_u8; 256];
         assert!(
@@ -7557,7 +8126,7 @@ mod tests {
 
         // 5) Default (switch off): a broken FINGERPRINT is ignored and the
         //    response is byte-identical to the one for a bare request.
-        let (plain_address, plain_stats) = udp_server_with_protocol(None, None).await;
+        let (plain_address, plain_stats) = udp_server_with_protocol(None, None, false).await;
         let (response, _) = udp_exchange(&client, plain_address, &mismatch).await;
         assert_binding_success(&response, transaction_id, client.local_addr().unwrap());
         let (bare, _) =
@@ -7590,13 +8159,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn alternate_server_answers_every_binding_with_300() {
+    async fn anonymous_alternate_server_answers_every_binding_with_300() {
         let server: SocketAddr = "192.0.2.9:3478".parse().unwrap();
-        let (address, stats) = udp_server_with_protocol(None, Some(server)).await;
+        let (address, stats) = udp_server_with_protocol(None, Some(server), true).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
         // Plain Binding *and* a redirect probe: the 300 wins over RFC 5780 and
-        // always leaves from the socket that received the request.
+        // always leaves from the socket that received the request. Anonymous
+        // opt-in mode keeps the legacy unsigned pre-auth answer.
         for request in [
             binding_request([0xb1; 12]),
             change_request([0xb2; 12], protocol::CHANGE_PORT),
@@ -7624,6 +8194,13 @@ mod tests {
                 protocol::attributes(message.body)
                     .all(|attribute| attribute.attr_type != ATTR_XOR_MAPPED_ADDRESS)
             );
+            assert!(
+                attribute_types(&response)
+                    .iter()
+                    .all(|attr| *attr != protocol::ATTR_MESSAGE_INTEGRITY
+                        && *attr != protocol::ATTR_MESSAGE_INTEGRITY_SHA256),
+                "anonymous mode is unsigned"
+            );
         }
         assert_eq!(stats.counters(), (2, 2, 0));
     }
@@ -7631,7 +8208,11 @@ mod tests {
     #[test]
     fn alternate_server_keeps_400_for_other_methods_and_takes_the_first_address() {
         let server: SocketAddr = "192.0.2.9:3478".parse().unwrap();
-        let context = protocol_context(None, Some(server));
+        let context = ServerContext {
+            alternate_server: Some(server),
+            alternate_allow_anonymous: true,
+            ..ServerContext::default()
+        };
 
         // Non-Binding methods keep their 400 (a redirect would not be an answer).
         let mut allocate = binding_request([0xb3; 12]);
@@ -7668,12 +8249,322 @@ mod tests {
     }
 
     #[test]
-    fn alternate_server_answer_is_what_the_reflection_guard_estimates() {
-        // The guard must measure the answer it will actually send: with
-        // `--alternate-server` that is the fixed 56-byte 300, not a success
-        // response (which would be 76 bytes with --alt-listen and 52 plain).
+    fn alternate_server_startup_validation_requires_credentials_or_anonymous_opt_in() {
+        let server: SocketAddr = "192.0.2.9:3478".parse().unwrap();
+        // Strict default with credentials: fine.
+        let strict = Args {
+            alternate_server: vec![server],
+            ..Args::default()
+        };
+        assert_eq!(validate_alternate(&strict, true), Ok(()));
+        // Strict default without any credentials: refused at startup.
+        let error = validate_alternate(&strict, false).unwrap_err();
+        assert!(
+            error.contains("--alternate-server needs authentication"),
+            "{error}"
+        );
+        assert!(error.contains("--alternate-allow-anonymous"), "{error}");
+        // Anonymous opt-in only needs --alternate-server.
+        let anonymous = Args {
+            alternate_server: vec![server],
+            alternate_allow_anonymous: true,
+            ..Args::default()
+        };
+        assert_eq!(validate_alternate(&anonymous, false), Ok(()));
+        // The anonymous switch alone is a half-configuration.
+        let alone = Args {
+            alternate_allow_anonymous: true,
+            ..Args::default()
+        };
+        let error = validate_alternate(&alone, true).unwrap_err();
+        assert!(
+            error.contains("--alternate-allow-anonymous needs --alternate-server"),
+            "{error}"
+        );
+        // Without --alternate-server the default path is untouched.
+        assert_eq!(validate_alternate(&Args::default(), false), Ok(()));
+    }
+
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn alternate_server_validation_runs_before_binding() {
+        // Occupy the requested listen address: if `run` tries to bind before
+        // validating `--alternate-server`, the error becomes "failed to bind"
+        // instead of the actionable configuration error.
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = occupied.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(LogBuffer(captured.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let args = Args {
+            listen: vec![address],
+            alternate_server: vec!["192.0.2.9:3478".parse().unwrap()],
+            ..Args::default()
+        };
+        let guard = tracing::subscriber::set_default(subscriber);
+        let code = run(args, Vec::new()).await;
+        drop(guard);
+        assert_eq!(code, ExitCode::FAILURE);
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("invalid alternate-server configuration"),
+            "configuration error must win over bind: {logs}"
+        );
+        assert!(
+            logs.contains("--alternate-server needs authentication"),
+            "{logs}"
+        );
+        assert!(
+            !logs.contains("failed to bind"),
+            "bind must not run before configuration validation: {logs}"
+        );
+    }
+
+    #[test]
+    fn strict_alternate_server_requires_a_valid_credential_and_signs_the_300() {
+        let server: SocketAddr = "192.0.2.9:3478".parse().unwrap();
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
         let context = ServerContext {
-            alternate_server: Some("192.0.2.9:3478".parse().unwrap()),
+            alternate_server: Some(server),
+            ..with_auth(long_term_auth(false))
+        };
+
+        // No credentials: the authentication challenge wins (401), not a 300.
+        let response = success_bytes(
+            decide(
+                &binding_request(TEST_TRANSACTION),
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_eq!(error_attribute_types(&response).0, 401);
+
+        // Valid long-term credential: signed 300, same key the request used,
+        // no mapped address, and still wins over an unknown attribute (420)
+        // and a CHANGE-REQUEST routing attribute.
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let nonce = context
+            .auth
+            .as_ref()
+            .unwrap()
+            .issue_nonce(peer.ip(), SystemTime::now());
+        let signed = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (0x7f01, b"\xde\xad"),
+                (
+                    protocol::ATTR_CHANGE_REQUEST,
+                    &protocol::CHANGE_PORT.to_be_bytes(),
+                ),
+            ],
+            &identity,
+        );
+        let response = success_bytes(
+            decide(
+                &signed,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_eq!(error_attribute_types(&response).0, 300);
+        assert!(auth::verify_integrity(
+            &response,
+            &identity.keys[0].1,
+            auth::KeyAlgorithm::Md5
+        ));
+        let message = protocol::parse(&response).unwrap();
+        let alternate = protocol::attributes(message.body)
+            .find(|attribute| attribute.attr_type == protocol::ATTR_ALTERNATE_SERVER)
+            .expect("ALTERNATE-SERVER");
+        assert_eq!(
+            protocol::decode_address_value(alternate.value),
+            Some(server)
+        );
+        assert!(
+            protocol::attributes(message.body)
+                .all(|attribute| attribute.attr_type != ATTR_XOR_MAPPED_ADDRESS)
+        );
+
+        // Short-term credential: signed 300 with the password key.
+        let short = ServerContext {
+            alternate_server: Some(server),
+            ..with_auth(auth::Auth::short_term(vec![auth::User {
+                username: "user".to_string(),
+                password: "pass".to_string(),
+            }]))
+        };
+        let identity = auth::Identity {
+            username: "user".to_string(),
+            keys: vec![(auth::KeyAlgorithm::Md5, b"pass".to_vec())],
+        };
+        let signed = authenticated_request(
+            TEST_TRANSACTION,
+            &[(protocol::ATTR_USERNAME, b"user")],
+            &identity,
+        );
+        let response = success_bytes(
+            decide(&signed, peer, local, Transport::Udp, &short, TEST_SOFTWARE).unwrap(),
+        );
+        assert_eq!(error_attribute_types(&response).0, 300);
+        assert!(auth::verify_integrity(
+            &response,
+            &identity.keys[0].1,
+            auth::KeyAlgorithm::Md5
+        ));
+
+        // RFC 8489 MESSAGE-INTEGRITY-SHA256: the 300 is signed with the same
+        // algorithm the request used, not downgraded to MD5.
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Sha256);
+        let signed = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+            ],
+            &identity,
+        );
+        let response = success_bytes(
+            decide(
+                &signed,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_eq!(error_attribute_types(&response).0, 300);
+        assert!(auth::verify_integrity(
+            &response,
+            &identity.keys[0].1,
+            auth::KeyAlgorithm::Sha256
+        ));
+        assert!(
+            attribute_types(&response).contains(&protocol::ATTR_MESSAGE_INTEGRITY_SHA256),
+            "the 300 must use the request's integrity attribute"
+        );
+    }
+
+    #[test]
+    fn alternate_server_is_not_sent_across_address_families() {
+        let server: SocketAddr = "192.0.2.9:3478".parse().unwrap();
+        let v6_peer: SocketAddr = "[2001:db8::1]:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+
+        // Anonymous mode: a v6 request gets a normal Binding answer, no 300.
+        let anonymous = ServerContext {
+            alternate_server: Some(server),
+            alternate_allow_anonymous: true,
+            ..ServerContext::default()
+        };
+        let response = success_bytes(
+            decide(
+                &binding_request(TEST_TRANSACTION),
+                v6_peer,
+                local,
+                Transport::Udp,
+                &anonymous,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_binding_success(&response, TEST_TRANSACTION, v6_peer);
+        assert!(
+            attribute_types(&response)
+                .iter()
+                .all(|attr| *attr != protocol::ATTR_ALTERNATE_SERVER)
+        );
+
+        // Strict mode with a valid v6 credential: signed 200, still no 300.
+        let context = ServerContext {
+            alternate_server: Some(server),
+            ..with_auth(long_term_auth(false))
+        };
+        let identity = long_term_identity("user", "pass", auth::KeyAlgorithm::Md5);
+        let nonce = context
+            .auth
+            .as_ref()
+            .unwrap()
+            .issue_nonce(v6_peer.ip(), SystemTime::now());
+        let signed = authenticated_request(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+            ],
+            &identity,
+        );
+        let response = success_bytes(
+            decide(
+                &signed,
+                v6_peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_binding_success(&response, TEST_TRANSACTION, v6_peer);
+        assert!(auth::verify_integrity(
+            &response,
+            &identity.keys[0].1,
+            auth::KeyAlgorithm::Md5
+        ));
+        assert!(
+            attribute_types(&response)
+                .iter()
+                .all(|attr| *attr != protocol::ATTR_ALTERNATE_SERVER)
+        );
+    }
+
+    #[test]
+    fn alternate_server_answer_is_what_the_reflection_guard_estimates() {
+        // Anonymous mode: the guard measures the exact unsigned 56-byte 300.
+        let server: SocketAddr = "192.0.2.9:3478".parse().unwrap();
+        let context = ServerContext {
+            alternate_server: Some(server),
+            alternate_allow_anonymous: true,
             ..guarded_context(reflect_policy(20, limit::DEFAULT_REFLECT_RATIO))
         };
         let request = minimal_response_port_request(TEST_TRANSACTION, 23480);
@@ -7698,6 +8589,36 @@ mod tests {
             other => panic!("a 28-byte probe must still get the 300, got {other:?}"),
         }
         assert_eq!(admission_of(&context).counters().reflect_rejected, 0);
+
+        // Strict mode with authentication: the same credential-less probe would
+        // actually get the 96-byte 401, so the guard's estimate (the upper bound
+        // of signed 300 and challenge) must reject it with a 400.
+        let strict = ServerContext {
+            alternate_server: Some(server),
+            ..with_auth(long_term_auth(false))
+        };
+        let strict = ServerContext {
+            admission: guarded_context(reflect_policy(20, limit::DEFAULT_REFLECT_RATIO)).admission,
+            ..strict
+        };
+        match guarded(
+            &request,
+            "198.51.100.9:5000",
+            "127.0.0.1:3478",
+            Transport::Udp,
+            &strict,
+        ) {
+            Decision::Respond(bytes) => {
+                assert_eq!(
+                    error_details(&bytes).0,
+                    400,
+                    "96 > allowed(28) = 72 -> refuse with a 40-byte 400"
+                );
+                assert_eq!(bytes.len(), 40);
+            }
+            other => panic!("expected a 400 refusal, got {other:?}"),
+        }
+        assert_eq!(admission_of(&strict).counters().reflect_rejected, 1);
     }
 
     #[test]
@@ -9224,11 +10145,32 @@ mod tests {
             "the 420 must be signed with the request's key"
         );
 
-        // 400: PADDING together with RESPONSE-PORT, authenticated.
-        let response = answer(&[
-            (protocol::ATTR_PADDING, b"\x00\x00\x00\x00"),
-            (protocol::ATTR_RESPONSE_PORT, b"\x00\x50"),
-        ]);
+        // 400: RESPONSE-PORT together with PADDING, authenticated. Both
+        // attributes must precede MESSAGE-INTEGRITY to stay effective
+        // (RFC 5389 §15.4 ignores attributes after the MAC), so sign the frame
+        // directly instead of going through the response-oriented `seal`.
+        let request = request_with_attributes(
+            TEST_TRANSACTION,
+            &[
+                (protocol::ATTR_USERNAME, b"user"),
+                (protocol::ATTR_REALM, b"example.org"),
+                (protocol::ATTR_NONCE, nonce.as_bytes()),
+                (protocol::ATTR_RESPONSE_PORT, b"\x00\x50"),
+                (protocol::ATTR_PADDING, b"\x00\x00\x00\x00"),
+            ],
+        );
+        let request = auth::append_integrity(request, &key);
+        let response = success_bytes(
+            decide(
+                &request,
+                peer,
+                local,
+                Transport::Udp,
+                &context,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
         assert_eq!(error_attribute_types(&response).0, 400);
         assert!(
             auth::verify_integrity(&response, &key, auth::KeyAlgorithm::Md5),
@@ -9512,24 +10454,63 @@ mod tests {
     }
 
     #[test]
-    fn redirect_wins_over_authentication() {
-        // Design §5: 300 comes before credentials — a redirect needs none.
-        let context = ServerContext {
-            alternate_server: Some("192.0.2.9:3478".parse().unwrap()),
+    fn alternate_server_wins_over_authentication_only_in_anonymous_mode() {
+        let server: SocketAddr = "192.0.2.9:3478".parse().unwrap();
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        // Strict default: 300 requires a valid credential (RFC 5389 §15.6 /
+        // RFC 8489 §14.8), so an unauthenticated request gets the 401.
+        let strict = ServerContext {
+            alternate_server: Some(server),
             ..with_auth(long_term_auth(false))
         };
         let response = success_bytes(
             decide(
                 &binding_request(TEST_TRANSACTION),
-                "198.51.100.9:5000".parse().unwrap(),
-                "127.0.0.1:3478".parse().unwrap(),
+                peer,
+                local,
                 Transport::Udp,
-                &context,
+                &strict,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_eq!(error_attribute_types(&response).0, 401);
+
+        // Explicit `--alternate-allow-anonymous` keeps the legacy pre-auth,
+        // unsigned 300 (a documented RFC deviation).
+        let anonymous = ServerContext {
+            alternate_server: Some(server),
+            alternate_allow_anonymous: true,
+            ..with_auth(long_term_auth(false))
+        };
+        let response = success_bytes(
+            decide(
+                &binding_request(TEST_TRANSACTION),
+                peer,
+                local,
+                Transport::Udp,
+                &anonymous,
                 TEST_SOFTWARE,
             )
             .unwrap(),
         );
         assert_eq!(error_attribute_types(&response).0, 300);
+        let message = protocol::parse(&response).unwrap();
+        assert!(
+            attribute_types(&response)
+                .iter()
+                .all(|attr| *attr != protocol::ATTR_MESSAGE_INTEGRITY
+                    && *attr != protocol::ATTR_MESSAGE_INTEGRITY_SHA256),
+            "anonymous 300 is unsigned"
+        );
+        let alternate = protocol::attributes(message.body)
+            .find(|attribute| attribute.attr_type == protocol::ATTR_ALTERNATE_SERVER)
+            .expect("ALTERNATE-SERVER");
+        assert_eq!(
+            protocol::decode_address_value(alternate.value),
+            Some(server)
+        );
     }
 
     #[test]
@@ -9842,6 +10823,7 @@ mod tests {
                 admission: None,
                 fingerprint: None,
                 alternate_server: None,
+                alternate_allow_anonymous: false,
                 auth: None,
             })
         };
@@ -9901,6 +10883,7 @@ mod tests {
         tokio::task::yield_now().await;
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_address = client.local_addr().unwrap();
         let exchange = |request: Vec<u8>, target: SocketAddr| {
             let client = &client;
             async move {
@@ -9922,6 +10905,15 @@ mod tests {
             assert_eq!(from, expected_from);
             let message = protocol::parse(response).expect("response parses");
             assert_eq!(response_addresses(&message), (Some(origin), Some(other)));
+            // RFC 5780 §6.1: the federated UDP answer must also carry the
+            // legacy MAPPED-ADDRESS next to XOR-MAPPED-ADDRESS.
+            let mapped = protocol::attributes(message.body)
+                .find(|attribute| attribute.attr_type == protocol::ATTR_MAPPED_ADDRESS)
+                .expect("MAPPED-ADDRESS in a federated RFC 5780 answer");
+            assert_eq!(
+                protocol::decode_address_value(mapped.value),
+                Some(client_address)
+            );
         };
 
         for (sequence, flags, expected_from, origin, other) in [
@@ -9951,6 +10943,38 @@ mod tests {
         let (response, from) =
             exchange(change_request([0x42; 12], protocol::CHANGE_IP), b_alt).await;
         assert_response(&response, from, a_alt, a_alt, b_primary);
+
+        // Federation RFC 5780 is UDP-only: a TCP Binding on a federated member
+        // answers a plain RFC 5389 Binding — no MAPPED-ADDRESS, RESPONSE-ORIGIN
+        // or OTHER-ADDRESS (even though `--tcp` is on the shared sockets).
+        assert!(context_a.is_federated());
+        let tcp_response = success_bytes(
+            decide(
+                &binding_request([0x43; 12]),
+                client_address,
+                a_primary,
+                Transport::Tcp,
+                &context_a,
+                TEST_SOFTWARE,
+            )
+            .unwrap(),
+        );
+        assert_binding_success(&tcp_response, [0x43; 12], client_address);
+        let tcp_message = protocol::parse(&tcp_response).unwrap();
+        let tcp_types: Vec<u16> = protocol::attributes(tcp_message.body)
+            .map(|attribute| attribute.attr_type)
+            .collect();
+        assert!(tcp_types.contains(&protocol::ATTR_XOR_MAPPED_ADDRESS));
+        for absent in [
+            protocol::ATTR_MAPPED_ADDRESS,
+            protocol::ATTR_RESPONSE_ORIGIN,
+            protocol::ATTR_OTHER_ADDRESS,
+        ] {
+            assert!(
+                !tcp_types.contains(&absent),
+                "federated TCP Binding must not carry 0x{absent:04x}: {tcp_types:?}"
+            );
+        }
 
         // The alt socket is STUN-Binding-only: a TURN method falls through to
         // the STUN path (400), never into TURN/cluster handling.

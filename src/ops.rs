@@ -1090,6 +1090,7 @@ const ENV_FLAGS: &[(&str, EnvKind)] = &[
     ("check_fingerprint", EnvKind::Switch),
     ("fingerprint_action", EnvKind::Value),
     ("alternate_server", EnvKind::List),
+    ("alternate_allow_anonymous", EnvKind::Switch),
     ("verbose", EnvKind::Switch),
     ("rate_limit", EnvKind::Value),
     ("rate_burst", EnvKind::Value),
@@ -1261,6 +1262,7 @@ fn overlay(args: &mut Args, from_env: &mut Args, matches: &ArgMatches) {
         check_fingerprint,
         fingerprint_action,
         alternate_server,
+        alternate_allow_anonymous,
         verbose,
         rate_limit,
         rate_burst,
@@ -1524,6 +1526,26 @@ mod tests {
             let (args, _) = with_env(&[], &[("RSTUN_TCP", raw)]);
             assert!(!args.tcp, "RSTUN_TCP={raw}");
         }
+    }
+
+    #[test]
+    fn alternate_allow_anonymous_is_mapped_from_the_environment() {
+        let (args, applied) = with_env(
+            &["--alternate-server", "192.0.2.9:3478"],
+            &[("RSTUN_ALTERNATE_ALLOW_ANONYMOUS", "1")],
+        );
+        assert_eq!(
+            applied.expect("env must parse"),
+            vec!["RSTUN_ALTERNATE_ALLOW_ANONYMOUS"]
+        );
+        assert!(args.alternate_allow_anonymous);
+        // The CLI flag wins over the environment variable.
+        let (args, applied) = with_env(
+            &["--alternate-allow-anonymous"],
+            &[("RSTUN_ALTERNATE_ALLOW_ANONYMOUS", "0")],
+        );
+        assert!(applied.expect("env must parse").is_empty());
+        assert!(args.alternate_allow_anonymous);
     }
 
     #[test]

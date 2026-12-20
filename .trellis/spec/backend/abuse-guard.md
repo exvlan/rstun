@@ -13,11 +13,12 @@
 
 | 项 | 契约 |
 | --- | --- |
-| `REFLECT_ALLOWANCE` | `32`（`XOR-MAPPED 12 + ORIGIN 12 + OTHER 12 - 头 20` 的固定开销，`SOFTWARE` 不计入）|
-| 允许值 | `allowed = max(len_request × ratio, len_request + 32)`；默认 `ratio = 2.0` |
+| `REFLECT_ALLOWANCE` | `48`（`XOR-MAPPED 12 + MAPPED 12 + ORIGIN 12 + OTHER 12` 的固定属性，`SOFTWARE` 不计入）|
+| 允许值 | `allowed = max(len_request × ratio, len_request + 48)`；默认 `ratio = 2.0` |
 | 最小请求 | `--reflect-min-request` 默认 `20`（STUN 帧最小长度；40 会误杀 28 字节真实探针）|
-| 管辖谓词 | `redirect_is_guarded(transport, message, context)`：**UDP** 且（有 `RESPONSE-PORT` 或（有 `CHANGE-REQUEST` 且 RFC 5780 已启用：`context.is_rfc5780_enabled()` = 本地 `--alt-listen` plan **或**启动校验通过的集群 `--alt-peer` 联邦 plan））|
-| 省略 SOFTWARE | 仅当 `redirect_is_guarded` 且 `len_request < 40`；普通 Binding、TCP、未启用 RFC 5780 的 UDP 一律保留。集群联邦仅 UDP 参与 RFC 5780（联邦成员的 TCP Binding 不返回 5780 属性）|
+| 管辖谓词 | `redirect_is_guarded(transport, message, local, context)`：**UDP** 且（有 `RESPONSE-PORT` 或（有 `CHANGE-REQUEST` 且 `context.changed_socket(local, request).is_some()`：该 socket 属于本地 `--alt-listen` plan 或启动校验通过的联邦 plan；无 plan/非 plan socket 的 CHANGE-REQUEST 走 420，不在防护域））|
+| 省略 SOFTWARE | 仅当 `redirect_is_guarded` 且 `len_request < 40`；普通 Binding、TCP、非 plan CHANGE-REQUEST（回 420）一律保留。集群联邦仅 UDP 参与 RFC 5780（联邦成员的 TCP Binding 不返回 5780 属性）|
+| 300 估算 | 严格模式 `max(300 + integrity_overhead(message), challenge_len())`；匿名 opt-in 模式未签名 300 实际长度；目标与源不同址族时按普通成功/挑战估算 |
 | 在途上限 | `--max-inflight` 默认**不限**；设置时 UDP 每 datagram `try_acquire` + spawn，未设置走串行（零额外 spawn）|
 | 判定顺序 | 名单（deny 优先）→ 在途 → 速率桶 |
 | 指标/统计 | `rate_limited_ip/port/global`、`inflight_dropped`、`denied`、`reflect_rejected`、`allowlisted` |
@@ -26,15 +27,16 @@
 
 | 场景 | 请求 | 响应 | 放大 | 备注 |
 | --- | --- | --- | --- | --- |
-| alt-listen，28B 探针 | 28 | **56** | **2.00×** | 省略 SOFTWARE（固有下限）|
+| alt-listen，28B 探针 | 28 | **68** | **2.43×** | 省略 SOFTWARE（XOR + MAPPED + 5780 对）|
 | 无 alt-listen，28B 探针 | 28 | **32** | 1.14× | 省略 SOFTWARE |
-| alt-listen，40B 探针 | 40 | **76** | 1.90× | 含 SOFTWARE，allowed 80 |
+| alt-listen，40B 探针 | 40 | **88** | 2.20× | 含 SOFTWARE，allowed `max(80, 88)=88` |
 | 无 alt-listen，20B 普通 Binding | 20 | 52 | 2.60× | **不受防护管辖**（无重定向属性）|
-| alt-listen，20B 普通 Binding | 20 | 76 | **3.80×** | 同上；已知无属性放大面，靠每 IP 限速兜底 |
+| alt-listen，20B 普通 Binding | 20 | 88 | **4.40×** | 同上；含 MAPPED-ADDRESS，已知无属性放大面，靠每 IP 限速兜底 |
 | 24B 未知 comprehension-required | 24 | 56 | 2.33× | `420`，既有行为，不受防护管辖 |
+| 无 plan/非 plan 的 28B `CHANGE-REQUEST` | 28 | 56 | 2.00× | 固定 `420` + UNKNOWN-ATTRIBUTES(0x0003)，不受防护管辖 |
 
-> **不可兼得**：RFC 5780 与「放大 ≤1×」数学冲突。带 alt-listen 的固有下限就是 2.0×；
-> 靠「省略可选 SOFTWARE」压到这里，禁止为了让数字好看而删除 `XOR-MAPPED`/`ORIGIN`/`OTHER`。
+> **不可兼得**：RFC 5780 与「放大 ≤1×」数学冲突。带 alt-listen 的固有下限已含 MAPPED-ADDRESS；
+> 靠「省略可选 SOFTWARE」压到这里，禁止为了让数字好看而删除 `XOR-MAPPED`/`MAPPED`/`ORIGIN`/`OTHER`。
 
 ## 4. Validation & Error Matrix
 
@@ -49,19 +51,20 @@
 
 ## 5. Good / Base / Bad
 
-- **Good**：`answer_software`（实发）与 `reflect_guard`（预估）调用**同一个** `redirect_is_guarded`；
-  省略域 == 防护域。
+- **Good**：`answer_software`（实发）与 `reflect_guard`（预估）调用**同一个** `redirect_is_guarded`，
+  且 `mapped_address` 条件共用 `has_mapped_address`；省略域 == 防护域。
 - **Base**：只在一处判断「是否省略 SOFTWARE」，另一处按最大值估算。
 - **Bad**：预估按「省略」算、实发按「不省略」写（或反之）⇒ 每个 ratio 边界都能被 1 字节绕过。
 
 ## 6. Tests Required（断言点）
 
-1. 四个算术行（28/40 × alt/no-alt）的响应字节数与 SOFTWARE 有无。
-2. `allowed` 边界：`allowed(28)=60`、`allowed(32)=64`、`allowed(33)=66`、`allowed(1000)=2000`（余量项与比例项各一例）。
-3. 「确实会拒」：40B `CHANGE-REQUEST+PADDING8` → 目标口 0 包、`reflect_rejected=1`；48B（PADDING16）→ 96 = allowed 压线放行。
+1. 算术表的响应字节数与 SOFTWARE 有无（68/32/88/52/88/56/56）。
+2. `allowed` 边界：`allowed(28)=76`、`allowed(40)=88`、`allowed(48)=96`、`allowed(49)=98`、`allowed(1000)=2000`。
+3. 「确实会拒」：40B `CHANGE-REQUEST+PADDING8` → 目标口 0 包、`reflect_rejected=1`；60B（PADDING28）→ 120 = allowed 压线放行。
 4. 默认关闭：`plain_response_bytes_are_frozen`（48B 十六进制）+ 与旧二进制 33 请求 × 3 配置逐字节一致。
 5. `--max-inflight 1` + 300 包 → 应答显著少于 300 且 `inflight_dropped > 0`。
 6. 脚本反向验证：把 `allowed_response_len()` 改成恒 1 → 脚本必须 FAIL 且 exit 1；`--only <未知>` → exit 2。
+7. 300 估算：严格模式 signed 300 与 401 challenge 上界；匿名 opt-in 按未签名 300；同址族不匹配按普通成功估算。
 
 ## 7. Wrong vs Correct
 

@@ -777,7 +777,13 @@ def probe_fingerprint_drop(args) -> None:
 
 
 def probe_alternate(args) -> None:
-    """`--alternate-server`：Binding 回 300 + ALTERNATE-SERVER（RFC 5389 §15.11）。"""
+    """legacy 匿名 `--alternate-server --alternate-allow-anonymous`：同址族 Binding 回
+    未签名 300 + ALTERNATE-SERVER。
+
+    这是显式 opt-in、已登记为与 RFC 5389 §15.6 / RFC 8489 §14.8 MUST 冲突的旧偏离
+    （兼容无法提供凭据的重定向客户端）；默认严格模式（需鉴权、按请求所用 MI/MI-SHA256
+    签名、同址族筛选）由 cargo 单测覆盖，不在本 legacy 探针里。
+    """
     require(args.alternate is not None, "alternate 需要 --alternate")
     client = client_for(args.server_addr)
     transaction_id = os.urandom(12)
@@ -799,6 +805,11 @@ def probe_alternate(args) -> None:
     check(
         ATTR_XOR_MAPPED_ADDRESS not in message["types"],
         "300 不带 XOR-MAPPED-ADDRESS（它是指令，不是映射答案）",
+    )
+    check(
+        ATTR_MESSAGE_INTEGRITY not in message["types"]
+        and ATTR_MESSAGE_INTEGRITY_SHA256 not in message["types"],
+        "legacy 匿名 300 不带完整性属性（--alternate-allow-anonymous 的已登记偏离）",
     )
     check(
         (source[0], source[1]) == (args.server_addr[0], args.server_addr[1]),

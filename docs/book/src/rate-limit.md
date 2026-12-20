@@ -27,7 +27,7 @@
 | `--global-rate REQ/S` | 关（突发 2 × rate） | 全局限速（与源无关） |
 | `--max-inflight N` | 关（文档值 4096） | 在途上限：UDP 一个 datagram 一个槽位（应答后释放），TCP 一条连接一个槽位（关闭前一直占着）；满时 UDP 静默丢、TCP 拒绝连接 |
 | `--reflect-min-request BYTES` | 关（开启后 **20** = STUN 头长） | 含 `RESPONSE-PORT`/`CHANGE-REQUEST` 的请求小于此值才拒绝。20 只挡「不成帧」的输入：能携带该属性的最小请求是 28 字节，调高会先于比例规则挡掉真实探针 |
-| `--reflect-ratio RATIO` | 关（开启后 **2.0**，另加固定 32 字节余量） | 响应上限 = `max(请求 × RATIO, 请求 + 32)`；小请求的应答还会省略可选的 `SOFTWARE`。见下文「反射防护」的实测表 |
+| `--reflect-ratio RATIO` | 关（开启后 **2.0**，另加固定 48 字节余量） | 响应上限 = `max(请求 × RATIO, 请求 + 48)`；小请求的应答还会省略可选的 `SOFTWARE`。见下文「反射防护」的实测表 |
 | `--allow CIDR` | 空（可重复） | 命中者**跳过**每源 IP / 每源端口桶**与反射防护**（NAT 出口、可信探测网段） |
 | `--deny CIDR` | 空（可重复） | 命中者直接拒绝；与 `--allow` 同前缀长度时 **deny 赢** |
 
@@ -47,10 +47,10 @@ recv → 名单（deny 优先 → 直接拒；allow 命中 → 跳过每源桶�
      → 在途上限（Semaphore，满则丢）
      → 全局限速 → 每源 IP → 每源 IP+端口
      → FINGERPRINT 校验（--check-fingerprint：结构错误 400，不匹配 400 或丢弃）
-     → 反射防护（仅 UDP；带 RESPONSE-PORT，或带 CHANGE-REQUEST 且启用了 RFC 5780：
-       --alt-listen 或集群 --alt-peer 联邦）
+     → 反射防护（仅 UDP；带 RESPONSE-PORT，或带 CHANGE-REQUEST 且落在 RFC 5780 plan socket：
+       `--alt-listen` 或集群 `--alt-peer` 联邦）
        └ PADDING + RESPONSE-PORT 的 §6 400 也走这条「拒绝不许放大」的路径
-     → decide()（300 / 420 / 400 / 200）→ 发送（send_to 失败按映射回 500）
+     → decide()（匿名 opt-in 300 / 鉴权 / 严格 300 / 420 / 400 / 200）→ 发送（send_to 失败按映射回 500）
 ```
 
 顺序与代码一致（`Admission::admit` = 名单 → 在途 → 速率）：运维的 `--deny` 不该被报成
@@ -77,32 +77,32 @@ recv → 名单（deny 优先 → 直接拒；allow 命中 → 跳过每源桶�
    这是「是不是一个 STUN 帧」的门槛，**不是**「探针够不够大」的门槛：能携带
    `RESPONSE-PORT` 的最小请求是 28 字节，若把门槛取成 40，就会先于比例规则把 coturn
    `stunclient` 的全部 RFC 5780 探测挡掉（实测：3 个响应变成 0 个）。
-2. 用**真实编码器**估算的响应长度 > `max(请求 × --reflect-ratio, 请求 + 32)`
+2. 用**真实编码器**估算的响应长度 > `max(请求 × --reflect-ratio, 请求 + 48)`
    （默认 ratio **2.0**）→ 拒绝。
 
-**32 字节余量的来历**：每个重定向响应必带 `XOR-MAPPED-ADDRESS`（12 字节），
-启用 RFC 5780（`--alt-listen` 或集群 `--alt-peer` 联邦）还要 `RESPONSE-ORIGIN` + `OTHER-ADDRESS`
-（24 字节）——正好 32。
+**48 字节余量的来历**：每个重定向响应必带 `XOR-MAPPED-ADDRESS`（12 字节），
+启用 RFC 5780（`--alt-listen` 或集群 `--alt-peer` 联邦）还要 `MAPPED-ADDRESS`（12 字节，§6.1 强制）
++ `RESPONSE-ORIGIN` + `OTHER-ADDRESS`（24 字节）——正好 48。
 `SOFTWARE`（20 字节）是**可选**属性（RFC 5389 §15.5.1），防护开启时**小请求的成功响应会省略它**，
 所以它不该进余量。省略后响应就只剩「固有属性」，放大被压到协议下限：
 
-| 场景 | 请求 | 响应 | 放大 | `allowed = max(len×2, len+32)` | SOFTWARE |
+| 场景 | 请求 | 响应 | 放大 | `allowed = max(len×2, len+48)` | SOFTWARE |
 | --- | --- | --- | --- | --- | --- |
-| RFC 5780（`--alt-listen` / 集群联邦），28 字节 `RESPONSE-PORT` 探针 | 28 | **56** | 2.00× | 60 ✓ | 无 |
-| 未启用 RFC 5780（或落在非联邦 socket），28 字节探针 | 28 | **32** | 1.14× | 60 ✓ | 无 |
-| RFC 5780（`--alt-listen` / 集群联邦），40 字节探针 | 40 | **76** | 1.90× | 80 ✓ | 有 |
+| RFC 5780（`--alt-listen` / 集群联邦），28 字节 `RESPONSE-PORT` 探针 | 28 | **68** | 2.43× | 76 ✓ | 无 |
+| 未启用 RFC 5780（或落在非联邦 socket），28 字节探针 | 28 | **32** | 1.14× | 76 ✓ | 无 |
+| RFC 5780（`--alt-listen` / 集群联邦），40 字节探针 | 40 | **88** | 2.20× | 88 ✓ | 有 |
 | 未启用 RFC 5780（或落在非联邦 socket），20 字节普通 Binding | 20 | 52 | 2.60× | 不走本防护（无重定向属性） | 有 |
 
 （以上为生产二进制实测字节数；`script/lab/rstun-abuse.sh` 的 `reflect` 组逐条断言这些值。）
 
 这套规则的意义在于**它真的能拒**。例如 `--alt-listen` 下一个 40 字节的
-「`CHANGE-REQUEST` + `PADDING 8`」请求本来会得到 `76 + 12 = 88` 字节，超过
-`max(80, 72) = 80`，于是被拒（回 40 字节的 400，且重定向目标地址一个包都收不到）。
-而同一探针把 `PADDING` 加到 16（请求 48 字节）后响应 92 ≤ `max(96, 80)`，又会被放行 ——
+「`CHANGE-REQUEST` + `PADDING 8`」请求本来会得到 `20 + XOR 12 + MAPPED 12 + 24 + SOFTWARE 20 + 12 = 100` 字节，超过
+`max(80, 88) = 88`，于是被拒（回 40 字节的 400，且重定向目标地址一个包都收不到）。
+而同一探针把 `PADDING` 加到 28（请求 60 字节）后响应 120 ≤ `max(120, 108)`，又会被放行 ——
 规则是「**答复不许比你发来的大**」，不是「禁止 PADDING」。
 
 拒绝时优先回 `400 Bad Request`（**40 字节** = 20 头 + 20 的 `ERROR-CODE`）；如果这 40 字节
-超过**严格**的 `请求 × ratio`（注意：**不含**上面那 32 字节余量，因为 400 不带那些固定属性），
+超过**严格**的 `请求 × ratio`（注意：**不含**上面那 48 字节余量，因为 400 不带那些固定属性），
 就改为**静默丢弃**。于是「拒绝本身」永远不会放大。`PADDING` + `RESPONSE-PORT` 的 §6 400
 也走同一条路径（同样计数、同样受这条规则约束）。
 
@@ -112,11 +112,12 @@ recv → 名单（deny 优先 → 直接拒；allow 命中 → 跳过每源桶�
   与 26.410.100 逐字节一致（`plain_response_bytes_are_frozen` /
   `enabled_guard_leaves_plain_answers_byte_identical` 锁住）。
 - 省略 `SOFTWARE` 的**域与防护的域完全相同**（`redirect_is_guarded`）：只有 **UDP**、且该请求
-  **确实能重定向**（`RESPONSE-PORT` 总是；`CHANGE-REQUEST` 仅在启用 RFC 5780——`--alt-listen`
+  **确实能重定向**（`RESPONSE-PORT` 总是；`CHANGE-REQUEST` 仅在落在 RFC 5780 plan socket——`--alt-listen`
   或集群 `--alt-peer` 联邦——时）且**小于 40 字节**时才省略。所以 TCP 上的探针、未启用 RFC 5780
-  时的 `CHANGE-REQUEST`、普通 Binding、≥ 40 字节的探针（如 PADDING 探针）都照旧带 `SOFTWARE`
-  （实测：TCP + 28B `RESPONSE-PORT` → 76 字节含 `SOFTWARE`；UDP 无 alt + 28B `CHANGE-REQUEST`
-  → 52 字节含 `SOFTWARE`）。
+  时的 `CHANGE-REQUEST`（此时回 420 固定形状）、普通 Binding、≥ 40 字节的探针（如 PADDING 探针）
+  都照旧带 `SOFTWARE`（实测：无 `--alt-listen` 的 TCP + 28B `RESPONSE-PORT` → 52 字节含
+  `SOFTWARE`；`--alt-listen --tcp` 的同一探针含 `MAPPED-ADDRESS` + RFC 5780 对 → 88 字节；
+  UDP 无 alt + 28B `CHANGE-REQUEST` → 56 字节的 `420`）。
 
 边界与已知项：
 
@@ -124,16 +125,20 @@ recv → 名单（deny 优先 → 直接拒；allow 命中 → 跳过每源桶�
   在途上限约束，除非连每源桶也被 `--allow` 跳过。
 - **放大比只约束带 `RESPONSE-PORT` / `CHANGE-REQUEST` 的请求**。其它响应不在本防护范围，
   而且这条面**确实还能放大**（26.410.100 就如此，`plain_response_bytes_are_frozen` 冻结）：
-  20 字节普通 Binding 在 `--alt-listen` 下得到 **76 字节 = 3.80×**（无 alt-listen 52 字节 = 2.60×）；
+  20 字节普通 Binding 在 `--alt-listen` 下得到 **88 字节 = 4.40×**（无 alt-listen 52 字节 = 2.60×）；
   24 字节未知属性得到 `420` **56 字节 = 2.33×**（28 字节请求则是 2.00×）。
   这正是每源 IP 令牌桶存在的理由：无属性放大面靠限速兜底，不靠本条防护。
-- **`--alternate-server` 的 300 也在这条规则之外**：20 字节普通 Binding → **56 字节（2.80×）**，
-  与 `420`（2.33×）/ 普通 Binding（3.80×）同属「无重定向属性的应答」。带 `RESPONSE-PORT` /
-  `CHANGE-REQUEST` 的请求仍受本防护管辖，且估算的是**实发的 300**（56 字节），不是成功响应。
+- **`--alternate-server` 的 300 也在这条规则之外**（普通 Binding 无重定向属性，不走比例规则）：
+  默认严格模式下 20 字节无凭据 Binding → **96 字节 401（4.80×）**，通过鉴权 → **80 字节（MI）/
+  92 字节（MI-SHA256）的签名 300**；匿名 opt-in 模式 → **56 字节（2.80×）**。它们与 `420`（2.33×）/
+  普通 Binding（3.80× / alt-listen 4.40×）同属「无重定向属性的应答」。带 `RESPONSE-PORT` / `CHANGE-REQUEST` 的请求
+  仍受本防护管辖：严格模式估算取「签名后的 300」与「401 挑战」的较大者，匿名 opt-in 模式按实发
+  未签名 300。
 - **`500 Server Error` 固定 40 字节**（`ERROR-CODE` 只有一句固定文案），且只在原本「回不了包」的
   路径出现；请求 < 20 字节根本不会被解析，所以它不构成新的放大面。
 - 未启用 RFC 5780（既无 `--alt-listen` 也非集群 `--alt-peer` 联邦）时 `CHANGE-REQUEST` 无法换源
-  （我们没有第二个地址/代发成员），因此**不触发**本防护；否则 28 字节的普通探针会被白拒。
+  （我们没有第二个地址/代发成员），也不再被本防护管辖：UDP 上按 RFC 5780 §6 回固定 56 字节的
+  `420`（非 plan socket 同理），否则 28 字节的普通探针会被白拒。
 - **兼容 coturn**：`turnutils_stunclient` 打 `--alt-listen` 且开启防护（不调参）时，
   3 个 RFC 5780 响应齐全、`exit 0`（`script/lab/rstun-abuse.sh` 的 `reflect` / `reflect-reject`
   组与判决实验都验这条）。

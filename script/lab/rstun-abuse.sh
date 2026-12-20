@@ -276,13 +276,13 @@ def mode_flood(server, source, count, minimum, maximum):
 
 
 def allowed_response_len(request_len, ratio):
-    """与服务端同一条规则：max(len x ratio, len + 32)。
+    """与服务端同一条规则：max(len x ratio, len + 48)。
 
-    32 = 每个重定向响应都要带的固定属性（XOR-MAPPED-ADDRESS 12，以及
-    --alt-listen 下的 RESPONSE-ORIGIN + OTHER-ADDRESS 24）；SOFTWARE 是可选属性，
-    小请求会被省略，所以不计入余量。
+    48 = 每个重定向响应都要带的固定属性（XOR-MAPPED-ADDRESS 12，RFC 5780 下
+    MAPPED-ADDRESS 12 + RESPONSE-ORIGIN 12 + OTHER-ADDRESS 12）；SOFTWARE 是可选
+    属性，小请求会被省略，所以不计入余量。
     """
-    return max(request_len * ratio, request_len + 32)
+    return max(request_len * ratio, request_len + 48)
 
 
 def attribute_types(data):
@@ -322,7 +322,7 @@ def mode_reflect(server, source, size, expect, ratio, software):
     """RESPONSE-PORT 反射：请求很小，响应去找「源 IP + 指定端口」。
 
     expect=success → 应当被放行：必须在**目标口**拿到 Binding Success，真实字节数
-                     落在 `max(len x ratio, len + 32)` 之内，且 SOFTWARE 的有无与
+                     落在 `max(len x ratio, len + 48)` 之内，且 SOFTWARE 的有无与
                      `software`（yes/no）一致 —— 断言，不是打印；
     expect=none    → 应当被拒绝：两个口都拿不到 Binding Success，且目标口**0 个包**
                      （拒绝不能变成「把 400 发到受害者口上」）。
@@ -390,8 +390,8 @@ def mode_reject(server, source, alt, ratio):
     """确实会被拒的用例：`CHANGE-REQUEST` + `PADDING`，让响应超过允许值。
 
     40 字节请求（`CHANGE-REQUEST` 8 + `PADDING 8` 12 + 头 20）在 --alt-listen 下
-    本来会得到 `20 + 12 + SOFTWARE 20 + 12 + 12 + PADDING 12 = 88` 字节，而
-    `max(40 x 2, 40 + 32) = 80`，所以必须被拒。
+    本来会得到 `20 + XOR 12 + MAPPED 12 + 24 + SOFTWARE 20 + PADDING 12 = 100` 字节，
+    而 `max(40 x 2, 40 + 48) = 88`，所以必须被拒。
 
     expect: 拒绝报文（400）只能来自入口地址、长度 <= allowed；重定向目标地址
     （alt）**0 个包**；不能出现 Binding Success。
@@ -603,7 +603,7 @@ case_global() {
 
 # D：反射防护的默认值（min 20 / ratio 2.0）——
 #   * 无 alt-listen：28 字节探针 -> 32 字节（1.14x，**无 SOFTWARE**）
-#   * 有 alt-listen：28 字节探针 -> 56 字节（2.00x，仍**无 SOFTWARE**）
+#   * 有 alt-listen：28 字节探针 -> 68 字节（2.43x，仍**无 SOFTWARE**，含 MAPPED-ADDRESS）
 #   * 普通 20 字节 Binding 保持 SOFTWARE（不误伤、字节不变）
 # 只给 `--reflect-ratio`，min 用默认值（20），所以这组同时锁住「默认 min 不会退回到 40」。
 case_reflect() {
@@ -627,9 +627,9 @@ case_reflect() {
     stop_server
     return
   fi
-  # 56 字节 = 20 头 + XOR 12 + RESPONSE-ORIGIN 12 + OTHER-ADDRESS 12（无 SOFTWARE）。
+  # 68 字节 = 20 头 + XOR 12 + MAPPED 12 + RESPONSE-ORIGIN 12 + OTHER-ADDRESS 12（无 SOFTWARE）。
   check "$alt_name" reflect "$addr" 127.0.0.1 28 success 2 no
-  # 40 字节的合法探针 >= 门槛：仍带 SOFTWARE（76 字节，1.90x）。
+  # 40 字节的合法探针 >= 门槛：仍带 SOFTWARE（88 字节，2.20x）。
   check "$alt_name" reflect "$addr" 127.0.0.1 40 success 2 yes
   stop_server
   assert_counter "$alt_name" reflect_rejected 0
@@ -653,7 +653,7 @@ case_reflect_strict() {
 }
 
 # E2：防护必须真的能拒 —— `CHANGE-REQUEST` + `PADDING 8`（40 字节）在
-# --alt-listen 下本来会得到 88 字节（76 + 12），超过 max(80, 72) = 80，必须被拒：
+# --alt-listen 下本来会得到 100 字节，超过 max(80, 88) = 88，必须被拒：
 # 只能收到入口地址发来的 400（<= allowed），重定向目标地址 0 个包。
 case_reflect_reject() {
   local name="32-reflect-reject" addr alt_addr

@@ -10,13 +10,13 @@
 ## 0. 结论（先说）
 
 1. **四方对手全绿**：coturn/`turnutils_stunclient`、pion/stun v3.1.7、webrtc-rs `stun` 0.17.3、
-   `stun-types` 2.0.5，加自研探针的鉴权全流程 —— 共 **42 项子用例 / 203 条断言**
+   `stun-types` 2.0.5，加自研探针的鉴权全流程 —— 共 **42 项子用例 / 204 条断言**
    （19 probe + 7 pion + 8 webrtc + 5 coturn + 1 stun-types + 1 rfc5769 + 1 auth；
-   断言数 = 各日志 `ok:` 行合计：probe 113【含 `auth` 项 15 条】+ pion 40 + webrtc 44 + coturn 6）。
+   断言数 = 各日志 `ok:` 行合计：probe 114【含 `auth` 项 15 条】+ pion 40 + webrtc 44 + coturn 6）。
    本轮 probe 新增 `fingerprint` / `fingerprint-drop` / `alternate` 三项，见 §13；
    `auth` 项（长期凭据 401 → MESSAGE-INTEGRITY → 200，独立实现算 key/MAC）见 §14。
    口径说明：冷复核给的「224」是**旧**口径（把解码里的结构性前置条件也当成 `ok:` 断言）；
-   按 B2 把这类前置条件改成只在失败时输出后，可复核的 `ok:` 行是 203
+   按 B2 把这类前置条件改成只在失败时输出后，可复核的 `ok:` 行是 204
    （`grep -a -h '^ok:' $RSTUN_INTEROP_DIR/logs/*.log | wc -l`）。
 2. **RFC 5769 四段标准字节全部通过**（§2.1 请求 / §2.2 IPv4 响应 / §2.3 IPv6 响应 / §2.4 长凭证请求），
    并且 §2.2/§2.3 我们能**逐字节重建**同样的 `XOR-MAPPED-ADDRESS`。
@@ -374,15 +374,17 @@ ls /tmp/opencode/rstun-interop/logs
 
 ## 13. 协议闭环新增项（`fingerprint` / `fingerprint-drop` / `alternate`）
 
-`item_probe` 起 7 个实例（主 / mapped / RFC 5780 双 IP / IPv6 / `--alternate-server` /
+`item_probe` 起 7 个实例（主 / mapped / RFC 5780 双 IP / IPv6 /
+`--alternate-server --alternate-allow-anonymous`（显式 legacy 匿名 opt-in）/
 `--check-fingerprint` / `--check-fingerprint --fingerprint-action drop`），新增 3 项子用例。
 判据都是**外部可观察行为**（响应字节、错误码、是否静默），不依赖服务端内部状态。
+严格模式（需鉴权、按请求所用 MI/MI-SHA256 签名、同址族筛选）由 `cargo test` 覆盖。
 
 | 子用例 | 配置 | 断言 | 结论 |
 | --- | --- | --- | --- |
 | `probe/fingerprint` | `--check-fingerprint` | 合法 FINGERPRINT（CRC 由 python `zlib.crc32` 独立算出）→ 普通 200；错一位 → `400 Bad Request`；`FINGERPRINT` 后跟 `PADDING` → `400` | ✅ |
 | `probe/fingerprint-drop` | `--check-fingerprint --fingerprint-action drop` | 错值 → 0 响应（0.3 s 静默）；随后合法请求仍得到 200（服务未被拖死） | ✅ |
-| `probe/alternate` | `--alternate-server 192.0.2.9:3478` | 响应类型 `0x0111`、`ERROR-CODE 300 Try Alternate`、`ALTERNATE-SERVER = 192.0.2.9:3478`、**不带** `XOR-MAPPED-ADDRESS`；带 `CHANGE-REQUEST 0x02` 时仍从入口 socket 回（重定向优先） | ✅ |
+| `probe/alternate` | `--alternate-server 192.0.2.9:3478 --alternate-allow-anonymous` | legacy 匿名 opt-in：响应类型 `0x0111`、`ERROR-CODE 300 Try Alternate`、`ALTERNATE-SERVER = 192.0.2.9:3478`、**不带** `XOR-MAPPED-ADDRESS` 且**不带完整性属性**；带 `CHANGE-REQUEST 0x02` 时仍从入口 socket 回（重定向优先） | ✅ |
 
 原始输出（`$RSTUN_INTEROP_DIR/logs/probe-*.log`）：
 
@@ -406,6 +408,7 @@ ok: ERROR-CODE = 300 Try Alternate
 ok: 带 ALTERNATE-SERVER
 ok: ALTERNATE-SERVER = 192.0.2.9:3478
 ok: 300 不带 XOR-MAPPED-ADDRESS（它是指令，不是映射答案）
+ok: legacy 匿名 300 不带完整性属性（--alternate-allow-anonymous 的已登记偏离）
 ok: 300 仍从入口 socket 回（重定向优先于 CHANGE-REQUEST）
 ```
 

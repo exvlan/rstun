@@ -12,10 +12,10 @@ README 只保留摘要与链接。改行为时先改这里，再跑 `bash script
 | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Binding Request`（method `0x001`，任意 transaction id）                                            | `Binding Success Response`（`0x0101`）+ `XOR-MAPPED-ADDRESS` + `SOFTWARE: rstun/<version>`                                                                                                  |
 | 同上，且**启用了 `--mapped-address`**                                                               | 额外带 `MAPPED-ADDRESS`（`0x0001`，RFC 5389 §15.1 的**非 XOR** 形式），位置紧跟 `XOR-MAPPED-ADDRESS` 之后                                                                                   |
-| 同上，且**启用了 RFC 5780** 并落在**四 socket** 之一                                                | 额外带 `RESPONSE-ORIGIN`（本响应发出的 `IP:端口`）+ `OTHER-ADDRESS`（另一个 IP + 另一个端口）。其余地址（多 `--listen`、所有 `--listen-v6`）**不带**这两个属性。集群 `--alt-peer` 联邦下仅 UDP 的联邦 socket 如此（见下方联邦例外） |
-| `Binding Request` + `CHANGE-REQUEST`（仅 UDP，且落在四 socket 之一）                                | 从**被请求的那个 socket** 发出响应（换 IP / 换端口 / 两者），仍带 `XOR-MAPPED-ADDRESS` + `RESPONSE-ORIGIN` + `OTHER-ADDRESS`；落在普通地址上时按 §5 **忽略**该属性，仍从原 socket 回包      |
+| 同上，且**启用了 RFC 5780** 并落在**四 socket** 之一                                                | 额外带 `MAPPED-ADDRESS`（`0x0001`，RFC 5780 §6.1 要求它与 `XOR-MAPPED-ADDRESS` 同时出现）+ `RESPONSE-ORIGIN`（本响应发出的 `IP:端口`）+ `OTHER-ADDRESS`（另一个 IP + 另一个端口）。其余地址（多 `--listen`、所有 `--listen-v6`）**不带**这些属性。集群 `--alt-peer` 联邦下仅 UDP 的联邦 socket 如此（见下方联邦例外） |
+| `Binding Request` + `CHANGE-REQUEST`（仅 UDP，且落在四 socket 之一）                                | 从**被请求的那个 socket** 发出响应（换 IP / 换端口 / 两者），仍带 `XOR-MAPPED-ADDRESS` + `MAPPED-ADDRESS` + `RESPONSE-ORIGIN` + `OTHER-ADDRESS`；UDP 上落在没有第二地址/端口的 socket（未启 `--alt-listen`/联邦，或普通 `--listen`/`--listen-v6`、联邦非环地址）时按 RFC 5780 §6 回 `420` + `UNKNOWN-ATTRIBUTES` 列出 `CHANGE-REQUEST`（0x0003） |
 | `Binding Request` + `RESPONSE-PORT`（仅 UDP）                                                       | 响应**发往**「请求的源 IP + `RESPONSE-PORT` 端口」：只改**目的端口**，**源 IP/源端口不变**（仍从收到请求的 socket 发出，`RESPONSE-ORIGIN` 也仍是它）；端口无需已绑定，任意 `0–65535` 都照发 |
-| 落在**普通监听地址**上的 `Binding Request`（多 `--listen` 里非 primary 的地址、全部 `--listen-v6`） | 普通 5389 响应（`XOR-MAPPED-ADDRESS` + `SOFTWARE`）：**不带** `RESPONSE-ORIGIN`/`OTHER-ADDRESS`；`CHANGE-REQUEST` 按 §5 忽略（回包源不变）                                                  |
+| 落在**普通监听地址**上的 `Binding Request`（多 `--listen` 里非 primary 的地址、全部 `--listen-v6`） | 普通 5389 响应（`XOR-MAPPED-ADDRESS` + `SOFTWARE`）：**不带** `RESPONSE-ORIGIN`/`OTHER-ADDRESS`；UDP 上的 `CHANGE-REQUEST` 回 `420` + `UNKNOWN-ATTRIBUTES(0x0003)`（TCP 上仍忽略并沿原连接回 200）                                                  |
 | `Binding Request`（**配置了凭据**，无 `MESSAGE-INTEGRITY` / 口令错 / 用户未知 / realm 不符）          | `401 Unauthorized` + `REALM` + `NONCE` + `PASSWORD-ALGORITHMS`（长期凭据；短期凭据只有 `ERROR-CODE`）                                                                                       |
 | 同上，且 `NONCE` 是本服务签发但已过期                                                               | `438 Stale Nonce` + 新 `NONCE` + `REALM`（RFC 5389 §10.2.2）                                                                                                                               |
 | 同上，且凭据有效                                                                                    | 普通 200，并带与请求同算法的 `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256`                                                                                                              |
@@ -24,18 +24,22 @@ README 只保留摘要与链接。改行为时先改这里，再跑 `bash script
 | `Binding Request` + 未知的 **comprehension-required** 属性（如 `0x0033`）                           | `420 Unknown Attribute`（`0x0111`）+ `ERROR-CODE 420` + `UNKNOWN-ATTRIBUTES`（`0x000A`，每个类型 2 字节，值长度恰为 `2×N`；不足 4 字节的由通用 TLV padding 补齐且**不计入** Length，§15.9） |
 | 其它 method 的 **request**（如 TURN `Allocate` `0x003`，且**未开** `--turn`）                                         | 该 method **自己的** `4xx` 错误响应 + `ERROR-CODE 400 Bad Request`（RFC 5389 §7.3.1）。开 `--turn` 时 TURN 方法由 TURN 状态机处理（见「[TURN](turn.md)」）                            |
 | `Binding Request` + `FINGERPRINT`（**`--check-fingerprint` 开启**）                                  | 合法 → 普通 200；CRC 不符 → `400`（`--fingerprint-action drop` 时静默丢弃并计数）；**不在末位 → 一律 `400`**。默认关闭：不开开关时 `FINGERPRINT` 照旧被忽略，字节与 `26.410.100` 一致 |
-| **任意** `Binding Request`（配置了 `--alternate-server <ip:port>`）                                  | `300 Try Alternate` + `ALTERNATE-SERVER`（`0x8023`，明文地址布局），从收到请求的 socket 回；**重定向优先于 RFC 5780**（带 `CHANGE-REQUEST`/`RESPONSE-PORT` 也回 300）；非 Binding 方法仍是 400 |
+| **任意** `Binding Request`（**默认严格模式**：配置了 `--alternate-server <ip:port>` 且已配置鉴权）            | 只有**通过鉴权**的请求回 `300 Try Alternate` + `ALTERNATE-SERVER`（`0x8023`，明文地址布局），并用请求所用的完整性属性签名；目标与请求源**同址族**才发（不同族不发 300，继续普通 Binding）；**重定向优先于 RFC 5780 与 420**（带 `CHANGE-REQUEST`/`RESPONSE-PORT`/未知必需属性也回 300）；未认证请求按鉴权分支回 400/401/438；非 Binding 方法仍是 400 |
+| **任意** `Binding Request`（显式 `--alternate-server` + `--alternate-allow-anonymous`）                     | 保留旧行为：鉴权**之前**对所有 Binding 请求回**未签名**的 `300` + `ALTERNATE-SERVER`（仍做同址族筛选；优先于 RFC 5780 与 420）。这是与 RFC 5389 §15.6 / RFC 8489 §14.8 MUST 冲突的**已知偏离**，默认关闭 |
+| `Binding Request` 在 `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256` 之后又带其它属性（见下方「MI 之后属性」） | 按 RFC 5389 §15.4 / RFC 8489 §9 **忽略**这些属性（例外：MI 后的 `MESSAGE-INTEGRITY-SHA256` 与 `FINGERPRINT`；无 MI 时 MI-SHA256 之后只保留 `FINGERPRINT`）——不触发 420、不参与鉴权查找、`PADDING`/`RESPONSE-PORT`/`CHANGE-REQUEST` 也不生效 |
 | 内部失败（`send_to` 失败，且错误不属于客户端地址问题）                                              | `500 Server Error`（固定文案、固定 **40 字节**），`io::Error` 细节只进日志                                                                                                                  |
 | indication / response                                                                               | 静默丢弃（服务端不是客户端）                                                                                                                                                                |
 | 畸形包（短于头部、magic cookie 错、长度不对齐、属性越界）                                            | 丢弃并计数，**不 panic、不打挂监听**                                                                                                                                                        |
 
 - UDP 与 TCP 都是同一套编解码；TCP 按 RFC 5389 §7.2.2 用头部长度分帧，单连接可流水多条请求。
-- **TCP 上 `CHANGE-REQUEST` 与 `RESPONSE-PORT` 都被忽略**（回包只能沿原连接返回），但 `RESPONSE-ORIGIN` /
-  `OTHER-ADDRESS` 仍照常带上（单实例 `--alt-listen` 行为）—— 因此 `--tcp` 与 `--alt-listen` 可以同时开
-  （TCP 只在两个 IP 的主端口上监听）。`PADDING` 在 TCP 上照常回声。
+- **TCP 上 `CHANGE-REQUEST` 与 `RESPONSE-PORT` 都被忽略**（回包只能沿原连接返回；RFC 5780 §3.2 的过滤测试只定义在 UDP 上），但 RFC 5780 §3.1 的映射测试可以走 TCP：单实例 `--alt-listen` + `--tcp` 会绑定**四个 TCP listener**（两个 IP × 两个端口），TCP 响应里的 `RESPONSE-ORIGIN` / `OTHER-ADDRESS` 与实际监听地址一致、`OTHER-ADDRESS` 可达。`PADDING` 在 TCP 上照常回声。
 - **联邦例外（集群 `--alt-peer`）**：跨实例联邦只支持 **UDP** 行为发现；联邦成员的 TCP Binding
-  **不返回** `RESPONSE-ORIGIN` / `OTHER-ADDRESS`（仍然只做普通 RFC 5389 Binding）。单实例
-  `--alt-listen` 的 TCP 行为不变。
+  **不返回** `RESPONSE-ORIGIN` / `OTHER-ADDRESS` / `MAPPED-ADDRESS`（仍然只做普通 RFC 5389 Binding），也不会新增联邦 TCP alt listener。单实例 `--alt-listen` 的四 TCP listener 行为不变。
+- **MI 之后属性（RFC 5389 §15.4 / RFC 8489 §9）**：请求里跟在首个 `MESSAGE-INTEGRITY` 之后的属性被忽略
+  （仅 `MESSAGE-INTEGRITY-SHA256` 与 `FINGERPRINT` 例外；没有 `MESSAGE-INTEGRITY` 而只有
+  `MESSAGE-INTEGRITY-SHA256` 时，其后只保留 `FINGERPRINT`）。因此 `MI + 未知必需属性` 不再 420、
+  MI 后伪造的 `USERNAME`/`REALM`/`NONCE`/`PASSWORD-ALGORITHM` 不参与认证、MI 后的
+  `PADDING`/`RESPONSE-PORT`/`CHANGE-REQUEST` 不生效；`verify_integrity` 与 `FINGERPRINT` 的原始字节扫描保持不变。
 - IPv6 监听地址以 **v6-only** 绑定，可与 `--listen 0.0.0.0:3478` 并存（不会抢占端口）。
 - **向后兼容**：不给 `--alt-listen` / `--mapped-address`，且请求不带 `PADDING` 时，响应字节被
   `protocol::tests::plain_response_bytes_are_frozen`（48 字节逐字节断言）冻结，升级不会悄悄改变
@@ -54,19 +58,19 @@ README 只保留摘要与链接。改行为时先改这里，再跑 `bash script
 
 | RFC | 覆盖 | 说明 |
 | --- | --- | --- |
-| **RFC 5389** | 服务端全行为 | Binding、`XOR-MAPPED-ADDRESS`、`SOFTWARE`、`MAPPED-ADDRESS`（可选）、`ERROR-CODE`（300/400/401/420/438/500）、`UNKNOWN-ATTRIBUTES`、`FINGERPRINT`（`--check-fingerprint` 校验）、`ALTERNATE-SERVER`（`--alternate-server`）、**鉴权 §10**（短期 / 长期凭据，`--auth-user` / `--realm`，默认关闭） |
-| **RFC 5780** | 全量 | `CHANGE-REQUEST` / `RESPONSE-ORIGIN` / `OTHER-ADDRESS` / `RESPONSE-PORT` / `PADDING`（四条 change 路径，见 [RFC 5780](nat-discovery.md)；集群 `--alt-peer` 联邦仅 UDP、成员各自只绑一个 IP） |
-| **RFC 8489** | 鉴权扩展 | `MESSAGE-INTEGRITY-SHA256` / `PASSWORD-ALGORITHM(S)` 协商 / `USERHASH`（§14.4，32 字节，无 `USERNAME` 的长凭证）；`PASSWORD-ALGORITHM` 缺省按 MD5 派生（coturn 兼容）。**未实现** nonce cookie / security-feature 位（见「未实现（有意）」） |
+| **RFC 5389** | 服务端全行为 | Binding、`XOR-MAPPED-ADDRESS`、`SOFTWARE`、`MAPPED-ADDRESS`（普通路径可选；RFC 5780 路径必带）、`ERROR-CODE`（300/400/401/420/438/500）、`UNKNOWN-ATTRIBUTES`、`FINGERPRINT`（`--check-fingerprint` 校验）、`ALTERNATE-SERVER`（`--alternate-server`：默认严格，仅认证请求且签名/同址族）、`MESSAGE-INTEGRITY` 后属性忽略、**鉴权 §10**（短期 / 长期凭据，`--auth-user` / `--realm`，默认关闭）。**登记偏离**：`--alternate-allow-anonymous` 允许匿名未签名 300（§15.6 MUST 要求凭据+MI） |
+| **RFC 5780** | 全量（UDP + TCP 映射） | `MAPPED-ADDRESS` + `XOR-MAPPED-ADDRESS`、`CHANGE-REQUEST`（无 plan/非 plan socket 的 UDP 请求回 420）、`RESPONSE-ORIGIN` / `OTHER-ADDRESS`（单实例四 UDP + 四 TCP；`OTHER-ADDRESS` 可达）、`RESPONSE-PORT` / `PADDING`（§3.1 映射可走 TCP，§3.2 过滤测试仅 UDP；集群 `--alt-peer` 联邦仅 UDP、成员各自只绑一个 IP、联邦 TCP 不返回 5780 属性） |
+| **RFC 8489** | 鉴权扩展 | `MESSAGE-INTEGRITY-SHA256` / `PASSWORD-ALGORITHM(S)` 协商 / `USERHASH`（§14.4，32 字节，无 `USERNAME` 的长凭证）；`PASSWORD-ALGORITHM` 缺省按 MD5 派生（coturn 兼容）；`MESSAGE-INTEGRITY` 后属性忽略（保留 MI-SHA256 / FINGERPRINT 例外，§9）。**未实现** nonce cookie / security-feature 位（见「未实现（有意）」） |
 | **RFC 8445（ICE）** | 属性容忍 | `PRIORITY` / `USE-CANDIDATE` / `ICE-CONTROLLING` / `ICE-CONTROLLED` 不触发 420；**开鉴权后**无凭据的 ICE 探测会收到 401（见「鉴权」） |
 
 ## 错误码矩阵
 
 | 码 | 触发 | 备注 |
 | --- | --- | --- |
-| `300` | 配置了 `--alternate-server`（每个 Binding 请求） | 带 `ALTERNATE-SERVER`；**不带** `XOR-MAPPED-ADDRESS`；优先于鉴权、RFC 5780 与 420 |
+| `300` | 默认严格模式：已配置 `--alternate-server` 且请求通过鉴权（目标与源同址族） | 带 `ALTERNATE-SERVER` + 请求所用完整性属性的签名；**不带** `XOR-MAPPED-ADDRESS`；优先于 RFC 5780 与 420；未认证请求回 401/400/438；目标不同址族时不发 300 |
 | `400` | 非 Binding 方法；`PADDING` + `RESPONSE-PORT`；`FINGERPRINT` 不在末位 / 值不匹配（默认）；**凭据请求缺必需属性**（短期：`USERNAME`/`MESSAGE-INTEGRITY`；长期：`REALM`/`NONCE`/`USERNAME` 与 `USERHASH` 两者皆缺） | 不带 `UNKNOWN-ATTRIBUTES`；**只表示"消息不完整"**，值错一律 401 |
 | `401` | 配置了凭据但请求未通过鉴权（无 `MESSAGE-INTEGRITY`、错口令、未知用户、`USERHASH` 长度≠32、realm 不符、nonce 不是本服务签发的、`--auth-require-sha256` 下用了 MD5） | 长期凭据时带 `REALM` + `NONCE` + `PASSWORD-ALGORITHMS`；短期凭据只有 `ERROR-CODE` |
-| `420` | 请求带未知 comprehension-required 属性 | 带 `2N` 字节的 `UNKNOWN-ATTRIBUTES`；**在鉴权之后**（未认证客户端探测不到这张表）；已认证请求的 420 **带 MI** |
+| `420` | 请求带未知 comprehension-required 属性（`MI` 之后的忽略）；或 UDP `CHANGE-REQUEST` 落在没有 alternate 地址/端口的 socket（未启 `--alt-listen`/联邦或普通 socket） | 带 `2N` 字节的 `UNKNOWN-ATTRIBUTES`（含 `CHANGE-REQUEST` 0x0003）；**在鉴权之后**（未认证客户端探测不到这张表）；已认证请求的 420 **带 MI** |
 | `438` | nonce 是本服务签发的但已过期（`--nonce-lifetime`） | 带新 `NONCE` + `REALM` + `PASSWORD-ALGORITHMS`（RFC 8489 §9.2.4 对 401/438 同样要求） |
 | `500` | 响应编码不变量被破坏、`send_to` 失败、内部不可恢复错误 | 固定文案 `Server Error`，固定 **40 字节**，不泄露 `io::Error`；**不签名**（在 `decide` 之下、identity 已不可得，已登记） |
 
@@ -91,11 +95,16 @@ RFC 5389 §7.3.1 要求：请求里出现**服务端没实现的 comprehension-r
 `UNKNOWN-ATTRIBUTES` 的值长度**恰为 `2×N`**，不足 4 字节的尾项由通用 TLV padding 补齐
 （padding 不计入 Length，**不重复末项** —— RFC 5389 §15.9 没有 RFC 3489 的那条规则）。
 
-## 兼容性开关：`--mapped-address`
+## 兼容性开关：`--mapped-address` 与 RFC 5780 必带
 
 `MAPPED-ADDRESS`（`0x0001`）是 `XOR-MAPPED-ADDRESS` 之前的旧形式（RFC 3489），只有很老的客户端读它。
-**默认关闭**：开启会让每个响应多 12 字节，对现代客户端毫无意义。开启后属性顺序为
+**普通监听路径默认关闭**：开启会让每个响应多 12 字节，对现代客户端毫无意义。开启后属性顺序为
 `XOR-MAPPED-ADDRESS` → `MAPPED-ADDRESS` → （RFC 5780 两个）→ `SOFTWARE` → （`PADDING`）。
+
+**RFC 5780 路径例外**：RFC 5780 §6.1 要求 NAT 行为发现响应同时包含 `MAPPED-ADDRESS` 与
+`XOR-MAPPED-ADDRESS`，因此落在有效 RFC 5780 响应路径（四 socket / 联邦 UDP）的成功响应**总是**
+同时带 `XOR-MAPPED-ADDRESS` + `MAPPED-ADDRESS`（无论 `--mapped-address` 是否开启）；
+普通路径的字节冻结不受影响。
 
 ## 协议闭环：`--check-fingerprint` / `--alternate-server`
 
@@ -116,16 +125,30 @@ SOFTWARE、FINGERPRINT、ICE 簇、鉴权簇、420、`PADDING`、`RESPONSE-PORT`
   静默丢弃只会让它以为路径不通。
 - TCP 上同样校验；drop 模式下该帧不回包，连接保持（后续帧照常处理）。
 
-**`--alternate-server <ip:port>`**（RFC 5389 §15.11）
+**`--alternate-server <ip:port>`**（RFC 5389 §15.6/§15.11、RFC 8489 §14.8/§10）
 
-- 可重复，**只取第一个**（其余在启动日志里告警）。配置后**所有** Binding 请求都得到
-  `300 Try Alternate` + `ALTERNATE-SERVER`；`CHANGE-REQUEST` / `RESPONSE-PORT` **被忽略**（重定向优先），
-  回包始终从收到请求的 socket 发往请求源。
-- 响应大小：IPv4 **56 字节**（20 头 + 24 `ERROR-CODE` + 12 地址），IPv6 68 字节。
-  它**不受**反射防护的比例规则约束：那条规则只管带 `RESPONSE-PORT` / `CHANGE-REQUEST` 的请求，
-  而配置了 `--alternate-server` 时防护**估算的就是这个 300**（不会拿一个永远不发的成功响应去估）。
-  但 20 字节普通 Binding → 56 字节 = 2.80×，与其它「非重定向应答」属同一类已知放大面，
-  靠每源 IP 令牌桶兜底（见「反射防护」的边界与已知项）。
+- 可重复，**只取第一个**（其余在启动日志里告警）。
+- **默认严格模式**：`--alternate-server` 需要已配置任一鉴权方式（长期 `--realm` + `--auth-secret`
+  + 用户，或短期 `--auth-user`/`--auth-pass` + 可选 `--auth-file`），
+  未配置时**启动失败**（文案提示补凭据或显式 `--alternate-allow-anonymous`；配置校验先于
+  端口绑定）。只有**通过鉴权**的
+  Binding 请求会得到 `300 Try Alternate` + `ALTERNATE-SERVER`，响应按请求使用的完整性属性
+  （`MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256`）签名；未认证请求按鉴权分支回 400/401/438。
+- `ALTERNATE-SERVER` 必须与请求源 **IP 同址族**：目标不同址族时**不发 300**（记 debug 日志），
+  继续普通 Binding 处理（不会生成违反 RFC 5389 §15.11 / RFC 8489 §10 的跨族属性）。
+- 300 仍优先于 RFC 5780 路由属性与 420（对通过鉴权的请求）：`CHANGE-REQUEST` / `RESPONSE-PORT`
+  被忽略，回包始终从收到请求的 socket 发往请求源。非 Binding 方法仍是 400。
+- **显式匿名 opt-in**：`--alternate-allow-anonymous`（需配合 `--alternate-server`）保留旧行为：
+  鉴权**之前**对所有同址族 Binding 请求回**未签名**的 300。**这是与 RFC 5389 §15.6 /
+  RFC 8489 §14.8 MUST（请求须带有效凭据与完整性，响应须受完整性保护）冲突的已知偏离**，
+  仅用于兼容无法提供凭据的重定向客户端；默认关闭。
+- 响应大小：未签名 IPv4 **56 字节**（20 头 + 24 `ERROR-CODE` + 12 地址），IPv6 68 字节；
+  严格模式签名后按请求的完整性属性再加 24（`MESSAGE-INTEGRITY`）或 36（`MESSAGE-INTEGRITY-SHA256`）
+  字节；响应固定不含 `SOFTWARE`/`PADDING`。反射防护对带重定向属性的请求估算严格模式 300 时取
+  「签名后的 300」与「401 挑战」的较大者（匿名模式按未签名 300）。非重定向请求（20 字节普通
+  Binding）不在比例规则防护域：严格模式无凭据得 **96 字节 401（4.80×）**、通过鉴权得 **80 字节
+  （MI）/ 92 字节（MI-SHA256）签名 300**，匿名 opt-in 得 **56 字节（2.80×）** —— 与其它
+  「非重定向应答」同属已知放大面，靠每源 IP 令牌桶兜底（见「反射防护」的边界与已知项）。
 
 **`500 Server Error`**（RFC 5389 §15.6）
 

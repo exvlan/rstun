@@ -72,9 +72,9 @@ bash script/lab/rstun-abuse.sh --port 34881 --no-build
 它用 `127.0.0.0/8` 里的**不同源地址**模拟多源，**不需要 root / NET_RAW**，所以能验证
 「每 IP 桶按源地址分桶 / allow 放行 / deny 拒绝 / `--max-inflight` 真的丢包」；真实公网
 **伪造源**压测不在这里（那需要 raw socket），伪造源这条防线由 `--reflect-ratio` 的算术与
-反射组的实测字节断言覆盖。反射组会断言**真实字节数**（28 → 32 / 56、40 → 76）、
-与 `max(请求 × ratio, 请求 + 32)` 的关系、`SOFTWARE` 的有无，并检查拒绝时目标口收到 0 个包；
-`reflect-reject` 组专门跑一个**确实会被拒**的用例（`CHANGE-REQUEST` + `PADDING 8` → 88 > 80）。
+反射组的实测字节断言覆盖。反射组会断言**真实字节数**（28 → 32 / 68、40 → 88）、
+与 `max(请求 × ratio, 请求 + 48)` 的关系、`SOFTWARE` 的有无，并检查拒绝时目标口收到 0 个包；
+`reflect-reject` 组专门跑一个**确实会被拒**的用例（`CHANGE-REQUEST` + `PADDING 8` → 100 > 88）。
 日志：`$RSTUN_ABUSE_DIR`（默认 `/tmp/opencode/rstun-abuse`）。
 
 压测（自起自停；失败非 0；`--json` 供 CI artifact）：

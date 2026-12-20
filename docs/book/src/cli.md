@@ -83,9 +83,15 @@ Options:
           [default: answer]
 
       --alternate-server <ADDR>
-          answer every Binding request with `300 Try Alternate` + ALTERNATE-SERVER (RFC 5389
-          §15.11), pointing at this instance; repeatable, only the first address is used. Redirect
-          wins over RFC 5780
+          answer authenticated Binding requests with `300 Try Alternate` + ALTERNATE-SERVER (RFC
+          5389 §15.6 / §15.11, RFC 8489 §14.8) after successful authentication, signed with the
+          request's integrity key; repeatable, only the first address is used. Requires
+          authentication (or --alternate-allow-anonymous); redirect wins over RFC 5780 and 420
+
+      --alternate-allow-anonymous
+          allow anonymous 300 Try Alternate before authentication (still needs --alternate-server).
+          This keeps the pre-compliance unsigned redirect and deviates from RFC 5389 §15.6 / RFC
+          8489 §14.8 (which require credentials and a signed response); off by default
 
       --verbose
           log every Binding request with its source and mapped address
@@ -114,8 +120,8 @@ Options:
 
       --reflect-ratio <RATIO>
           refuse RESPONSE-PORT / CHANGE-REQUEST requests whose answer would exceed `max(request x
-          RATIO, request + 32)` (default 2.0; the 32 bytes are the fixed XOR + RFC 5780 address
-          attributes, SOFTWARE is omitted for small probes). Enables the guard
+          RATIO, request + 48)` (default 2.0; the 48 bytes are the fixed XOR + MAPPED + RFC 5780
+          address attributes, SOFTWARE is omitted for small probes). Enables the guard
 
       --allow <CIDR>
           CIDR whose sources bypass the per-source rate limits and the reflection guard, repeatable
@@ -216,10 +222,10 @@ Options:
           unlimited). Over the cap packets are dropped
 
       --turn-tcp-relay
-          TURN: also serve RFC 6062 **TCP allocations** (`REQUESTED-TRANSPORT=6`): outbound `Connect`
-          + `ConnectionBind`, plus the inbound half — a peer dialling the relay address is accepted,
-          checked against the permission table and announced with a `ConnectionAttempt` on the
-          control connection. Off by default: without it a TCP Allocate is still `442` and the
+          TURN: also serve RFC 6062 **TCP allocations** (`REQUESTED-TRANSPORT=6`): outbound
+          `Connect` + `ConnectionBind`, plus the inbound half — a peer dialling the relay address is
+          accepted, checked against the permission table and announced with a `ConnectionAttempt` on
+          the control connection. Off by default: without it a TCP Allocate is still `442` and the
           byte-frozen path is untouched
 
       --tcp-relay-ports <LO-HI>
@@ -254,3 +260,7 @@ Options:
 - `rstun --version` 打印 `rstun <version>`（版本串规则见 [README · 构建与运行](https://github.com/exvlan/rstun/blob/main/README.md#构建与运行) 与 `RSTUN_BUILD_VERSION`）。
   `--version` 只在**二进制级**：`rstun server --version` 会报错（子命令不自带版本号，
   避免出现两个版本串；CI 与镜像自检一律用 `rstun --version`）。
+- 新开关同样可用环境变量配置：`--alternate-allow-anonymous` ⇔
+  `RSTUN_ALTERNATE_ALLOW_ANONYMOUS`。`--alternate-server` 默认严格模式要求已配置任一鉴权方式
+  （长期 `--realm` + `--auth-secret` + 用户，或短期 `--auth-user`/`--auth-pass`），
+  匿名回退需显式 `--alternate-allow-anonymous`（见 [协议行为](protocol.md) 与 [鉴权](auth.md)）。
