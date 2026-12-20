@@ -421,26 +421,27 @@ nft add rule inet filter input tcp dport 3478 accept   # 仅 --tcp 时需要
 
 ## 依赖面
 
-两种构建，依赖面不同。**下面的数字都可以用标注的命令复现**（2026-11-21，Linux x86_64，
+两种构建，依赖面不同。**下面的数字都可以用标注的命令复现**（2026-12-20，Linux x86_64，
 Rust 1.95）：
 
 | 指标 | lean（默认） | full（`--features full`） | 命令 |
 | --- | --- | --- | --- |
 | 直接依赖 | **10** | **15** | `cargo tree -e normal --depth 1 [--all-features] \| tail -n +2 \| wc -l` |
-| 依赖树行数（含重复的 feature 合并） | 90 | 361 | `cargo tree -e normal [--all-features] \| wc -l` |
-| 唯一 crate 数 | 66 | 213 | `cargo tree -e normal [--all-features] --format '{p}' \| sed 's/^[│├└─ \t]*//' \| sort -u \| wc -l` |
-| release 二进制（未 strip） | **3.93 MB** | **8.16 MB** | `cargo build --release [--features full] && ls -l target/release/rstun` |
-| 镜像/发布用的二进制（LTO + strip） | **2.44 MB** | **4.95 MB** | 见 Dockerfile 的 `CARGO_PROFILE_RELEASE_{LTO,CODEGEN_UNITS,STRIP}` |
+| 依赖树行数（含重复的 feature 合并） | 87 | 393 | `cargo tree -e normal [--all-features] \| wc -l` |
+| 唯一 crate 数 | 65 | 224 | `cargo tree -e normal [--all-features] --format '{p}' \| sed 's/^[│├└─ \t]*//' \| sort -u \| wc -l` |
+| release 二进制（未 strip） | **4.66 MB** | **9.13 MB** | `cargo build --release [--features full] && ls -l target/release/rstun` |
+| 镜像/发布用的二进制（LTO + strip） | **2.87 MB** | **5.49 MB** | 见 Dockerfile 的 `CARGO_PROFILE_RELEASE_{LTO,CODEGEN_UNITS,STRIP}` |
 
 > 直接依赖是 **unix 口径**：`libc` 在 `[target.'cfg(unix)'.dependencies]` 里（DF 位的
 > `setsockopt`），Windows 构建没有它，lean/full 分别是 9/14 个。`cargo tree --depth 1`
 > 按当前目标平台（本机 Linux）计数，所以表里是 10/15。
 
-> `cargo metadata --format-version 1 | jq '.packages\|length'` 也能跑（本仓 77），但它数的是
-> **Cargo.lock 里的全部包**——含 dev-dependencies 与未启用的 optional 依赖，不区 feature，
-> 所以不适合回答「这份二进制带了多少依赖」。上表按 feature 分别计。
+> `cargo metadata --format-version 1 | jq '.packages\|length'` 也能跑（默认 feature 本仓 86），
+> 但它数的是当前 feature 解析图（含 dev-dependencies 与全平台目标依赖；`--all-features` 为 208，
+> 才等于 Cargo.lock 里的全部包），不区分运行期/构建期/dev，所以不适合回答「这份二进制带了多
+> 少依赖」。上表按 feature 分别计。
 >
-> full 比 lean 多出的 271 行（361 − 90）里，有一大块是 **两代 `digest` 各一份**：本仓的鉴权栈在
+> full 比 lean 多出的 306 行（393 − 87）里，有一大块是 **两代 `digest` 各一份**：本仓的鉴权栈在
 > `digest 0.11`，而 `webrtc-dtls 0.12`（上游最新版）仍钉 `digest 0.10`，两代都留在树里
 > （`webrtc-dtls` 跟进后自动消失，届时删掉这段说明）。
 
@@ -467,7 +468,7 @@ full = ["tls", "dtls"]
 ```
 
 - **lean 构建里没有 TLS/DTLS 代码**（`#[cfg(feature = ...)]`），也不链接那 5 个 crate 与
-  它们带来的 ~136 个传递 crate（65 → 201）。`--turn-tls-listen` / `--turn-dtls-listen` /
+  它们带来的 ~159 个传递 crate（65 → 224）。`--turn-tls-listen` / `--turn-dtls-listen` /
   `--tls-cert` / `--tls-key` / `--tls-cert-poll` **仍然出现在 `--help`**（帮助文本不随构建
   变化），但给了就 **拒绝启动**并说明缺哪个 feature。
 - `--rest-secret` 与 `--turn-bandwidth` **不 gate**：它们与传输无关，lean 构建的
@@ -486,12 +487,13 @@ full = ["tls", "dtls"]
 
 ### 供应链（`cargo audit` / `cargo deny` / SBOM）
 
-`cargo audit` 对**两种构建**都是干净的（退出码 0，CI 的 Linux `test` 作业会跑）：唯一一条漏洞
+`cargo audit` 对**两种构建**都是干净的（退出码 0，CI 的 Linux `test` 作业会跑）：两条漏洞
 公告已进 `.cargo/audit.toml` 的允许清单，另有 3 条 unmaintained 警告（不影响退出码）。
 
 | 公告 | crate | 来源 | 处置 |
 | --- | --- | --- | --- |
 | `RUSTSEC-2026-0387`（常量时间实现存在时序差异）| `crypto-bigint 0.5.5` | `webrtc-dtls → p256/p384 → elliptic-curve 0.13` | **允许清单**（`.cargo/audit.toml`）：修复版本 `crypto-bigint >=0.7.6` 与 `elliptic-curve 0.13` 不兼容，只能等上游。默认 lean 构建**不含**该依赖；full 构建里只有显式启用 `--turn-dtls-listen` 才执行到该代码。每次发版前复查 |
+| `RUSTSEC-2026-0620`（AVX-512 后端的标量乘算术缺陷）| `curve25519-dalek 4.1.3` | `webrtc-dtls → x25519-dalek 2 → curve25519-dalek 4` | **允许清单**（`.cargo/audit.toml`）：公告写明 x-only 乘法不受影响；AVX-512 后端需 nightly + `avx512ifma`/`avx512vl`，本仓钉 stable 1.95；默认 lean 构建**不含**该依赖；full 构建里只有显式启用 `--turn-dtls-listen` 才可达；上游修复版 `>=5.1.0` 与 `x25519-dalek ^2` 不兼容。每次发版前复查 |
 | `RUSTSEC-2025-0141`（unmaintained）| `bincode 1.3.3` | `webrtc-dtls` | 只用于 DTLS 内部握手状态序列化（warning） |
 | `RUSTSEC-2026-0441`（unmaintained）| `pin-utils 0.1.1` | `webrtc-dtls` 传递依赖 | 无运行期影响（warning） |
 | `RUSTSEC-2025-0134`（unmaintained）| `rustls-pemfile 2.2.0` | 本仓直接依赖（仅 `tls` feature） | 只做 PEM 解析；替代品尚不稳定（warning） |
@@ -509,8 +511,9 @@ OpenSSL/libssl-dev）。引入它们的原因：鉴权要 HMAC-SHA1、HMAC-SHA25
 - `cargo deny check licenses bans sources` 是 CI 的**必需作业**（`deny`，不是 `continue-on-error`）：
   - licenses：允许清单按**实际依赖**写（`MPL-2.0` + `MIT` / `Apache-2.0` / `Apache-2.0 WITH LLVM-exception` /
     `BSD-1/2/3-Clause` / `ISC` / `Unicode-3.0` / `Unlicense`），新增许可证必须是一次显式决定；
-  - bans：`wildcards = "deny"`（版本必须可复现）；重复版本只**警告** —— 树里有 16 处同名多版本，
-    绝大多数来自 dev-only 的 `stun-types`，硬失败要写 16 条 skip 并随每次升级维护；
+  - bans：`wildcards = "deny"`（版本必须可复现）；重复版本只**警告** —— 当前 `cargo deny` 报
+    17 组同名多版本（全量 `Cargo.lock` 统计为 20 组，如 `digest` 0.10/0.11、`sha2` 0.10/0.11、
+    `x509-parser` 0.16/0.18、`windows-sys` 0.52/0.61），硬失败要写 17 条 skip 并随每次升级维护；
   - sources：只允许 crates.io（本仓没有 git / path 依赖）。
 - Dependabot（`.github/dependabot.yml`）：cargo **每周**、GitHub Actions **每月**，**只开 PR 不自动合并**。
 - Release 附 **CycloneDX 1.5 SBOM**：`rstun-<version>-lean.cdx.json` / `rstun-<version>-full.cdx.json`
@@ -522,9 +525,10 @@ OpenSSL/libssl-dev）。引入它们的原因：鉴权要 HMAC-SHA1、HMAC-SHA25
 ## 测试
 
 ```bash
-cargo test                        # lean（默认）：235 个单测
-cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：235 个
-# 3 crc32 + 30 protocol + 7 rfc5780 + 87 server + 27 limit + 19 auth + 8 interop + 33 ops + 20 TURN
+cargo test                        # lean（默认）：340 个单测
+cargo test --all-features         # full（TLS/DTLS 用例 + 证书材料校验）：349 个
+# lean：3 crc32 + 30 protocol + 12 rfc5780 + 19 auth + 27 limit + 33 ops + 69 turn + 40 cluster + 5 cluster_config + 94 服务测试 + 8 interop
+# full：服务测试 94→102（+10 个 TLS/DTLS/证书用例、少 2 个 lean-only 拒绝用例）、ops 33→34（+1 个证书用例），共 349
 ```
 
 覆盖：

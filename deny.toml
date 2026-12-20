@@ -43,9 +43,10 @@ confidence-threshold = 0.9
 # 两个选项都在 allow 里，所以不需要 clarify 条目（树里也没有 `license-file` 的 crate）。
 
 [bans]
-# 重复版本：**警告，不失败**。当前树里有 16 个同名多版本（digest 0.10/0.11、sha2 0.10/0.11、
-# rand 0.8/0.10、windows-sys 0.52/0.61 …），绝大多数来自 dev-dependency `stun-types`
-# 这一支（测试 oracle），运行期树是干净的。硬失败要写 16 条 skip 并随每次依赖升级维护，
+# 重复版本：**警告，不失败**。当前 `cargo deny` 报 17 组同名多版本（全量 `Cargo.lock` 统计为 20
+# 组：digest 0.10/0.11、sha2 0.10/0.11、x509-parser 0.16/0.18、rand 0.8/0.10、
+# windows-sys 0.52/0.61 …），来自 `webrtc-dtls`/鉴权栈两代依赖与 dev-only `stun-types`。
+# 硬失败要写 17 条 skip 并随每次依赖升级维护，
 # 收益低于成本 —— 真要收敛时按 `cargo tree -d` 逐个升级。
 multiple-versions = "warn"
 # 通配版本（`foo = "*"`）一律拒绝：版本不可复现。

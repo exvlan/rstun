@@ -18,7 +18,7 @@ ignore = [
   # elliptic-curve 0.13 不兼容，只能等 webrtc-dtls / p256 升级。
   #
   # 豁免前提（任何一条不成立就必须重新评估）：
-  #   1. 默认（lean）构建不包含该依赖：`cargo tree -e normal` 只有 9 个直接依赖；
+  #   1. 默认（lean）构建不包含该依赖：`cargo tree -e normal` 只有 10 个直接依赖（unix；Windows 9 个）；
   #   2. full 构建里只有显式给 `--turn-dtls-listen` 才执行到该代码；
   #   3. 每次发版前重跑 `cargo audit`，上游一旦有兼容版本立刻升级并删掉这条。
   "RUSTSEC-2026-0387",

@@ -15,8 +15,8 @@ body:
     id: version
     attributes:
       label: 版本（必填）
-      description: "`rstun --version` 的完整输出（发行版带 `+<sha6>`）：`rstun 26.410.100+abc123`"
-      placeholder: "rstun 26.410.100+abc123"
+      description: "`rstun --version` 的完整输出（发行版带 `+<sha6>`）：`rstun <version>+<sha6>`"
+      placeholder: "rstun <version>+<sha6>"
     validations:
       required: true
 

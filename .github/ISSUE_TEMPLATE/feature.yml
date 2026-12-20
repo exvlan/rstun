@@ -7,8 +7,9 @@ body:
     attributes:
       value: |
         本仓的**范围**是「小规模的 STUN/TURN」：RFC 5389 Binding（可选 RFC 5780）+ 可选鉴权 +
-        可选 RFC 8656 中继（UDP/TCP/`turns:`/DTLS、REST 凭据、带宽配额）。
-        **不做**：TCP allocation（RFC 6062）、ACME/OCSP、租户/数据库/配置文件 ——
+        可选 RFC 8656 中继（UDP/TCP/`turns:`/DTLS、REST 凭据、带宽配额），以及 RFC 6062
+        TCP allocation（`--turn-tcp-relay`，默认关，出站 + 被动双向已支持）。
+        **不做**：ACME/OCSP、租户/数据库/配置文件 ——
         需要这些时请用 coturn（差异见 [TURN 文档](https://exvlan.github.io/rstun/turn.html)）。
 
   - type: textarea
@@ -39,7 +40,7 @@ body:
         - 协议行为（RFC 覆盖 / 状态码 / 属性）
         - 鉴权（短期 / 长期 / REST / SHA256 / USERHASH）
         - 限速 / 抗滥用 / 反射防护
-        - TURN（UDP/TCP/turns:/DTLS/REST/带宽）
+        - TURN（UDP/TCP/turns:/DTLS/RFC 6062/REST/带宽）
         - 可观测性（/metrics、/healthz、日志）
         - 打包 / 部署（.deb、brew、镜像、K8s）
         - 文档

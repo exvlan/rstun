@@ -323,7 +323,7 @@ jobs:
   # 再由 `manifest` 作业合成 `<version>`。context = 仓库根。
   #
   # 镜像是 **full** 构建（Dockerfile 里 `--features full`）：容器是本服务最常见的部署形态，
-  # `turns:` / DTLS 不能要求用户自己重编镜像。代价是镜像里多 ~4 MB（rustls + webrtc-dtls）。
+  # `turns:` / DTLS 不能要求用户自己重编镜像。代价是镜像里多 ~2.6 MB（LTO+strip 后；rustls + webrtc-dtls）。
   image:
     name: Image (${{ matrix.arch }})
     needs: prepare
@@ -615,8 +615,8 @@ jobs:
             echo "| macOS x86_64 | \`rstun-macos-x86_64-${VERSION}.zip\` | \`rstun-full-macos-x86_64-${VERSION}.zip\` |"
             echo "| Windows x86_64 | \`rstun-windows-x86_64-${VERSION}.zip\` | \`rstun-full-windows-x86_64-${VERSION}.zip\` |"
             echo ""
-            echo "\`lean\`：STUN + TURN(UDP/TCP) + REST 临时凭据 + 带宽配额（10 个直接依赖，Windows 9；release 未 strip 3.93 MB）。"
-            echo "\`full\`：再加 \`turns:\`(TLS) 与 DTLS 1.2（15 个直接依赖，Windows 14；release 未 strip 8.16 MB）。"
+            echo "\`lean\`：STUN + TURN(UDP/TCP) + REST 临时凭据 + 带宽配额（10 个直接依赖，Windows 9；release 未 strip 4.66 MB）。"
+            echo "\`full\`：再加 \`turns:\`(TLS) 与 DTLS 1.2（15 个直接依赖，Windows 14；release 未 strip 9.13 MB）。"
             echo "不带这两个 flag 时两者行为完全一致；\`--turn-tls-listen\` 在 lean 上会明确拒绝启动。"
             echo ""
             echo "容器镜像：\`ghcr.io/${owner}/rstun:${VERSION}\`（linux/amd64 + linux/arm64，**full** 构建；"
