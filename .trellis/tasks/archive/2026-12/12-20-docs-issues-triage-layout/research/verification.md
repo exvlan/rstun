@@ -42,3 +42,9 @@ $ git diff --check
 
 旧路径残留检查（排除 `.trellis/tasks/archive/`）：仅出现在 `docs/issues/README.md`/`RENAME.md`
 的旧→新映射登记、本任务 PRD/implement 与 CHANGELOG 本次整理说明；无活文档悬空引用。
+
+## 远端 CI（提交 `35be843`）
+
+- CI run `50578121537`（https://github.com/exvlan/rstun/actions/runs/50578121537）：success（含 `workflow pins`、`docs` 等全部作业）。
+- Docs run `50578121546`（https://github.com/exvlan/rstun/actions/runs/50578121546）：success。
+- Schedule guard run `50578121530`：success。
