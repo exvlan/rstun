@@ -79,3 +79,10 @@ $ git diff --check
 - 11 个文件：`.trellis/spec/backend/distribution.md`、`CHANGELOG.md`、`README.md`、
   `docs/book/src/turn.md`、`docs/interop-matrix.md`、`script/ci/check-docs.sh`、
   `script/lab/README.md`、`script/lab/rstun-{abuse,chaos,interop,load}.sh`。
+
+## 远端 CI（提交 `29bb221`）
+
+- CI run `50573134744`（https://github.com/exvlan/rstun/actions/runs/50573134744）：success；
+  `docs`、`contrib examples`、`helm chart`、`version pins`、`test` 矩阵、`packaging`、`deny` 等全部 success。
+- Docs run `50573134715`（https://github.com/exvlan/rstun/actions/runs/50573134715）：success。
+- Schedule guard run `50573134748`：success。
