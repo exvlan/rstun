@@ -79,3 +79,11 @@ yaml/toml ok
   version/features/dependencies/target deps 与 HEAD 相同；`Cargo.lock` 无 diff；体积数字与
   README/Dockerfile/docs/book/src/docker.md/release.yml 一致；全部本地门禁通过；范围无越界；
   活文档旧事实残留清零。
+
+## 远端 CI（提交 `56316d2`）
+
+- CI run `50581026428`（https://github.com/exvlan/rstun/actions/runs/50581026428）：success
+  （全部作业通过）。
+- Docs run `50581026363`（https://github.com/exvlan/rstun/actions/runs/50581026363）：success
+  （`docs/book/src/protocol.md` / `turn.md` 命中路径，重建并部署 Pages）。
+- Schedule guard run `50581026345`：success。
