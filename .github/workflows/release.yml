@@ -600,7 +600,7 @@ jobs:
           set -euo pipefail
           owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           {
-            echo "独立 STUN 服务器 \`rstun\`（RFC 5389 Binding；RFC 5780 需 \`--alt-listen\`）。"
+            echo "独立 STUN/TURN 服务器 \`rstun\`（RFC 5389 Binding；RFC 5780 可选：单实例 \`--alt-listen\` 或集群 \`--alt-peer\` 联邦）。"
             echo ""
             # 预发布必须**在说明里**就说清：它不会被标成 latest，也不该拿去生产。
             if [ "${PRERELEASE}" = "true" ]; then
