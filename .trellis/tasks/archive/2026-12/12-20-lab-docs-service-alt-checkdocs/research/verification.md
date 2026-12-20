@@ -59,3 +59,10 @@ $ git diff --check
 - 修改 `.trellis/spec/backend/distribution.md`、`CHANGELOG.md`、`README.md`、`contrib/k8s/service.yaml`、
   `docs/book/src/nat-discovery.md`、`docs/book/src/turn.md`、`script/ci/check-docs.sh`、`script/lab/README.md`。
 - 未改 `src/**`、`contrib/helm/**`、`Cargo.toml`/`Cargo.lock`、6 处版本钉死点取值；未执行发布动作。
+
+## 远端 CI（提交 `8095d17`）
+
+- CI run `50570562264`（https://github.com/exvlan/rstun/actions/runs/50570562264）：success；
+  `contrib examples`、`docs (check-docs + mdbook)`、`helm chart`、`version pins`、`test` 矩阵、
+  `smoke`、`packaging`、`deny` 等全部 success。
+- Docs run `50570562203`（https://github.com/exvlan/rstun/actions/runs/50570562203）：success。
