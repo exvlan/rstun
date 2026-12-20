@@ -5,6 +5,15 @@
 
 ## Unreleased
 
+### docs/issues 三分区整理
+
+- **目录分区与索引**：将已随 `26.410.109` 发布并闭环的提案
+  `docs/issues/feat-turn-udp-cross-instance-return-path.md` 移至
+  `docs/issues/closed/feat-turn-udp-cross-instance-return-path.md`（文件名与正文不变）；新增
+  `docs/issues/README.md` 与 `docs/issues/RENAME.md`（Open/Active/Closed 清单、统计与旧→新路径索引）；
+  `docs/issues/TEMPLATE.md` 补命名与三分区/移动纪律（根目录=open、`active/`=推进中、`closed/`=已闭环，
+  附随补丁放 `docs/issues/patches/`）。
+
 ### 第五轮 workflow 固定点门禁与预检/docs 契约同步
 
 - **新增 workflow 固定点门禁**：`script/ci/check-workflows.sh` 校验全部
@@ -59,7 +68,7 @@
 - **TURN lean SKIP 枚举补全**：`docs/book/src/turn.md`、`script/lab/README.md` 与
   `script/lab/rstun-turn.sh` 头部注释在 lean SKIP 枚举中补 `multi-instance-tls`/
   `multi-instance-dtls`。
-- **提案状态更新**：`docs/issues/feat-turn-udp-cross-instance-return-path.md` 顶部状态改为
+- **提案状态更新**：`docs/issues/closed/feat-turn-udp-cross-instance-return-path.md` 顶部状态改为
   「已实现 · 已随 26.410.109 正式发布」（`3d12c0d` / `876e2fd`）；历史记录不动。
 - **check-docs 指标报错提示**：未知 `rstun_*` 报错追加 `ALLOW_NON_METRIC_IDENTIFIERS` 指引
   （校验逻辑与白名单不变）。
