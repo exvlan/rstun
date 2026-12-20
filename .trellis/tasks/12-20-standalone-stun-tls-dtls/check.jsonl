@@ -1,0 +1,9 @@
+{"file": ".trellis/tasks/12-20-standalone-stun-tls-dtls/prd.md", "reason": "逐项核对需求、边界与验收标准"}
+{"file": ".trellis/tasks/12-20-standalone-stun-tls-dtls/design.md", "reason": "核对校验/ALPN/监听循环/指标作用域实现与边界"}
+{"file": ".trellis/tasks/12-20-standalone-stun-tls-dtls/implement.md", "reason": "核对改动点、测试矩阵、文档门禁与回归"}
+{"file": ".trellis/spec/backend/turn.md", "reason": "核对 TURN 安全监听未回归、独立监听边界"}
+{"file": ".trellis/spec/backend/ops.md", "reason": "核对新 flags/env/指标族与默认无指标不变"}
+{"file": ".trellis/spec/backend/auth.md", "reason": "核对鉴权/401/438 复用与回归"}
+{"file": ".trellis/spec/backend/protocol-errors.md", "reason": "核对错误码/指纹/软件属性开关路径"}
+{"file": ".trellis/spec/backend/abuse-guard.md", "reason": "核对限速/在途/反射防护与默认冻结"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "核对验收命令、测试稳定性与文档门禁"}
