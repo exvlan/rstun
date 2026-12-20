@@ -5,6 +5,24 @@
 
 ## Unreleased
 
+### 发布前文档措辞与 lab/check-docs 小修
+
+- **去发布时点措辞**：`contrib/README.md`、`docs/book/src/nat-discovery.md`、
+  `contrib/docker/compose-federation.yaml` 头部注释与 `.trellis/spec/backend/distribution.md`
+  中依赖发布时点的 `:latest` 措辞改为发布前后都成立的表述（保留 `--alt-peer` 需要
+  `26.410.111+` 或 main 构建的门槛与 `RSTUN_IMAGE` 示例值）。
+- **lab 文档校正**：`script/lab/README.md` 将 `rstun-interop.sh` 校正为 9 个可选单项
+  （7 个默认矩阵项含 `auth` + `fuzz`/`ci`，`all`/`full` 为组合入口）并补 `auth`；
+  `docs/interop-matrix.md` §1.1 用法示例与 `script/lab/rstun-interop.sh` 头部注释同步补
+  `auth`/`full`。
+- **TURN lean SKIP 枚举补全**：`docs/book/src/turn.md`、`script/lab/README.md` 与
+  `script/lab/rstun-turn.sh` 头部注释在 lean SKIP 枚举中补 `multi-instance-tls`/
+  `multi-instance-dtls`。
+- **提案状态更新**：`docs/issues/feat-turn-udp-cross-instance-return-path.md` 顶部状态改为
+  「已实现 · 已随 26.410.109 正式发布」（`3d12c0d` / `876e2fd`）；历史记录不动。
+- **check-docs 指标报错提示**：未知 `rstun_*` 报错追加 `ALLOW_NON_METRIC_IDENTIFIERS` 指引
+  （校验逻辑与白名单不变）。
+
 ### lab 文档、K8s Service 注释与 check-docs 覆盖
 
 - **TURN lab 项数与联邦文档同步**：`docs/book/src/turn.md` 与 `script/lab/README.md` 的
@@ -58,8 +76,8 @@
     （`network_mode: host`，`127.0.0.2` / `127.0.0.1` 互指、共同 `--alt-port 3479`、分片
     TCP relay 段、`RSTUN_CLUSTER_SECRET` 等环境变量注入）。既有 `contrib/docker/compose.yaml`
     仅加交叉引用注释。
-  - 示例注释与文档注明镜像版本门槛（`--alt-peer` 需 `26.410.111+` 或 main 构建，发布前
-    `:latest` 可能仍是旧版）及生产约束（真实 IP / 不同主机、`listen IP == cluster-peer IP`、
+  - 示例注释与文档注明镜像版本门槛（`--alt-peer` 需 `26.410.111+` 或 main 构建；若所用
+    `:latest` 尚未包含联邦特性，请 pin 固定 tag 或改用 main 构建）及生产约束（真实 IP / 不同主机、`listen IP == cluster-peer IP`、
     共同 `altPort`、放行 `altPort/udp`）。`contrib/README.md`、`docs/book/src/nat-discovery.md`、
     `README.md` 部署清单与 `.trellis/spec/backend/distribution.md` 同步。
 

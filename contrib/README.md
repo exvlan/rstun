@@ -83,8 +83,8 @@ k8s 示例：[`k8s/multi-instance.yaml`](./k8s/multi-instance.yaml)（两 Deploy
 - 每个参与者放行 `listen_ipv4:alt_port/udp`（`3479/udp`）；集群端口（`34970`）需成员间可达；
   `--alt-peer` 需要非空 `--cluster-secret`（示例经 `RSTUN_CLUSTER_SECRET` 环境变量注入，不进 args）。
 - `--tcp` 下联邦成员的 TCP Binding 不返回 RFC 5780 属性（RFC 5780 只走 UDP）。
-- **镜像门槛**：`--alt-peer` 需要 `26.410.111+`（或自行构建 main）；发布前 `:latest` 可能仍是不支持
-  联邦的旧镜像。
+- **镜像门槛**：`--alt-peer` 需要 `26.410.111+`（或自行构建 main）；若所用 `:latest` 尚未包含
+  联邦特性，请改用固定版本 tag（`26.410.111+`）或自行构建的 main 镜像。
 
 ## 包管理器（只发 lean）
 
@@ -147,8 +147,8 @@ curl -s http://127.0.0.1:9100/healthz
 > 这是**同机 loopback 演示**（127.0.0.2 只在 Linux 回环可用）。生产请让每个成员位于不同主机 /
 > netns 并使用真实可达 IP，同时保持 `listen IP == cluster-peer 里自己的 IP`、共同 `altPort`、
 > 放行 `altPort/udp`（`3479/udp`）与 relay 段，并把上面的 `change-me` 凭据替换掉。
-> `RSTUN_IMAGE` 默认 `ghcr.io/exvlan/rstun:latest`；`26.410.111` 尚未发布时改用自行构建的 main
-> 镜像 tag（`--alt-peer` 需要含联邦特性的镜像；发布前 `:latest` 可能仍是旧版）。
+> `RSTUN_IMAGE` 默认 `ghcr.io/exvlan/rstun:latest`；若所用 `:latest` 尚未包含联邦特性，请用
+> `26.410.111+` 的固定版本 tag（如上例）或自行构建的 main 镜像（`--alt-peer` 需要含联邦特性的镜像）。
 > 若本机 3478/3479/34970/9100 任一端口已被占用（例如系统 turnserver 占着 `127.0.0.1:3478`），
 > 先停掉占用或同时调整两个实例的 loopback IP/端口 —— 并保持 `listen IP` 与 `cluster-peer`
 > 里自己的 IP 同步。
@@ -192,7 +192,7 @@ kubectl get pods -l app=rstun-federation -w      # READY 0/1 → 1/1 表示 read
 
 > 需把 `NODE_A` / `NODE_B` 替换成节点具体 IPv4（`nodeSelector` 同步为实际节点名），并放行节点
 > 防火墙/安全组：3478/udp+tcp、3479/udp、34970/tcp+udp、relay 段；9100/tcp 限制来源。镜像需要
-> `26.410.111+` 或 main 构建（发布前 `:latest` 可能仍是不支持联邦的旧版）。`--tcp` 下联邦成员的
+> `26.410.111+` 或 main 构建（若 `:latest` 尚未包含联邦特性，请用固定版本 tag）。`--tcp` 下联邦成员的
 > TCP Binding 不返回 RFC 5780 属性。plain 多实例（无联邦）见 [`k8s/multi-instance.yaml`](./k8s/multi-instance.yaml)。
 
 `/healthz` 与 `/metrics` 只有 L3/L4 保护（端点自己不做鉴权），限源是必须的：

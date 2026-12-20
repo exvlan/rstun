@@ -5,7 +5,7 @@
 # `rstun-abuse.sh` 的门禁）。
 #
 # 用法：
-#   bash script/lab/rstun-turn.sh                  # 全部项（lean 构建：tls/dtls 标 SKIP）
+#   bash script/lab/rstun-turn.sh                  # 全部项（lean 构建：tls/dtls/multi-instance-tls/multi-instance-dtls/cert-reload/cert-poll 标 SKIP）
 #   bash script/lab/rstun-turn.sh --port 34980     # 端口基准（默认 34980）
 #   bash script/lab/rstun-turn.sh --no-build       # 复用 target/debug/rstun（探测其 feature）
 #   bash script/lab/rstun-turn.sh --tls --dtls     # 只跑 TLS/DTLS 项（自动 --features full 构建）
@@ -20,9 +20,10 @@
 #                                                  # 字节冻结对照的基线提交（默认 cad4fa2）
 #
 # 构建：默认 lean（`cargo build`，无 tls/dtls feature）。`--tls` / `--dtls` /
-# `--only tls|dtls|cert-reload|cert-poll|coturn` 会自动用 `cargo build --features full` 构建；`--no-build`
-# 时探测现有二进制是否带 feature。lean 下 tls/dtls 项记 SKIP（不是失败），
-# coturn 项的 TLS/DTLS 对照行同样跳过。
+# `--only tls|dtls|multi-instance-tls|multi-instance-dtls|cert-reload|cert-poll|coturn` 会自动用
+# `cargo build --features full` 构建；`--no-build`
+# 时探测现有二进制是否带 feature。lean 下 tls/dtls/multi-instance-tls/multi-instance-dtls/cert-reload/cert-poll
+# 项记 SKIP（不是失败），coturn 项的 TLS/DTLS 对照行同样跳过。
 #
 # frozen 基线约定：`FROZEN_BASE` 是指「本次改动之前」的提交。基线二进制会用
 # `RSTUN_BUILD_VERSION=<当前二进制的版本串>` 重新构建，因此**版本号 bump 不会让

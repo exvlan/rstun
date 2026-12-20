@@ -41,9 +41,11 @@ bash script/lab/rstun-interop.sh webrtc-stun     # Rust 第三方（webrtc-rs）
 bash script/lab/rstun-interop.sh coturn          # coturn 双向
 bash script/lab/rstun-interop.sh stun-types      # dev-dep 双向
 bash script/lab/rstun-interop.sh rfc5769         # RFC 5769 向量
+bash script/lab/rstun-interop.sh --item auth   # 长期凭据鉴权（401 → MESSAGE-INTEGRITY → 200）
 bash script/lab/rstun-interop.sh fuzz --fuzz-seconds 600
 bash script/lab/rstun-interop.sh ci              # 本地复现 CI 矩阵步骤
-bash script/lab/rstun-interop.sh all             # 除 fuzz/ci 外全部
+bash script/lab/rstun-interop.sh all             # 除 fuzz/ci 外全部（含 auth）
+bash script/lab/rstun-interop.sh full            # all + fuzz(600s) + ci
 ```
 
 设计要点：
@@ -357,6 +359,7 @@ bash script/lab/rstun-interop.sh webrtc-stun
 bash script/lab/rstun-interop.sh coturn
 bash script/lab/rstun-interop.sh stun-types
 bash script/lab/rstun-interop.sh rfc5769
+bash script/lab/rstun-interop.sh --item auth
 
 # 3) fuzz 10 分钟
 bash script/lab/rstun-interop.sh fuzz --fuzz-seconds 600

@@ -145,7 +145,7 @@ rstun server \
 验收：
 
 ```bash
-bash script/lab/rstun-turn.sh            # 30 项（lean 构建：tls/dtls/cert-reload/cert-poll 标 SKIP）
+bash script/lab/rstun-turn.sh            # 30 项（lean 构建：tls/dtls/multi-instance-tls/multi-instance-dtls/cert-reload/cert-poll 标 SKIP）
                                          #   启动失败/中继/401+438/生命周期/441/RAF(-X 成功、
                                          #   -x 440)/DF(-g 中继 + tcpdump 记录 DF)/IPv6 relay/
                                          #   通配回环/permission 508/486/端口 508/
@@ -204,7 +204,7 @@ rstun server --listen 127.0.0.1:3478 --turn   --realm example.org --auth-secret 
 > 同机多实例会拿到同一主机主 IP，`XOR-RELAYED-ADDRESS` 就不再是归属实例自己的地址。
 
 观测只靠日志字段（`cluster=forward peer_instance=<id>`、`session=<n>`）：`/metrics` 的标签集合不变
-（每实例仍是本进程视角，全局上限 = N × 单实例配置）。验收（lean 下 TLS/DTLS 项 SKIP）：
+（每实例仍是本进程视角，全局上限 = N × 单实例配置）。验收（lean 下 TLS/DTLS/multi-instance-tls/multi-instance-dtls/cert-reload/cert-poll 项 SKIP）：
 
 ```bash
 bash script/lab/rstun-turn.sh --only multi-instance-udp         # 两实例同一 5 元组：控制面 + PUSH_DATA + connected UDP 入口回推

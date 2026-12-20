@@ -1,6 +1,6 @@
 # feat: 多实例 TURN 明文 UDP 的 owner→client 数据面应经入口回推（PUSH_CLIENT）
 
-- **状态**：已实现 · 闭环（2026-12-18；工作区改动，待 rstun owner 复核提交）
+- **状态**：已实现 · 已随 26.410.109 正式发布（2026-12-18 合入：`3d12c0d` / `876e2fd`；post-release-verify 14/14）
 - **范围**：后端（rstun TURN 多实例数据面）
 - **关联**：提出方工作区 `/data/project/exvlan`；跟踪任务 `.trellis/tasks/archive/2026-12/12-18-rstun-prod-multi-instance/`（证据：`research/acceptance-2026-12-18.md`）；对端版本 `26.410.108+5b88fc`（镜像 digest `sha256:8d9cd5797400c7a722e3d9ce9c429f006a2c9f5d49efc0e508192dd691f33ddf`）；实施任务 `.trellis/tasks/12-18-turn-udp-return-path/`
 - **日期**：2026-12-18

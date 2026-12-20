@@ -361,7 +361,11 @@ for path in md_files:
     for name in sorted(set(re.findall(r"\brstun_[a-z][a-z0-9_]*[a-z0-9]\b", text))):
         if name in metric_names or name in CONDITIONAL_METRICS or name in ALLOW_NON_METRIC_IDENTIFIERS:
             continue
-        fail(f"{rel(path)}: 提到了指标 `{name}`，但 `--turn` 实例的 /metrics 里没有")
+        fail(
+            f"{rel(path)}: 提到了指标 `{name}`，但 `--turn` 实例的 /metrics 里没有"
+            "（若是非指标标识符如 CI job 名、JSON 字段，请加进 check-docs.sh 的 "
+            "ALLOW_NON_METRIC_IDENTIFIERS 并写理由）"
+        )
 
 
 # ---- 4. 链接与锚点 ---------------------------------------------------------

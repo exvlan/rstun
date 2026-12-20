@@ -185,8 +185,8 @@
    同一份 RSA 材料再开 `--turn-dtls-listen` → 启动失败。
 9. **lean 构建拒绝 secure flag**：`--turn-tls-listen` → 错误含 `` `tls` feature ``；
    `--turn-dtls-listen` → 错误含 `` `dtls` feature ``（`#[cfg(not(feature = …))]` 单测）。
-10. **脚本**：`rstun-turn.sh` 默认用 lean 构建，`tls`/`dtls`/`cert-reload`/`cert-poll` 项记 SKIP 并说明；
-   `--tls`/`--dtls`（或 `--only tls|dtls|cert-reload|cert-poll|coturn`）自动 `--features full` 构建；
+10. **脚本**：`rstun-turn.sh` 默认用 lean 构建，`tls`/`dtls`/`multi-instance-tls`/`multi-instance-dtls`/`cert-reload`/`cert-poll` 项记 SKIP 并说明；
+   `--tls`/`--dtls`（或 `--only tls|dtls|multi-instance-tls|multi-instance-dtls|cert-reload|cert-poll|coturn`）自动 `--features full` 构建；
    `--no-build` 时探测二进制是否带 feature（读启动错误里的 feature 名，不猜）。
 11. **热载成功**：`reload_swaps_atomically_and_keeps_the_old_material_on_failure`
    （成功换 `Arc`、失败保持同一 `Arc` 且只计一次 failed）；

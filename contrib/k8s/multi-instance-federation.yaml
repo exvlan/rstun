@@ -31,8 +31,8 @@
 #     as any member participates in federation.
 #
 # Image: --alt-peer is only understood by rstun 26.410.111+ (or a build of
-# main). `:latest` may still resolve to an older image until that release is
-# published — pin the tag (or build main) for real federation deployments.
+# main). If the `:latest` tag does not yet include federation support, pin a
+# `26.410.111+` tag or build main instead.
 #
 # Replace NODE_A / NODE_B with each node's concrete IPv4 address (and keep the
 # nodeSelector values in sync with the actual node hostnames). Open the node

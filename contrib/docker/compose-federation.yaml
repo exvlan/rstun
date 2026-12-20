@@ -17,8 +17,9 @@
 #   * `--tcp` 下联邦成员的 TCP Binding 不返回 RFC 5780 属性（RFC 5780 只走 UDP）。
 #
 # 镜像版本门槛：`--alt-peer` 需要包含联邦特性的镜像（`26.410.111+`，或自行构建 main）；
-# 发布前 `:latest` 可能仍是不支持联邦的旧版本 —— 用 `RSTUN_IMAGE=ghcr.io/exvlan/rstun:<tag>`
-# 覆盖。集群帧密钥与 TURN 认证只经 `RSTUN_*` 环境变量注入，不写进 command/args。
+# 若所用 `:latest` 尚未包含联邦特性，用 `RSTUN_IMAGE=ghcr.io/exvlan/rstun:<tag>` 指定
+# `26.410.111+` 的固定版本 tag 或自行构建的 main 镜像。集群帧密钥与 TURN 认证只经
+# `RSTUN_*` 环境变量注入，不写进 command/args。
 #
 # plain 单服务示例见 `contrib/docker/compose.yaml`。
 #

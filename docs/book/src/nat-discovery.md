@@ -198,8 +198,8 @@ bash script/lab/rstun-turn.sh --only rfc5780-federation-ring   # 三实例环 a�
 
 部署前注意（细节见 [`contrib/README.md`](../../../contrib/README.md) 与对应 YAML 头部注释）：
 
-- **镜像门槛**：`--alt-peer` 需要 `26.410.111+` 或自行构建 main；发布前 `:latest` 可能仍是不支持
-  联邦的旧镜像。
+- **镜像门槛**：`--alt-peer` 需要 `26.410.111+` 或自行构建 main；若所用 `:latest` 尚未包含
+  联邦特性，请改用固定版本 tag（`26.410.111+`）或自行构建的 main 镜像。
 - **`--listen` 必须是具体 IPv4**（不能是 `0.0.0.0`），且与自己在 `--cluster-peer` 里的 IP 一致；
   所有参与者共用同一个**显式** `--alt-port`，并放行 `listen_ipv4:alt_port/udp`。
 - **同机 loopback 只是演示**：生产应让每个成员位于不同主机 / netns 并使用真实可达 IP；无论哪种

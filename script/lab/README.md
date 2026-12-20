@@ -13,10 +13,10 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| [`rstun-interop.sh`](./rstun-interop.sh) | 互操作矩阵单入口：8 个项，可单项跑也可一次跑完 |
+| [`rstun-interop.sh`](./rstun-interop.sh) | 互操作矩阵单入口：9 个可选单项（7 个默认矩阵项 `probe`/`pion`/`webrtc-stun`/`coturn`/`stun-types`/`rfc5769`/`auth` + `fuzz`/`ci`；`all`/`full` 为组合入口），可单项跑也可一次跑完 |
 | [`rstun-interop-probe.py`](./rstun-interop-probe.py) | 只用 python3 标准库的协议探针（逐条 `ok:` / `FAIL:` 断言） |
 | [`rstun-abuse.sh`](./rstun-abuse.sh) | 抗滥用对照：关/开限速、单源洪水、28/40 字节反射尝试、allow/deny、TCP 洪水 |
-| [`rstun-turn.sh`](./rstun-turn.sh) | TURN 验收（30 项）：中继 / 生命周期 / 441 / 508 / 486 / **多实例（`--cluster-*`：UDP / TCP / TLS / DTLS / RFC 6062 各一项，两实例 + 假 LB）** / **RFC 5780 联邦（`--alt-peer`：两实例互指环 / 三实例有向环）** / **TLS / DTLS** / **REST 凭据** / **带宽配额** / 回收 / 字节冻结 / coturn 对照。默认 lean 构建（tls/dtls 项 SKIP）；`--tls`/`--dtls` 自动 `--features full` 构建 |
+| [`rstun-turn.sh`](./rstun-turn.sh) | TURN 验收（30 项）：中继 / 生命周期 / 441 / 508 / 486 / **多实例（`--cluster-*`：UDP / TCP / TLS / DTLS / RFC 6062 各一项，两实例 + 假 LB）** / **RFC 5780 联邦（`--alt-peer`：两实例互指环 / 三实例有向环）** / **TLS / DTLS** / **REST 凭据** / **带宽配额** / 回收 / 字节冻结 / coturn 对照。默认 lean 构建（`tls`/`dtls`/`multi-instance-tls`/`multi-instance-dtls`/`cert-reload`/`cert-poll` 项 SKIP）；`--tls`/`--dtls` 自动 `--features full` 构建 |
 | [`rstun-turn-probe.py`](./rstun-turn-probe.py) | 有状态 TURN 客户端（标准库）：`lifecycle` / `relay` / `auth` / `wrong-user` / `loopback` / `permission-limit` / `rest` / `multi-instance` / `tcp-control` / `tcp-relay` / `tcp-relay-passive` / `rfc5780-federation`（RFC 5780 联邦：`--server-b`/`--server-c` 多成员四路 CHANGE-REQUEST + `--alt-port`，`--peer-down` 断言对端停机后回 500），同一步骤可对 coturn 与 rstun 各跑一次再 diff |
 | [`rstun-turn-lb.py`](./rstun-turn-lb.py) | 多实例 lab 的假 UDP LB：逐包轮转（`--sticky` 时按客户端固定后端，DTLS 用）、每客户端一个上游 socket（后端看到稳定的 5 元组），回程经 LB 转发 |
 | [`rstun-turn-tcp-lb.py`](./rstun-turn-tcp-lb.py) | 多实例 lab 的假 TCP LB：逐连接轮转、双向字节转发（TLS 字节透明），每条路由写一行 `route … -> backend` |
@@ -35,12 +35,12 @@ bash script/lab/rstun-interop.sh all           # 除 fuzz/ci 外全部（42 项�
 bash script/lab/rstun-interop.sh full          # all + fuzz(600s) + ci
 ```
 
-单项：`probe` / `pion` / `webrtc-stun` / `coturn` / `stun-types` / `rfc5769` / `fuzz` / `ci`。
+单项：`probe` / `pion` / `webrtc-stun` / `coturn` / `stun-types` / `rfc5769` / `auth`（目前需用 `--item auth` 指定）/ `fuzz` / `ci`。
 
 TURN 验收（自起自停；TLS/DTLS 用 `openssl` 自签证书，REST 用探针 + `uclient -W`）：
 
 ```bash
-bash script/lab/rstun-turn.sh              # 全部 30 项（lean 构建；tls/dtls 记 SKIP 并说明）
+bash script/lab/rstun-turn.sh              # 全部 30 项（lean 构建；tls/dtls/multi-instance-tls/multi-instance-dtls/cert-reload/cert-poll 记 SKIP 并说明）
 bash script/lab/rstun-turn.sh --tls        # 只跑 TLS（自动 --features full 构建；s_client + uclient -S -t）
 bash script/lab/rstun-turn.sh --dtls       # 只跑 DTLS（自动 --features full；s_client -dtls1_2 + uclient -S）
 bash script/lab/rstun-turn.sh --only rest  # REST：有效 / 过期 401 / 错 secret 401 / label 含 ':'
