@@ -16,7 +16,7 @@
 
 services:
   rstun:
-    image: ghcr.io/exvlan/rstun:26.410.110
+    image: ghcr.io/exvlan/rstun:26.410.111
     container_name: rstun
     network_mode: host
     restart: unless-stopped

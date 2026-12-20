@@ -106,7 +106,7 @@ image:
   repository: ghcr.io/exvlan/rstun
   # 默认 tag 跟随 values/release-prep；`--cluster-*` 从 26.410.108 起才有，
   # RFC 5780 联邦（`--alt-peer`）需要 26.410.111+ 或自行构建 main。
-  tag: "26.410.110"
+  tag: "26.410.111"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
