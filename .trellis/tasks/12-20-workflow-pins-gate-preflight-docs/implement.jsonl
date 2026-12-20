@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "质量门禁契约/静态门禁与测试要求"}
+{"file": ".trellis/spec/backend/release-artifacts.md", "reason": "发版预检描述与流程"}
+{"file": ".trellis/spec/backend/distribution.md", "reason": "docs.yml 触发契约"}
+{"file": ".trellis/tasks/12-20-workflow-pins-gate-preflight-docs/prd.md", "reason": "本任务需求与验收"}
+{"file": ".trellis/tasks/12-20-workflow-pins-gate-preflight-docs/design.md", "reason": "check-workflows 设计与接入"}
