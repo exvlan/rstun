@@ -54,3 +54,10 @@ workflow yaml + action SHA ok
 - 修改 `.trellis/spec/backend/{distribution,quality-gates}.md`、`CHANGELOG.md`
 - 未改 `src/**`、`contrib/helm/**`、`Cargo.toml`/`Cargo.lock`、6 处版本钉死点取值；
   未执行任何正式发布动作。
+
+## 远端 CI（提交 `8fc2327`）
+
+- CI run `50569031622`（https://github.com/exvlan/rstun/actions/runs/50569031622）：success；
+  其中新增 `contrib examples (k8s yaml + compose)` job success，`docs`/`helm`/`version pins`/
+  `test` 矩阵/`smoke`/`packaging` 等全部 success。
+- Docs run `50569031610`（https://github.com/exvlan/rstun/actions/runs/50569031610）：success。
