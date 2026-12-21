@@ -4,7 +4,8 @@
 
 ## 发版前
 
-- [ ] `version` 输入与 `Cargo.toml` 的 `version` 一致
+- [ ] `release-preflight` 的 `version` 输入等于**当前** `Cargo.toml` 的 `version`（bump 之前；只读预检，不 bump）
+- [ ] `release-prep` 的 `version` 输入是严格大于当前 `Cargo.toml` 的**目标新版本**；先 `dry_run=true` 看 diff，确认后才 `dry_run=false`
 - [ ] 是**重发**吗？tag 不会自动移动 —— 确认 tag ↔ 资产 ↔ digest 指向同一 commit
 - [ ] 报给下游的是 **manifest list digest**（amd64+arm64），不是单架构
 - [ ] 拉镜像的机器有凭证吗（新包默认 private）

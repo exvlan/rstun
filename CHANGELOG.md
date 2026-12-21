@@ -5,7 +5,87 @@
 
 ## Unreleased
 
-（下一版条目写在这里；`release-prep` 会把它收口为版本段。）
+### STUN 合规与 RFC 8489 鉴权
+
+- **300 Try Alternate 双模式**：默认严格模式仅在鉴权成功（请求带有效 `USERNAME`/`USERHASH` +
+  `MESSAGE-INTEGRITY` 或 `MESSAGE-INTEGRITY-SHA256`）后返回 `300`，响应按请求选择单一完整性属性
+  签名，且 `ALTERNATE-SERVER` 必须与请求源同址族；未配置鉴权时 `--alternate-server` 启动拒绝。
+  新增 `--alternate-allow-anonymous`（`RSTUN_ALTERNATE_ALLOW_ANONYMOUS`，默认关，需配合
+  `--alternate-server`），显式保留鉴权前未签名 `300` 的 legacy 行为（已登记 RFC 偏离）。
+- **RFC 5780 与 MI 后属性**：处于 RFC 5780 响应路径的成功响应同时包含 `MAPPED-ADDRESS` 与
+  `XOR-MAPPED-ADDRESS`；无可用 alternate 地址/端口的 UDP `CHANGE-REQUEST` 返回 `420` +
+  `UNKNOWN-ATTRIBUTES(0x0003)`；单实例 `--alt-listen --tcp` 绑定四个地址使 `OTHER-ADDRESS` 可达；
+  `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256` 之后的属性按 RFC 忽略（仅保留 MI-SHA256 /
+  FINGERPRINT 例外）；反射防护 allowance 调整为 48 字节。
+- **RFC 8489 鉴权合规**：短期凭据支持 `MESSAGE-INTEGRITY-SHA256`（HMAC-SHA256），长期请求按
+  `MI-SHA256` 优先校验；响应只输出与请求匹配的**单一**完整性属性；长期 `NONCE` 增加 RFC 8489
+  nonce cookie 与安全特性位（Password algorithms + Username anonymity），并绑定源 IP:port 与广告
+  算法列表；`PASSWORD-ALGORITHMS` 协商不匹配/降级回 `400`；长期检查顺序对齐
+  `400 → 401(nonce) → 400(bid-down) → 401(身份/MAC) → 438(过期)`；`--auth-require-sha256` 继续
+  区分 legacy MD5（401）与显式非法 MD5（400）。文档术语改为 RFC 8265 OpaqueString 口径并注明
+  当前按 UTF-8 字节原样使用、未做规范化。
+- **RFC SHOULD/边缘兼容**：新增 `--rfc3489-compat`（`RSTUN_RFC3489_COMPAT`，默认关），仅在普通
+  明文 UDP 接受无 magic cookie 的经典 RFC 3489 Binding 请求，经典响应原样复制请求 `bytes[4..8]`
+  并回显 `bytes[8..20]`（经典 transaction id），且只带 `MAPPED-ADDRESS`；经典未知必需属性（含
+  `CHANGE-REQUEST` / `RESPONSE-ADDRESS`）返回经典 `420`；与鉴权、`--turn`、`--alternate-server`/
+  `--alternate-allow-anonymous` 组合启动失败。独立 STUN DTLS 与 TURN DTLS 对无 magic cookie 的合法
+  请求返回 `500`（indication 静默丢弃，`--rfc3489-compat` 不作用于 DTLS）。认证属性按 RFC 8489
+  长度/UTF-8 边界校验（`USERNAME` <509 UTF-8 字节、`REALM`/`NONCE`/`SOFTWARE`/reason 短语 <128
+  字符），补齐 `USERHASH`/legacy MD5 与截断 `MI-SHA256` 边缘语义；非 Binding 请求返回
+  `<method> Error Response 400` 已在协议文档登记为已知偏离（RFC 5389 §7.3 要求静默丢弃）；
+  OpaqueString/PRECIS 规范化、domain 形式 `ALTERNATE-SERVER` 等未实现边界亦已在协议文档登记。
+- **响应兼容开关**：新增 `--fingerprint`（`RSTUN_FINGERPRINT`，默认关）在 STUN Binding 成功及
+  常规错误响应（200/300/400/401/420/438/反射 400）末尾追加 RFC 5389 `FINGERPRINT`（`500` 固定
+  40 字节与 TURN 响应不变）；新增 `--no-software-attribute`（`RSTUN_NO_SOFTWARE_ATTRIBUTE`，默认
+  关）省略 STUN Binding 成功响应的 `SOFTWARE`（TURN 响应仍带）。为 TURN TLS/DTLS 监听上的 STUN
+  Binding 路径补齐真实连接与 401→签名 200 测试。
+
+### 独立 STUN over TLS/DTLS 与 ALPN
+
+- 新增可重复 `--stun-tls-listen <ADDR>` / `--stun-dtls-listen <ADDR>`（env
+  `RSTUN_STUN_TLS_LISTEN` / `RSTUN_STUN_DTLS_LISTEN`），无需 `--turn` 或凭据；事件循环复用 STUN
+  Binding 决策路径、限速/在途与分帧，**不**参与 TURN 集群 ownership/端口校验。
+- 四类安全监听（TURN/STUN × TLS/DTLS）共享 `--tls-cert` + `--tls-key` 成对材料与
+  `--tls-cert-poll` 热加载；STUN TLS 按 RFC 7443 通告 ALPN `stun.nat-discovery`（TURN TLS 为
+  `stun.turn`），无 ALPN 仍兼容握手、仅不匹配 ALPN 握手失败；DTLS 不协商 ALPN（专用端口）。
+  `/metrics` 按配置角色输出 `rstun_stun_tls_*` / `rstun_turn_tls_*` 证书与重载指标；新监听计入
+  `/healthz` listener 数。
+
+### 运维模式与 coturn 对等
+
+- 新增三个默认关闭的运维开关（均映射 `RSTUN_*`，CLI 优先，启动校验先于任何绑定并打印启用日志）：
+  - `--allow-anonymous-stun`（`RSTUN_ALLOW_ANONYMOUS_STUN`，需 `--turn`）：配了凭据/TURN 时仍将
+    所有传输上的 STUN Binding 作为匿名请求处理（未签名 200，不查凭据/不增 auth 计数），TURN 方法、
+    ChannelData 与 REST 仍强制长期凭据；拒绝与 `--no-stun`、`--alternate-server` /
+    `--alternate-allow-anonymous` 共存。
+  - `--no-stun`（`RSTUN_NO_STUN`，需 `--turn`）：TURN-only，所有入口（明文 UDP/TCP、TURN
+    TLS/DTLS）的现代 Binding 请求无响应（准入通过计 `ignored`，限速/在途仍生效，stream 连接保持
+    打开供后续 TURN）；TURN DTLS 无 cookie 的 Binding 也不再回 `500`，无 cookie 的 TURN 请求仍
+    回 `500`；拒绝与 STUN-only/响应/反射/转发选项共存。
+  - `--no-udp`（`RSTUN_NO_UDP`）：不绑定普通明文 UDP 监听（TURN 中继内部 UDP 与显式
+    `--turn-dtls-listen`/`--stun-dtls-listen` 保留），要求至少保留一个其他客户端入口（`--tcp` 或
+    任一 TURN/STUN TLS/DTLS 监听）；拒绝与 `--rfc3489-compat`、RFC 5780 `--alt-listen` /
+    `--alt-peer` / `--alt-port` 共存。
+- 文档补充与 coturn 的对应关系：rstun 配凭据默认保护 Binding 等价 `--secure-stun`，匿名 Binding
+  用 `--allow-anonymous-stun`；`--no-tcp`/`--no-tls`/`--no-dtls` 对应不传对应 opt-in 监听开关、
+  `--stun-only` 对应不传 `--turn`。
+
+### 兼容性与升级注意
+
+- 所有新增开关默认关闭；默认路径（无新 flag、无凭据、无 TURN）的 Binding 响应字节冻结、监听集合、
+  指标与 env 行为不变。
+- RFC 8489 nonce 格式升级后，旧版签发的 22 字符 nonce 失效（客户端收到 401 后自动重试）；legacy
+  长期客户端继续可用并得到 `MESSAGE-INTEGRITY` 响应。`--rfc3489-compat` 仅为显式兼容开关，默认
+  仍拒绝无/错 magic cookie 的报文。
+- 未新增运行期依赖；不改变 TURN 中继状态机、带宽配额、集群归属/联邦、安全监听证书轮换的默认语义。
+
+### 发布说明与文档
+
+- Release 说明开场白修正为「独立 STUN/TURN 服务器」并同步 RFC 5780 联邦（单实例 `--alt-listen` 或
+  集群 `--alt-peer`）口径。
+- 同步 `docs/book/src/{cli,protocol,auth,turn,faq,nat-discovery,rate-limit}.md`、`README.md`、
+  `docs/interop-matrix.md`、`script/lab/*` 与后端规格；测试计数 lean **418** / full **446**，
+  `check-docs --no-build` 扫描 23 个 markdown / 2 个 help 片段 / 63 个 flag / 20 个指标。
 
 ## 26.410.111
 

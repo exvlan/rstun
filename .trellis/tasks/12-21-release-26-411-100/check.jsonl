@@ -1,0 +1,13 @@
+{"file": ".trellis/tasks/12-21-release-26-411-100/prd.md", "reason": "逐项核对发布内容完整性、文档校正、只读边界与验收标准"}
+{"file": ".trellis/tasks/12-21-release-26-411-100/design.md", "reason": "核对 preflight/prep 版本语义、CHANGELOG 分组与文档改动点"}
+{"file": ".trellis/tasks/12-21-release-26-411-100/implement.md", "reason": "核对执行清单、验证命令与未执行正式发布的边界"}
+{"file": ".trellis/tasks/12-21-release-26-411-100/research/release-audit.md", "reason": "核对基线与自 .111 变更是否被准确汇总"}
+{"file": ".trellis/spec/backend/release-artifacts.md", "reason": "核对发布流程文档校正与现有 workflow/脚本断言一致"}
+{"file": ".trellis/spec/guides/release-split-checklist.md", "reason": "核对发布前清单版本输入与确认门描述"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "核对测试计数/文档门禁/静态门禁描述"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-stun-p1-compliance/research/verification.md", "reason": "核对 P1 条目无错写/漏写"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-stun-p2-parity/research/verification.md", "reason": "核对 P2 条目无错写/漏写"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-rfc8489-auth-compliance/research/verification.md", "reason": "核对 RFC 8489 条目与升级注意"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-standalone-stun-tls-dtls/research/verification.md", "reason": "核对独立 STUN TLS/DTLS 条目与边界"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-rfc-should-edge-compat/research/verification.md", "reason": "核对 RFC SHOULD/边缘兼容条目与计数"}
+{"file": ".trellis/tasks/archive/2026-12/12-21-coturn-ops-parity/research/verification.md", "reason": "核对 coturn 运维对等条目与默认关闭说明"}

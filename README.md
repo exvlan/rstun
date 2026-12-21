@@ -138,12 +138,14 @@ cargo install rstun --features full       # crates.io（完整版）
 
 ### 发版：preflight → release-prep → release → post-release-verify
 
-发版前先跑一次**只读预检**（Actions → **Release preflight** → Run workflow，`version` 填同一个号）：
+发版前先对**当前** `Cargo.toml` 版本跑一次只读预检（Actions → **Release preflight** → Run workflow，
+`version` 填当前版本、即 bump 之前的值，与 `Cargo.toml` 的 `version` 一致；预检不会改版本）：
 版本钉死点 → 单测 + clippy + fmt（lean/full）→ 静态门禁（文档漂移 / Helm chart / contrib 示例 /
 workflow 固定点）→ 42 项互操作 → TURN lean + full（含 `frozen` 字节冻结）→ SBOM → deb → brew 渲染 →
 `cargo publish --dry-run`；任何一段没绿就先修，别发。
 
-预检全绿后用 **Release prep**（Actions → Release prep）一次性做完机械动作：bump `Cargo.toml` + 刷新
+预检全绿后用 **Release prep**（Actions → Release prep，`version` 填严格大于当前 `Cargo.toml` 的
+**目标新版本**，格式为 `YY.QMM.Mmpp`）一次性做完机械动作：bump `Cargo.toml` + 刷新
 `Cargo.lock` → `## Unreleased` 收口 → 6 处版本钉死点 → 自检 → commit + push → tag `rstun-v<version>` →
 dispatch `release.yml`（固定从该 tag 的树构建，保证资产里的 `+sha6` 与 tag 一致）。`dry_run` **默认 true**：
 先只打印要改的 diff 与计划，确认后把它设为 `false` 重跑。新版本必须**严格大于**当前版本，tag 已存在

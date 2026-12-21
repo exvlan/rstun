@@ -1,0 +1,14 @@
+{"file": ".trellis/tasks/12-21-release-26-411-100/prd.md", "reason": "本任务目标、发布内容范围、文档校正要求与验收标准"}
+{"file": ".trellis/tasks/12-21-release-26-411-100/design.md", "reason": "发布流程事实、CHANGELOG 分组与文档改动设计"}
+{"file": ".trellis/tasks/12-21-release-26-411-100/implement.md", "reason": "实施顺序、核对点与只读验证命令"}
+{"file": ".trellis/tasks/12-21-release-26-411-100/research/release-audit.md", "reason": "基线、版本占用查询、自 .111 变更清单与 preflight 版本偏差证据"}
+{"file": ".trellis/spec/backend/release-artifacts.md", "reason": "发布物/版本/签名/preflight/release-prep/post-release-verify 契约"}
+{"file": ".trellis/spec/guides/release-split-checklist.md", "reason": "发布前/发布后核对清单"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "测试计数、文档门禁与发布前静态门禁口径"}
+{"file": ".trellis/spec/backend/distribution.md", "reason": "文档/版本钉死点/docs.yml 触发与分发口径"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-stun-p1-compliance/research/verification.md", "reason": "P1 STUN 合规修复验证摘要与计数"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-stun-p2-parity/research/verification.md", "reason": "P2 STUN 对等小项验证摘要与计数"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-rfc8489-auth-compliance/research/verification.md", "reason": "RFC 8489 鉴权合规验证摘要与升级说明"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-standalone-stun-tls-dtls/research/verification.md", "reason": "独立 STUN TLS/DTLS 监听与 ALPN 验证摘要"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-rfc-should-edge-compat/research/verification.md", "reason": "RFC SHOULD/边缘兼容验证摘要与计数"}
+{"file": ".trellis/tasks/archive/2026-12/12-21-coturn-ops-parity/research/verification.md", "reason": "coturn 运维对等验证摘要与计数"}
