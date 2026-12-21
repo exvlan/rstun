@@ -113,11 +113,15 @@ helm 段会在 Ubuntu + helm v3.16.4 下实际执行该门禁。本任务未改 
 ## 5. 提交后 CI / Docs / Schedule guard
 
 - 实现/验证提交：`0982ff3 docs(release): 准备 26.411.100 发布`（`HEAD=origin/main=0982ff3`）。
-- CI run `50856549663`：首轮 `smoke ipv6 (macos-latest)` 在 15 分钟后 `cancelled` 且 steps 为空
-  （GitHub hosted runner 供给失败，非代码/文档失败）；按 `quality-gates.md` §4 既有规程
+- 第一轮 CI run `50856549663`：首轮 `smoke ipv6 (macos-latest)` 在 15 分钟后 `cancelled` 且
+  steps 为空（GitHub hosted runner 供给失败，非代码/文档失败）；按 `quality-gates.md` §4 既有规程
   `gh run rerun --failed` 后**全绿**（macOS IPv6 冒烟 50s 通过），所有作业 success。
-- Docs run `50856549644`：success。
-- Schedule guard run `50856549668`：success。
+- 第一轮 Docs run `50856549644`：success；Schedule guard run `50856549668`：success。
+- 验证文档/勾选提交：`76c7243 docs(task): 记录 26.411.100 发布准备验证`。
+  - CI run `50859726072`：前两次 `test (macos-latest)` 均在 15 分钟后被 runner 取消（steps 为空，
+    同一 hosted runner 供给失败）；按既有规程重跑失败作业，第 3 次全绿（macOS 测试 1m27s）。
+  - 该提交仅改 `.trellis/tasks/**`，Docs 按 paths 契约不触发；Schedule guard run `50859726001`：
+    success。
 
 ## 6. 待后续（不属于本任务）
 
