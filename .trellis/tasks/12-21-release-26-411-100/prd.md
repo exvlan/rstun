@@ -108,5 +108,5 @@
       `check-workflows`、`check-examples`、`check-helm`（或记录跳过条件）、`git diff --check` 有原始证据。
 - [x] 工作区 diff 只包含本任务相关的 `CHANGELOG.md`、发布流程文档/规格与任务文档（可按需包含纯文档
       修正）；`Cargo.toml`、`Cargo.lock`、6 处版本钉死点、workflow 与源码均未改动。
-- [ ] 独立冷复核无 Blocking/Should-fix，验证记录写入 `research/verification.md`；提交/推送后 CI 与文档
+- [x] 独立冷复核无 Blocking/Should-fix，验证记录写入 `research/verification.md`；提交/推送后 CI 与文档
       检查成功（Docs 按 paths 契约评估），归档任务。

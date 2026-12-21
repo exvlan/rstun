@@ -72,7 +72,7 @@
 - [x] 派独立冷复核（`trellis-check` 或等价只读子代理）核对 changelog 完整性/准确性、发布文档校正与
       workflow 实际行为一致、无越界改动；发现问题退回修复，直至 `0 Blocking / 0 Should-fix`。
 - [x] 写 `research/verification.md`，更新 PRD/implement 勾选。
-- [ ] 显式文件清单提交并推送 `main`；等待 CI、Docs（按 paths 契约评估）、Schedule guard 成功。
+- [x] 显式文件清单提交并推送 `main`；等待 CI、Docs（按 paths 契约评估）、Schedule guard 成功。
 - [ ] `python3 ./.trellis/scripts/task.py archive release-26-411-100 --skip-branch-validation`，推送并
       验证 `HEAD=origin/main` 与归档提交 CI；不要执行任何正式发版命令。
 

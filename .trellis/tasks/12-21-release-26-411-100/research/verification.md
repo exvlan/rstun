@@ -110,7 +110,16 @@ helm 段会在 Ubuntu + helm v3.16.4 下实际执行该门禁。本任务未改 
 - **第二轮**：上一轮 Should-fix 与 3 个 Nit 全部闭环，**0 Blocking / 0 Should-fix**；仅剩
   `research/verification.md` 待写入的 Nit，已由本文件闭环。
 
-## 5. 待后续（不属于本任务）
+## 5. 提交后 CI / Docs / Schedule guard
+
+- 实现/验证提交：`0982ff3 docs(release): 准备 26.411.100 发布`（`HEAD=origin/main=0982ff3`）。
+- CI run `50856549663`：首轮 `smoke ipv6 (macos-latest)` 在 15 分钟后 `cancelled` 且 steps 为空
+  （GitHub hosted runner 供给失败，非代码/文档失败）；按 `quality-gates.md` §4 既有规程
+  `gh run rerun --failed` 后**全绿**（macOS IPv6 冒烟 50s 通过），所有作业 success。
+- Docs run `50856549644`：success。
+- Schedule guard run `50856549668`：success。
+
+## 6. 待后续（不属于本任务）
 
 - 正式发版必须由后续单独任务/明确确认执行，按 `research/release-checklist.md` 顺序：
   先用当前版本 `26.410.111` 跑只读 `release-preflight`，再用目标 `26.411.100` 跑
