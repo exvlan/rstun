@@ -20,9 +20,11 @@ coturn and the two outputs diffed:
 It runs identically against coturn (same `--server`/credentials). `tcp-relay-passive`
 is the **inbound** half (§5.3): a peer dials the relayed transport address, the
 server sends a `ConnectionAttempt` on the control connection and the client binds
-it on a new connection. That is the half `turnutils_uclient -T` (which implies
-`-y`, client-to-client) needs on the peer side; `turnutils_uclient -P` drives the
-same path with its own client.
+it on a new connection. Together the two probe flows cover both RFC 6062 halves.
+coturn 4.6.1's `turnutils_uclient -T/-P` is not an oracle here: on a cross-source-
+port `ConnectionBind` it reuses the control nonce, gets `401` (rstun binds
+nonces to the source IP:port per RFC 8489), does not retry and hangs/floods logs
+(`connection bind error 0` → `client_write: Uninitialized atc`).
 
 `--family inet6` moves the client and the peer to `::1` and asserts that
 `XOR-RELAYED-ADDRESS` names an IPv6 address (the IPv6 relay path that used to
@@ -193,12 +195,15 @@ class Probe:
         attributes: list[bytes],
         *,
         authenticate: bool,
+        nonce: str | None = None,
     ) -> bytes:
         if authenticate:
             attributes = attributes + [
                 self._attribute(ATTR_USERNAME, self.user.encode()),
                 self._attribute(ATTR_REALM, self.realm.encode()),
-                self._attribute(ATTR_NONCE, self.nonce.encode()),
+                self._attribute(
+                    ATTR_NONCE, (self.nonce if nonce is None else nonce).encode()
+                ),
             ]
         frame = self._encode(method, CLASS_REQUEST, transaction, attributes)
         return self._seal(frame) if authenticate else frame
@@ -656,6 +661,47 @@ def _tcp_request(
     return probe._parse(reply, transaction)
 
 
+def _bind_data_connection(
+    probe: TcpRelayProbe, data: socket.socket, connection_id: int
+) -> tuple[int, list[tuple[int, bytes]], int | None]:
+    """`ConnectionBind` on a fresh data connection, with its nonce kept local.
+
+    rstun binds nonces to the source `IP:port`, so a 401 challenge returned on
+    the data connection must not overwrite the control connection's
+    `probe.nonce` (a later `Refresh(LIFETIME=0)` sent there would be rejected).
+    Sign with the control connection's nonce first, like coturn's own
+    `turnutils_uclient` does; only an explicit 401 triggers a fresh challenge.
+    (coturn answers an unsigned bind with a RST, so a blind challenge dance is
+    not interoperable.)
+    """
+    bind_attributes = [
+        probe._attribute(ATTR_CONNECTION_ID, struct.pack("!I", connection_id))
+    ]
+    nonce = probe.nonce
+    msg_type = 0
+    attributes: list[tuple[int, bytes]] = []
+    code: int | None = None
+    for attempt in (0, 1):
+        transaction = probe._transaction()
+        data.sendall(
+            probe.build_request(
+                METHOD_CONNECTION_BIND,
+                transaction,
+                bind_attributes,
+                authenticate=bool(nonce),
+                nonce=nonce,
+            )
+        )
+        reply = _read_frame(data)
+        msg_type, attributes, _ = probe._parse(reply, transaction)
+        code = probe._error_code(attributes)
+        if code == 401 and attempt == 0:
+            nonce = probe._nonce(attributes)
+            continue
+        break
+    return msg_type, attributes, code
+
+
 def _tcp_client_payload(probe: TcpRelayProbe) -> tuple[bytes | None, str | None]:
     """Read one server→client frame over TCP: ChannelData or a Data indication."""
     prefix = _recv_exact(probe.socket, 4)
@@ -799,9 +845,10 @@ def canonical_tcp_control(probe: TcpRelayProbe, hold: float) -> None:
 def canonical_tcp_relay(probe: TcpRelayProbe) -> None:
     """Outbound RFC 6062: Allocate(TCP) → Connect → ConnectionBind → raw bytes.
 
-    Outbound only, on purpose: `turnutils_uclient -T` is not used here because it
-    implies `-y` (client-to-client) and therefore also exercises the *inbound*
-    half on the peer side, which is what `tcp-relay-passive` covers.
+    Outbound only, on purpose: the *inbound* half is covered by
+    `tcp-relay-passive`. coturn 4.6.1's `turnutils_uclient -T/-P` is not used as
+    an oracle because it reuses the control nonce on a cross-source-port
+    `ConnectionBind`, does not retry the `401` and hangs/floods logs.
     """
     probe.challenge()
     transaction = probe._transaction()
@@ -891,28 +938,7 @@ def canonical_tcp_relay(probe: TcpRelayProbe) -> None:
     data = socket.socket(probe.af, socket.SOCK_STREAM)
     data.settimeout(probe.timeout)
     data.connect(probe.server)
-    bind_attributes = [probe._attribute(ATTR_CONNECTION_ID, struct.pack("!I", connection_id))]
-    # Sign with the control connection's nonce first, like coturn's own
-    # `turnutils_uclient` does; only an explicit 401 triggers a fresh challenge.
-    # (coturn answers an unsigned bind with a RST, so a blind challenge dance is
-    # not interoperable.)
-    for attempt in (0, 1):
-        transaction = probe._transaction()
-        data.sendall(
-            probe.build_request(
-                METHOD_CONNECTION_BIND,
-                transaction,
-                bind_attributes,
-                authenticate=bool(probe.nonce),
-            )
-        )
-        reply = _read_frame(data)
-        msg_type, attributes, _ = probe._parse(reply, transaction)
-        code = probe._error_code(attributes)
-        if code == 401 and attempt == 0:
-            probe.nonce = probe._nonce(attributes)
-            continue
-        break
+    msg_type, attributes, code = _bind_data_connection(probe, data, connection_id)
     probe.check(
         "connection-bind",
         msg_type & 0x0110 == 0x0100 and code is None,
@@ -977,11 +1003,13 @@ def canonical_tcp_relay_passive(probe: TcpRelayProbe) -> None:
     connection `ConnectionBind`s it → raw bytes both ways → `LIFETIME=0` closes
     the data connection.
 
-    This is the half `turnutils_uclient -P` needs on the peer side. The checks
-    are structural (method/class, `CONNECTION-ID`, `XOR-PEER-ADDRESS`, the
-    attribute set and raw bytes) so the same run against coturn is comparable;
-    coturn sends `FINGERPRINT` on top and this probe only asserts presence of
-    the attributes it must have.
+    This probe is the inbound RFC 6062 oracle on its own (no `turnutils_uclient
+    -P/-T`): coturn 4.6.1's uclient reuses the control connection nonce on a
+    cross-source-port `ConnectionBind`, hits the source-binding `401` and hangs
+    instead of retrying. The checks are structural (method/class,
+    `CONNECTION-ID`, `XOR-PEER-ADDRESS`, the attribute set and raw bytes) so the
+    same run against coturn is comparable; coturn sends `FINGERPRINT` on top and
+    this probe only asserts presence of the attributes it must have.
     """
     probe.challenge()
     transaction = probe._transaction()
@@ -1093,24 +1121,7 @@ def canonical_tcp_relay_passive(probe: TcpRelayProbe) -> None:
     data = socket.socket(probe.af, socket.SOCK_STREAM)
     data.settimeout(probe.timeout)
     data.connect(probe.server)
-    bind_attributes = [probe._attribute(ATTR_CONNECTION_ID, struct.pack("!I", connection_id))]
-    for attempt in (0, 1):
-        transaction = probe._transaction()
-        data.sendall(
-            probe.build_request(
-                METHOD_CONNECTION_BIND,
-                transaction,
-                bind_attributes,
-                authenticate=bool(probe.nonce),
-            )
-        )
-        reply = _read_frame(data)
-        msg_type, attributes, _ = probe._parse(reply, transaction)
-        code = probe._error_code(attributes)
-        if code == 401 and attempt == 0:
-            probe.nonce = probe._nonce(attributes)
-            continue
-        break
+    msg_type, attributes, code = _bind_data_connection(probe, data, connection_id)
     probe.check(
         "connection-bind",
         msg_type & 0x0110 == 0x0100 and code is None,

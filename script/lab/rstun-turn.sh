@@ -17,7 +17,7 @@
 #       cert-reload|cert-poll|rest|bandwidth|cleanup|frozen|coturn）
 #   bash script/lab/rstun-turn.sh --keep           # 保留日志（默认只清进程）
 #   FROZEN_BASE=<sha> bash script/lab/rstun-turn.sh --only frozen
-#                                                  # 字节冻结对照的基线提交（默认 cad4fa2）
+#                                                  # 字节冻结对照的基线提交（默认 231bdaa）
 #
 # 构建：默认 lean（`cargo build`，无 tls/dtls feature）。`--tls` / `--dtls` /
 # `--only tls|dtls|multi-instance-tls|multi-instance-dtls|cert-reload|cert-poll|coturn` 会自动用
@@ -524,10 +524,10 @@ run_relay() {
 # ---------- 2b. tcprelay: RFC 6062 outbound Connect + ConnectionBind ----------
 #
 # Outbound only: Allocate(TCP) → Connect → ConnectionBind → raw bytes. The
-# `turnutils_uclient -T` shortcut is **not** used here: `-T` implies `-y`
-# (client-to-client), so it also exercises the inbound half on the peer side;
-# that belongs to the `tcp-relay-passive` item. The probe performs the standard
-# client flow (and runs identically against coturn).
+# `turnutils_uclient -T` shortcut is **not** used as an oracle here: `-T` implies
+# `-y` (client-to-client), so it also exercises the inbound half on the peer
+# side; that half is covered by the `tcp-relay-passive` probe item. The probe
+# performs the standard client flow (and runs identically against coturn).
 run_tcprelay() {
   local name=tcprelay
   # Snapshot the range first: `SO_REUSEPORT`-bound relay listeners are TCP
@@ -568,9 +568,7 @@ run_tcprelay() {
   else
     ok "$name" "$assertions assertions, no TCP relay listener left in $RELAY_LO-$RELAY_HI"
   fi
-  if command -v turnutils_uclient >/dev/null 2>&1; then
-    log "info: $name: uclient -T lives in the tcp-relay-passive item (it implies -y and needs ConnectionAttempt)"
-  fi
+  log "info: $name: RFC 6062 outbound probe only; the inbound half is covered by the tcp-relay-passive probe (uclient -T/-P is not an oracle)"
   stop_server "$name"
 }
 
@@ -579,17 +577,18 @@ run_tcprelay() {
 # A peer dials the TCP relay listener; the server accepts it, checks the
 # permission table and announces it on the control connection with a
 # `ConnectionAttempt` (CONNECTION-ID + XOR-PEER-ADDRESS), then the client binds a
-# fresh connection. Two independent oracles:
+# fresh connection. The oracle is the Python probe: this item covers the
+# inbound half (`tcp-relay-passive`), the separate `tcprelay` item covers the
+# outbound half; the probe asserts the `ConnectionAttempt` attributes, the
+# negative half (no permission → closed, no indication) and raw bytes both ways.
 #
-#   · the probe, which walks the sequence step by step and also covers the
-#     negative half (no permission → closed, no indication);
-#   · `turnutils_uclient -P`, whose judge is **exit=0 plus bytes in both
-#     directions** — not `lost packets 0`: coturn's own `-P` run loses 50% on
-#     this path, so that counter is unusable as a criterion.
-#
-# `turnutils_uclient -T` (which implies -y) is the end-to-end regression that
-# needs both halves: before the passive half it received nothing at all
-# (tot_recv_msgs=0, hang to timeout), so `lost packets 0` is meaningful here.
+# `turnutils_uclient -P/-T` is deliberately **not** used as a criterion:
+# coturn 4.6.1's uclient reuses the control connection's nonce on the freshly
+# bound TCP data connection; rstun binds long-term nonces to the source
+# IP:port (RFC 8489), answers `401`, and keeps the connection retryable — but
+# uclient does not retry, prints `connection bind error 0`, then hangs /
+# floods logs (`client_write: Uninitialized atc`; once 52 GiB). Never invoke it
+# without a timeout.
 run_tcp_relay_passive() {
   local name=tcp-relay-passive
   # Same snapshot as `tcprelay`: the leftover check must only look at the ports
@@ -600,11 +599,6 @@ run_tcp_relay_passive() {
   if ! wait_health "$HEALTH_PORT"; then
     fail "$name" "server did not become healthy"
     stop_server "$name"
-    return
-  fi
-  if ! command -v turnutils_uclient >/dev/null 2>&1; then
-    stop_server "$name"
-    skip "$name" "turnutils_uclient not installed"
     return
   fi
 
@@ -625,43 +619,14 @@ run_tcp_relay_passive() {
     return
   fi
 
-  # 2) `uclient -P`: bytes must move both ways. The counters are cumulative, so
-  #    compare against a snapshot taken right before the run.
-  local before_in before_out after_in after_out
-  before_in="$(metric 'rstun_turn_bytes_total{direction="in"}')"
-  before_out="$(metric 'rstun_turn_bytes_total{direction="out"}')"
-  before_in="${before_in:-0}"
-  before_out="${before_out:-0}"
-  turnutils_uclient -P -u "$USER_NAME" -w "$USER_PASS" -p "$BASE" -n 5 -m 2 -v 127.0.0.1 \
-    >"$LOG_DIR/$name-uclient-P.log" 2>&1
-  local passive_exit=$?
-  after_in="$(metric 'rstun_turn_bytes_total{direction="in"}')"
-  after_out="$(metric 'rstun_turn_bytes_total{direction="out"}')"
-  after_in="${after_in:-0}"
-  after_out="${after_out:-0}"
-  local passive=ok
-  if [[ $passive_exit -ne 0 ]] ||
-    (( after_in <= before_in )) || (( after_out <= before_out )); then
-    passive=failed
-  fi
-
-  # 3) `uclient -T` (implies -y): now completes with `lost packets 0`.
-  turnutils_uclient -T -u "$USER_NAME" -w "$USER_PASS" -p "$BASE" -n 5 -m 2 -v 127.0.0.1 \
-    >"$LOG_DIR/$name-uclient-T.log" 2>&1
-  local active_exit=$?
-  local active=ok
-  if [[ $active_exit -ne 0 ]] || ! uclient_ok "$LOG_DIR/$name-uclient-T.log"; then
-    active=failed
-  fi
-
-  # 4) The relay listeners are gone once both clients are done (only the ports
+  # 2) The relay listeners are gone once the probe finishes (only the ports
   #    this run created — see `relay_new_sockets`).
   local leftover
   leftover="$(relay_new_sockets "$before")"
-  if [[ $passive == ok && $active == ok && -z "$leftover" ]]; then
-    ok "$name" "$assertions probe assertions; uclient -P exit=0 bytes in=$((after_in - before_in)) out=$((after_out - before_out)); uclient -T lost packets 0"
+  if [[ -z "$leftover" ]]; then
+    ok "$name" "$assertions probe assertions; no TCP relay listener left in $RELAY_LO-$RELAY_HI"
   else
-    fail "$name" "probe=$assertions passive=$passive(exit=$passive_exit in=$((after_in - before_in)) out=$((after_out - before_out))) active=$active(exit=$active_exit) leftover=[$(echo "$leftover" | tr '\n' ' ')]"
+    fail "$name" "probe=$assertions leftover=[$(echo "$leftover" | tr '\n' ' ')]"
   fi
   stop_server "$name"
 }
@@ -2623,14 +2588,16 @@ run_frozen() {
   local old_target="$WORK/old-target"
   # Baseline for the byte-freeze check: the commit *before* this change. HEAD is
   # correct before work is committed; after committing, pin the last pre-change
-  # commit here (or pass FROZEN_BASE=<sha>).
+  # commit here (or pass FROZEN_BASE=<sha>). Default 231bdaa is the P1 commit
+  # that intentionally turned a UDP CHANGE-REQUEST without an alt plan into
+  # `420 + UNKNOWN-ATTRIBUTES(0x0003)`; the earlier cad4fa2 baseline predates it.
   #
   # The baseline is rebuilt with `RSTUN_BUILD_VERSION` set to whatever version
   # string the *new* binary carries. `SOFTWARE` (and therefore every frame) embeds
   # that string, so without the override every version bump would show up as a
   # 17-frame diff and force a pointless re-pin. With it, `frozen` only reports
   # real behaviour changes.
-  local base="${FROZEN_BASE:-cad4fa2}"
+  local base="${FROZEN_BASE:-231bdaa}"
   if ! git -C "$ROOT" archive "$base" | tar -x -C "$old_src" 2>/dev/null; then
     mkdir -p "$old_src"
     if ! git -C "$ROOT" archive "$base" | tar -x -C "$old_src"; then

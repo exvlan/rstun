@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/auth.md", "reason": "RFC 8489 nonce 绑定源 IP:port 的契约，解释 ConnectionBind 数据连接挑战 nonce 不能复用到控制连接。"}
+{"file": ".trellis/spec/backend/turn.md", "reason": "RFC 6062 TCP relay 流程、frozen 3×17 字节冻结基线及 TURN lab 契约，是本次探针修复和基线推进的直接规范。"}
+{"file": ".trellis/spec/backend/protocol-errors.md", "reason": "RFC 5780 成功响应 MAPPED-ADDRESS 固定 +12B 与无 plan CHANGE-REQUEST 420 行为，是 padding 断言和 frozen 基线漂移的依据。"}
+{"file": ".trellis/spec/backend/release-artifacts.md", "reason": "release-preflight 输入当前版本、release-prep 输入目标版本且默认 dry_run=true 的发布门禁契约。"}
+{"file": ".trellis/spec/guides/release-split-checklist.md", "reason": "发版前预检/prep 预演顺序与正式发布确认门清单。"}
+{"file": ".trellis/tasks/12-22-preflight-lab-drift-fix/research/diagnosis.md", "reason": "失败预检 run 50869796585 的日志证据与三处漂移根因分析。"}

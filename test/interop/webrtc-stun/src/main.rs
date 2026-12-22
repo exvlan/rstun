@@ -239,10 +239,12 @@ fn main() {
                 present && raw.value.len() == 200,
                 format!("PADDING 回显 {} 字节（请求 200）", raw.value.len()),
             );
+            // 该实例带 --alt-listen：RFC 5780 成功响应固定多带 MAPPED-ADDRESS（12B），
+            // 旧上界 +64 同步加 12B 得 +76（当前 26.410.111 实测增长 68B，余 8B）。
             check(
-                response.len() <= request_bytes.len() + 64,
+                response.len() <= request_bytes.len() + 76,
                 format!(
-                    "响应没有因 PADDING 放大（{} → {}）",
+                    "响应没有因 PADDING 放大（{} → {}；上界 +76 含 MAPPED-ADDRESS 固定 +12B）",
                     request_bytes.len(),
                     response.len()
                 ),

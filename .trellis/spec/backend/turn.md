@@ -75,7 +75,7 @@
 6. 新 tid 重复 `Allocate` → `437`；同 tid 重传 → 200 且 relay 不变。
 7. 长度撒谎的 UDP `ChannelData` → peer 收不到。
 8. 成功响应含 `SOFTWARE`（Allocate/Refresh/CreatePermission/ChannelBind）。
-9. 不配 `--turn`：3 组配置 × 17 请求与 `FROZEN_BASE`（默认 `cad4fa2`）逐字节一致。
+9. 不配 `--turn`：3 组配置 × 17 请求与 `FROZEN_BASE`（默认 `231bdaa`，P1 的 CHANGE-REQUEST 420 变更之后）逐字节一致。
 10. `REQUESTED-ADDRESS-FAMILY` 四态：族匹配（+ reserved 非零）→ `200`；IPv4 客户端请求
     `0x02` → `440` 且 `active()==0`、`rejected_family` 增长；长度 3 → `400`；族值 `0x03`
     → `440`；`RESERVATION-TOKEN` + RAF **两种族（0x01/0x02）都** → `400`（步骤 5 先于
@@ -110,7 +110,8 @@
 - 默认关闭（无 `--turn`）由 lab `frozen` 项（3 配置 × 17 请求）对照 `FROZEN_BASE`。
   基线二进制用 `RSTUN_BUILD_VERSION=<当前二进制的版本串>` 重建，因此**版本号 bump 不会让
   frozen 假红**，基线不必随发版挪动；只有想换对照点时才改 `script/lab/rstun-turn.sh` 里的
-  默认值（当前 `cad4fa2`，即 RAF 改动的基线）。
+  默认值（当前 `231bdaa`，即 P1 把无 alternate 计划的 UDP `CHANGE-REQUEST` 改为
+  `420 + UNKNOWN-ATTRIBUTES(0x0003)` 之后的基线；更早的 `cad4fa2` 早于该有意变更）。
 - TURN 侧**不设**「不带 RAF 的请求」的字节对照：RAF 缺失走 `Ok(None)` 分支，不进入任何族
   比较/拒绝路径；由 `requested_address_family_parsing` 的 `Ok(None)` 与
   `requested_address_family_selects_the_relay_family` 中「无/匹配 RAF → 200」隐含保证。
@@ -120,7 +121,7 @@
 
 | 项 | 契约 |
 | --- | --- |
-| 范围 | **两半都做**：出站 `Allocate(TCP)` + `Connect` + `ConnectionBind`，以及被动模式 `ConnectionAttempt`（§5.3，peer 主动连入 relay）。`turnutils_uclient -T`（隐含 `-y`）与 `-P` 因此都能完成；`-P` 的判据是 **exit=0 + 双向字节 > 0**，**不得**用 `lost packets 0`（coturn 自身 `-P` 实测丢 50%）|
+| 范围 | **两半都做**：出站 `Allocate(TCP)` + `Connect` + `ConnectionBind`，以及被动模式 `ConnectionAttempt`（§5.3，peer 主动连入 relay）。两半由 `script/lab/rstun-turn-probe.py` 的 `tcp-relay` / `tcp-relay-passive` 覆盖；coturn 4.6.1 `turnutils_uclient -T/-P` 在新 TCP 数据连接复用控制 nonce、遇源 `IP:port` 绑定的 `401` 不重试并挂起/刷日志，**不作为判据** |
 | `Allocate` TCP | 控制面必须 TCP/TLS（UDP/DTLS → `400`）；带 `DONT-FRAGMENT`/`EVEN-PORT`/`RESERVATION-TOKEN` → `400`（**与平台无关**：420 gate 对「`Allocate` + `REQUESTED-TRANSPORT=6`」把 `0x001A` 视为已知，Windows 也不得回 420；UDP Allocate + DF 在 Windows 仍按 §7.2 步骤 4 回 420）；成功 `200` + TCP `XOR-RELAYED-ADDRESS` + `XOR-MAPPED-ADDRESS` + `LIFETIME` + `SOFTWARE`，**无 `CONNECTION-ID`**；`Refresh`/`LIFETIME` 语义同 UDP |
 | 端口池 | `used_tcp_ports` 独立于 UDP 池；listener 以 `SO_REUSEPORT` 绑定（`Connect` 从该地址出站）；「出站源端口 = relay 端口」只在 `RELAY_SOURCE_PORT_BOUND`（`cfg!(unix)`）成立，Windows 回退临时源端口 —— 实现与测试共用该常量，不得另写平台判断 |
 | `Connect` | 无 allocation / 非 TCP allocation → `437`；他人 allocation → `441`；缺/非法 `XOR-PEER-ADDRESS` → `400`；禁用地址 → `403`（含 family `443`）；重复 peer（connecting/pending/bound）→ `446`；出站失败/超时（`TCP_CONNECT_TIMEOUT = 30s`）→ `447`；每 allocation 数据连接上限 16 → `508` + `tcp_quota`；成功 `200` + `CONNECTION-ID`，**不带 `SOFTWARE`**（对齐 coturn）|
@@ -147,8 +148,9 @@
    `SO_REUSEPORT` 让重绑本来就成功）。
 8. `ClientSink::Udp` 分支（`connection_attempt_can_go_out_over_a_datagram_sink`）：TCP allocation 的
    控制面只可能是 TCP/TLS（§5.1 步骤 2），故该分支直接从 helper 层测编码 + `send_to`。
-9. lab `tcp-relay-passive`：探针断言数 ≥14、`uclient -P` **exit=0 且双向字节增长**、
-   `uclient -T`（`-y`）`lost packets 0`、结束后 `ss -ltn` 在 relay 段无监听。
+9. lab `tcp-relay-passive`：探针断言数 ≥14、**不调用** `uclient -P/-T`（coturn 4.6.1 uclient
+   在新建 TCP 数据连接复用控制 nonce，遇源端口绑定 `401` 不重试并挂起/刷日志）、结束后
+   `ss -ltn` 在 relay 段无监听。
 10. **测试隔离**：`tcp_relay_config()` 必须给每个 harness 独占 relay 端口段 —— relay listener 带
     `SO_REUSEPORT`，共用默认段时内核会把并发测试的 peer 轮转投递给别的实例（假红/竞态）。
 
@@ -262,7 +264,7 @@
 | 指标 | **不新增指标名/标签**（`ops.md` 固定集合）；每实例 `/metrics` 仍是本进程视角，全局上限 = N × 单实例 |
 | 并发创建 | 同一 5 元组的 `Allocate` 在「查表 → 绑端口 → 插入」之间用 per-key 占位串行化；并发落败者回 `437`（同一 tid 的后续重传由查表路径幂等回 `200`），**不得出现两个 200 / 两个 relay 地址**；`insert` 对存活条目再做一次防御性拒绝并归还新端口 |
 | 发送方校验 | 入口处理 `PUSH_CLIENT` / `PUSH_CLIENT_UDP` / `RAW_RELAY` / `RAW_CLOSED` / `BOUND` 时校验发送实例 == 该 session 记录的 owner（UDP 为 `owner_for(NodeKey(client, Udp, entry_local))`），不匹配丢弃 + warn |
-| 默认 | 不写 `--cluster-*`：`Turn.cluster = None`，键不归一化，零任务、零监听；`frozen` 3×17 与 `cad4fa2` 逐字节一致 |
+| 默认 | 不写 `--cluster-*`：`Turn.cluster = None`，键不归一化，零任务、零监听；`frozen` 3×17 与 `231bdaa` 逐字节一致 |
 
 **Tests Required**：两实例（不同 IP、同端口）上的 `Refresh`/`CreatePermission`/`ChannelBind` = `200`；
 同 tid 重传返回同一 relay、新 tid → `437` 且全集群只有一份 allocation；经非 owner 的 `Send`/`ChannelData`

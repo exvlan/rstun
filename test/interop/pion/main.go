@@ -322,8 +322,11 @@ func main() {
 		check(message.Type == stun.BindingSuccess, "带 PADDING 的请求返回 %s", message.Type)
 		echoed, err := message.Get(attrPadding)
 		check(err == nil && len(echoed) == 200, "PADDING 回显 %d 字节（请求 200）", len(echoed))
-		check(len(response) <= len(request.Raw)+64,
-			"响应没有因 PADDING 放大（%d → %d）", len(request.Raw), len(response))
+		// 该实例带 --alt-listen：RFC 5780 成功响应固定多带 MAPPED-ADDRESS（12B），
+		// 旧上界 +64 同步加 12B 得 +76（当前 26.410.111 实测增长 68B，余 8B）。
+		check(len(response) <= len(request.Raw)+76,
+			"响应没有因 PADDING 放大（%d → %d；上界 +76 含 MAPPED-ADDRESS 固定 +12B）",
+			len(request.Raw), len(response))
 	case "rfc5780":
 		check(message.Type == stun.BindingSuccess, "CHANGE-REQUEST 请求返回 %s", message.Type)
 		origin, err := message.Get(attrResponseOrigin)

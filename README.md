@@ -26,7 +26,8 @@ DTLS 1.2（含 RFC 8489 §11 无 magic cookie 请求回 `500`）、TURN REST 临
 不重启、不中断监听）。
 RFC 6062 的 TCP allocation（`--turn-tcp-relay`，默认关）也支持，**出站与被动两种方向**：
 `Allocate` + `Connect` + `ConnectionBind` 的裸 TCP 字节中继，以及 peer 主动连入 relay 时的
-`ConnectionAttempt` 通知（`turnutils_uclient -T`/`-P` 都能完成）。**多实例**（`--cluster-listen`
+`ConnectionAttempt` 通知（lab 的 Python 探针 `tcp-relay` / `tcp-relay-passive` 覆盖出站与被动两半；
+coturn 4.6.1 `turnutils_uclient -T/-P` 在跨源端口 `ConnectionBind` 上不重试 `401`，不作为判据）。**多实例**（`--cluster-listen`
 等，默认关）也支持：静态成员表 + 一致性哈希定归属，跨实例转发控制面与数据面，无 5 元组粘性的
 负载均衡后仍能正确服务（前提与端口规划见 [`docs/book/src/turn.md`](docs/book/src/turn.md) 的「多实例」）。
 集群每个成员只有一个 IP 时，可用 `--alt-peer` 组成联邦环代发 RFC 5780 四地址响应（见

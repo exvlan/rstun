@@ -283,7 +283,7 @@ bash script/lab/rstun-turn.sh --only rfc5780-federation-ring    # RFC 5780 联�
 |      | `rstun`                                                                                                                                                                                         | coturn                                        |
 | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | 定位 | 只做 STUN/TURN 的**最小服务**：Binding + **NAT 行为发现** + TURN 中继（`--turn`，强制长期凭据/REST） | 完整 STUN/TURN（中继）+ 鉴权 + 多租户 |
-| 协议 | RFC 5389 Binding + `SOFTWARE`（`--no-software-attribute` 可省，仅 STUN）+ `MAPPED-ADDRESS`（可选）+ `UNKNOWN-ATTRIBUTES`/420 + `FINGERPRINT`（`--check-fingerprint` 校验请求 / `--fingerprint` 输出响应）/300/500（开关）+ 鉴权（短期/长期，默认关闭）；RFC 5780 的 `CHANGE-REQUEST` / `RESPONSE-ORIGIN` / `OTHER-ADDRESS` / `RESPONSE-PORT` / `PADDING`；RFC 8656 中继（UDP/TCP 客户端传输、`turns:` TLS、DTLS 1.2、REST 凭据、带宽配额）；RFC 6062 TCP allocation **双向**（`--turn-tcp-relay`：出站 `Connect` + 被动 `ConnectionAttempt`），无被动入站的 `-P` 丢包差异见下 | RFC 5389 / 5780 全量 / TURN（含 TCP allocation 双向、ACME 等） |
+| 协议 | RFC 5389 Binding + `SOFTWARE`（`--no-software-attribute` 可省，仅 STUN）+ `MAPPED-ADDRESS`（可选）+ `UNKNOWN-ATTRIBUTES`/420 + `FINGERPRINT`（`--check-fingerprint` 校验请求 / `--fingerprint` 输出响应）/300/500（开关）+ 鉴权（短期/长期，默认关闭）；RFC 5780 的 `CHANGE-REQUEST` / `RESPONSE-ORIGIN` / `OTHER-ADDRESS` / `RESPONSE-PORT` / `PADDING`；RFC 8656 中继（UDP/TCP 客户端传输、`turns:` TLS、DTLS 1.2、REST 凭据、带宽配额）；RFC 6062 TCP allocation **双向**（`--turn-tcp-relay`：出站 `Connect` + 被动 `ConnectionAttempt`），`turnutils_uclient -T/-P` 的 nonce 限制见下 | RFC 5389 / 5780 全量 / TURN（含 TCP allocation 双向、ACME 等） |
 | 配置 | 纯命令行参数（无配置文件） | 上百行 `turnserver.conf`、数据库/鉴权后端 |
 | 鉴权 | 短期 / 长期凭据 + RFC 8489 SHA256、USERHASH；用户来自 `--auth-user` 或 `--auth-file`，**无数据库**；TURN 复用同一套长期凭据，或 `--rest-secret`（可并存，REST 优先）| 长期凭据 + 数据库/Redis/文件后端，TURN 也受保护；`use-auth-secret` 与静态用户**互斥** |
 | 运维开关 | 配凭据即保护 Binding（等价 coturn 常开 `--secure-stun`）；`--allow-anonymous-stun`（opt-in）保留匿名 Binding（等价 coturn 未开 `--secure-stun`，TURN 仍认证）；`--no-stun`（TURN-only，Binding 静默）；`--no-udp`（关闭普通明文 UDP，保留显式 DTLS 监听与其他客户端入口）。coturn 的 `--no-tcp` / `--no-tls` / `--no-dtls` 在 rstun 对应“不传 opt-in 监听 flag”，`--stun-only` 对应“不传 `--turn`” | `--secure-stun`（opt-in）、`--no-stun`、`--no-udp`、`--no-tcp`、`--no-tls`、`--no-dtls`、`--stun-only` 等 |
@@ -296,8 +296,11 @@ bash script/lab/rstun-turn.sh --only rfc5780-federation-ring    # RFC 5780 联�
 出站 `Connect` + 被动 `ConnectionAttempt`）、REST 临时凭据与带宽配额，用户清单是静态文件 /
 单个 flag / 一个共享 secret。
 
-关于 `turnutils_uclient -P`：`-P` 的判据是**双向字节 > 0 且 exit=0**，不是 `lost packets 0` ——
-coturn 4.6.1 自己跑 `-P` 也丢 50%（同一客户端、同一流程），`-T`（隐含 `-y`）才是 `lost packets 0` 的那条。
+关于 `turnutils_uclient -T/-P`：rstun 长期 nonce 绑定源 `IP:port`（RFC 8489），而新建的 TCP
+数据连接源端口与控制连接不同，`ConnectionBind` 会收到 `401`（连接保留可重试）；coturn 4.6.1 的
+`uclient` 不重试该 `401`，打印 `connection bind error 0` 后挂起/循环刷 `client_write: Uninitialized
+atc`（本地曾写出 52 GiB 日志，**不得无超时调用**）。RFC 6062 出站/被动两半的验收由
+`script/lab/rstun-turn-probe.py` 的 `tcp-relay` / `tcp-relay-passive` 覆盖，不以 `uclient -T/-P` 为判据。
 
 TLS/DTLS/REST 的行为已与本地 coturn **同参数对跑**（`rstun-turn.sh` 的 `coturn` 项）：
 `turnutils_uclient` 的 `-S -t`（TLS）与 `-S`（DTLS）两侧都完成中继；REST 探针输出逐行一致

@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "CI 平台取消与真实失败的判据，以及发布门禁的验证口径。"}
+{"file": ".trellis/spec/backend/release-artifacts.md", "reason": "核对 preflight/prep 版本输入、dry_run 行为与远端无写操作的验收基准。"}
+{"file": ".trellis/spec/guides/release-split-checklist.md", "reason": "核对发布前流程顺序及未跨过正式发布确认门。"}
+{"file": ".trellis/spec/backend/auth.md", "reason": "复核探针 nonce 修复遵守 RFC 8489 源 IP:port 绑定，且不削弱鉴权语义。"}
+{"file": ".trellis/spec/backend/turn.md", "reason": "复核 frozen 基线值与 TCP relay lab 预期，确认未改动运行期 TURN 契约。"}
+{"file": ".trellis/tasks/12-22-preflight-lab-drift-fix/research/diagnosis.md", "reason": "对照原始预检失败证据验证三处修复的必要性与充分性。"}
