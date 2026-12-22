@@ -89,7 +89,14 @@ EXIT 0
 
 ## 5. 提交后 CI / 预检 / 预演
 
-（待提交推送后补充：CI、Docs/Schedule guard、新 `release-preflight` 输入 `26.410.111`、只读 `release-prep` 预演输入 `26.411.100` 且 `dry_run=true`。）
+- 实现提交：`5886a0c fix(lab): 修复发布预检的测试与 lab 漂移`，`HEAD=origin/main=5886a0c`。
+- Docs run `51115210361`：success（https://github.com/exvlan/rstun/actions/runs/51115210361）。
+- Schedule guard run `51115210138`：success（https://github.com/exvlan/rstun/actions/runs/51115210138）。
+- CI run `51115210091`（https://github.com/exvlan/rstun/actions/runs/51115210091）：**平台环境失败，非代码失败**。`test (macos-latest)` 在 attempt 1–6 中反复被 GitHub hosted runner 供给取消（`runnerName=null`、`steps=[]`，约 15 分钟后 cancelled；attempt 1 另含一次 `smoke ipv6 (macos-latest)`）。按 `.trellis/spec/backend/quality-gates.md` 第 66 行判据与规程，仅执行 `gh run rerun --failed` 共 5 次；最终 attempt 6 同提交其余 16 个作业全部 success（包括 `smoke udp+tcp (macos-latest)`、`smoke ipv6 (macos-latest)`、ubuntu/windows test、packaging、docs、deny、coverage 等）。同提交无任何作业出现代码失败，且 `release-preflight` 在相同提交上完整 PASS。后续可在发布后单独评估给该 macOS test 作业增加 `timeout-minutes`/重试规程，本次不改 workflow（超出范围）。
+- `release-preflight` run `51125543280`（输入当前版本 `26.410.111`，ref `main`，`HEAD=5886a0c`）：**success**，Summary = **PASS**；所有段 `success`（PINS/GATES/DOCS/HELM/EXAMPLES/WORKFLOWS/INTEROP/TURN_LEAN/TURN_FULL/SBOM/DEB/BREW/PUBLISH）。链接：https://github.com/exvlan/rstun/actions/runs/51125543280
+- `release-prep` 预演 run `51128952149`（输入 `26.411.100`，`dry_run=true`，ref `main`）：**success**；Summary 模式 `dry_run`、版本 `26.410.111 → 26.411.100`、commit/tag/dispatch/docs 步骤全部 skipped；远端无变化。链接：https://github.com/exvlan/rstun/actions/runs/51128952149
+  - Preview 恰好 9 个文件：`CHANGELOG.md`（`## Unreleased` → `## 26.411.100`）、`Cargo.lock`、`Cargo.toml`、`README.md`、`contrib/docker/compose.yaml`、`contrib/helm/Chart.yaml`、`contrib/helm/values.yaml`、`contrib/k8s/deployment.yaml`、`docs/book/src/docker.md`；均为版本/镜像 tag 更新，无夹带其它文件或历史门槛改动。
+- 预演后核查：远端 `refs/heads/main=5886a0c`、无 `rstun-v26.411.100` tag、crates.io `rstun/26.411.100` 返回 404。
 
 ## 6. 未跨过的门
 
