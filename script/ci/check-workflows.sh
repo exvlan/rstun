@@ -17,7 +17,10 @@
 #      全部出现处的 action SHA 与 `with.version` 必须非空且完全一致；
 #   5. rust toolchain 固定点：`rust-toolchain.toml` 的 `channel`；全部
 #      `actions-rust-lang/setup-rust-toolchain` 步骤的 `with.toolchain` 必须等于 channel，
-#      唯一例外是 `qa-scheduled.yml` 的 `fuzz` job 允许 `nightly`（fuzz 需要 nightly）。
+#      唯一例外是 `qa-scheduled.yml` 的 `fuzz` job 允许 `nightly`（fuzz 需要 nightly）；
+#   6. macOS runner 固定点：job `runs-on` / `matrix.os` / `matrix.include[].os` 中的
+#      macOS 标签必须固定为允许列表（当前仅 `macos-15`），禁止浮动 `macos-latest` 或
+#      未批准的 `macos-*` 标签，且至少出现 1 处 macOS 固定点（防止检查静默失配）。
 #
 # 依赖：bash、python3 + PyYAML。缺任一依赖 → 打印安装提示并 exit 2（**不**静默 SKIP）。
 # 退出码：全部通过 0（打印断言计数）；断言失败 1（打印每条 FAIL 与总数）；环境缺工具 2。
@@ -27,7 +30,8 @@
 #
 # 反证（必须能红）：破坏任一 workflow YAML、把 action 的 `@<sha>` 改成 `@v1`、
 # mdbook 的 version / sha256 两处不一致、setup-helm version 不一致、toolchain 偏离
-# rust-toolchain.toml 或 qa-scheduled.yml 非 fuzz job 用 nightly，脚本必须非 0 退出并定位；
+# rust-toolchain.toml 或 qa-scheduled.yml 非 fuzz job 用 nightly、macOS runner 改
+# `macos-latest` / 未批准的 `macos-*` 标签或移除全部 macOS 固定点，脚本必须非 0 退出并定位；
 # 缺 PyYAML 必须 exit 2。
 set -euo pipefail
 
@@ -318,6 +322,65 @@ for wf_name, job_id, idx, step in iter_steps(parsed):
         )
 check(toolchain_steps > 0, "没有任何 actions-rust-lang/setup-rust-toolchain 步骤")
 
+# ---- 5. macOS runner 固定点 ------------------------------------------------
+# macOS hosted runner 在 `macos-latest`（2026-12-22 当时指向 `macos-26` arm64）上多次被
+# 平台供给取消（runner 为空、steps 为 0）；固定受支持的同一架构镜像 `macos-15`（arm64），
+# 也避免 `-latest` 迁移带来的隐性变化。升级镜像时同步改此处 + workflow + 规格。
+ALLOWED_MACOS_RUNNERS = {"macos-15"}
+macos_refs = 0
+
+
+def check_macos_label(value, ctx):
+    global macos_refs
+    if not (isinstance(value, str) and value.lower().startswith("macos-")):
+        return
+    macos_refs += 1
+    check(
+        value in ALLOWED_MACOS_RUNNERS,
+        f"{ctx}: macOS runner 必须固定为 {sorted(ALLOWED_MACOS_RUNNERS)}"
+        f"（实际 {value!r}；禁止 macos-latest / 未批准的 macos-* 标签）",
+    )
+
+
+for wf_name, data in parsed.items():
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict):
+        continue
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        ctx = f".github/workflows/{wf_name} job {job_id}"
+        runs_on = job.get("runs-on")
+        if isinstance(runs_on, str):
+            check_macos_label(runs_on, f"{ctx}（runs-on）")
+        elif isinstance(runs_on, list):
+            for idx, item in enumerate(runs_on, 1):
+                if isinstance(item, str):
+                    check_macos_label(item, f"{ctx}（runs-on[{idx}]）")
+        strategy = job.get("strategy")
+        matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+        if isinstance(matrix, dict):
+            oses = matrix.get("os")
+            if isinstance(oses, str):
+                check_macos_label(oses, f"{ctx}（matrix.os）")
+            elif isinstance(oses, list):
+                for idx, item in enumerate(oses, 1):
+                    if isinstance(item, str):
+                        check_macos_label(item, f"{ctx}（matrix.os[{idx}]）")
+            include = matrix.get("include")
+            if isinstance(include, list):
+                for idx, item in enumerate(include, 1):
+                    if not isinstance(item, dict):
+                        continue
+                    for key in ("os", "runs-on"):
+                        if isinstance(item.get(key), str):
+                            check_macos_label(item[key], f"{ctx}（matrix.include[{idx}].{key}）")
+
+check(
+    macos_refs > 0,
+    "未找到任何 macOS runner 固定点（check-workflows 可能已与 workflow 结构失配）",
+)
+
 if failures:
     print(
         f"\n✗ check-workflows: {len(failures)} 项失败 / {checks} 条断言：",
@@ -329,6 +392,6 @@ if failures:
 
 print(
     f"✓ check-workflows: {checks} 条断言全部通过（{len(workflow_files)} 个 workflow / "
-    f"{uses_total} 个 uses / mdbook / setup-helm / toolchain 固定点）"
+    f"{uses_total} 个 uses / mdbook / setup-helm / toolchain / macOS runner 固定点）"
 )
 PY

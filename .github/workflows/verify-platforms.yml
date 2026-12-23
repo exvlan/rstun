@@ -2,7 +2,7 @@ name: Verify platforms
 
 # 平台实跑验证（不是 PR 门禁）：补上 `ci.yml` 矩阵覆盖不到的两个缺口。
 #
-# 为什么需要它：`ci.yml` 的 test/smoke 矩阵是 `ubuntu-24.04` / `macos-latest` / `windows-latest`，
+# 为什么需要它：`ci.yml` 的 test/smoke 矩阵是 `ubuntu-24.04` / `macos-15` / `windows-latest`，
 # 即 x86_64 linux + native arm64/x64 的 macOS/Windows —— 两个缺口：
 #   * **linux aarch64 没有日常回归**：只有发版时 `release.yml` 在 `ubuntu-24.04-arm` 上构建并
 #     冒烟一次；两次发布之间（数月）arm64 的协议行为无人验证；
@@ -13,7 +13,7 @@ name: Verify platforms
 # 两个作业（都用 native runner，不靠 QEMU 模拟）：
 #   linux-aarch64  `ubuntu-24.04-arm` 上构建 `aarch64-unknown-linux-musl` → `--version`
 #                  + UDP/TCP Binding 冒烟 + 一次 TURN(UDP) 中继（有 `turnutils_uclient` 才跑）
-#   macos-x86_64   `macos-latest`（arm64）上构建 `x86_64-apple-darwin` → 用 Rosetta 实跑
+#   macos-x86_64   `macos-15`（arm64）上构建 `x86_64-apple-darwin` → 用 Rosetta 实跑
 #                  `--version` + 冒烟；Rosetta 不可用则 **SKIP + `::warning::`**（不伪装通过）
 #
 # 排期与 `qa-scheduled.yml`（每周一 04:00 UTC）错开到周四：两个长作业不要同时抢公共 runner 额度。
@@ -106,9 +106,9 @@ jobs:
           out="$("$BIN" --version)"
           [[ -n "$out" ]] || { echo "::error::--version 输出为空"; exit 1; }
           printf '%s\n' "$out" | tee evidence/version.txt
-          # `26.410` 是当前版本线（`YY.QMM`）的字面量断言：换版本线时**同步改这一行**。
-          printf '%s\n' "$out" | grep -qF "26.410" \
-            || { echo "::error::--version 不含 26.410（版本线不符）"; exit 1; }
+          version_line="$(printf '%s\n' "$manifest_version" | cut -d. -f1-2)"
+          printf '%s\n' "$out" | grep -qF "${version_line}." \
+            || { echo "::error::--version 不含版本线 ${version_line}"; exit 1; }
           printf '%s\n' "$out" | grep -qF "${manifest_version}" \
             || { echo "::error::--version 与 Cargo.toml(${manifest_version}) 不一致"; exit 1; }
 
@@ -220,14 +220,15 @@ jobs:
   # ---------------------------------------------------------------- macOS x86_64
   macos-x86_64:
     name: macos-x86_64 (Rosetta on arm64 runner)
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     env:
       TARGET: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # `macos-latest` 是 arm64 runner：交叉编 x86_64 需要 Xcode SDK 里的 x86_64 slice（自带）。
+      # `macos-15` 是 arm64 runner：交叉编 x86_64 需要 Xcode SDK 里的 x86_64 slice（自带）。
+      # 固定 `macos-15` 而非浮动 `macos-latest`（当前指向 `macos-26`），避免平台供给取消与镜像漂移。
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
           toolchain: 1.95
@@ -279,9 +280,10 @@ jobs:
           out="$(arch -x86_64 "$BIN" --version)"
           [[ -n "$out" ]] || { echo "::error::--version 输出为空"; exit 1; }
           printf '%s\n' "$out" | tee evidence/version.txt
-          # 与上面的 linux 断言同口径：换版本线时同步改 `26.410`。
-          printf '%s\n' "$out" | grep -qF "26.410" \
-            || { echo "::error::--version 不含 26.410（版本线不符）"; exit 1; }
+          # 版本线（`YY.QMM` = 前两段）从 Cargo.toml 当前版本动态派生，避免发布 bump 后硬编码过期。
+          version_line="$(printf '%s\n' "$manifest_version" | cut -d. -f1-2)"
+          printf '%s\n' "$out" | grep -qF "${version_line}." \
+            || { echo "::error::--version 不含版本线 ${version_line}"; exit 1; }
           printf '%s\n' "$out" | grep -qF "${manifest_version}" \
             || { echo "::error::--version 与 Cargo.toml(${manifest_version}) 不一致"; exit 1; }
 

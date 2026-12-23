@@ -1,0 +1,3 @@
+{"file": ".trellis/tasks/12-23-macos-runner-pin/design.md", "reason": "macOS runner 固定方案、check-workflows 校验逻辑与版本线动态化设计"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "平台取消判据、check-workflows.sh 契约与门禁断言计数"}
+{"file": ".trellis/spec/backend/release-artifacts.md", "reason": "发布流程与 release workflow 规格"}

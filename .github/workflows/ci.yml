@@ -1,6 +1,9 @@
 name: CI
 
 # 三个平台 × 三条验证线：
+#   macOS runner 固定为 `macos-15`（arm64），不使用浮动的 `macos-latest`：2026-12-22
+#   发布期间 `macos-latest`（当时指向 `macos-26` arm64）的作业多次被平台取消
+#   （`runnerName=null` / `steps=[]`）；固定标签也可避免 `-latest` 迁移带来的隐性变化。
 #   test       单测（UDP/TCP/IPv6 都在进程内真 bind）+ 格式 + lint
 #   smoke      native 二进制起服务，真发 20 字节 Binding Request（UDP + TCP）
 #   smoke-ipv6 单独验 `--listen-v6`（v6-only 绑定，可与 v4 同端口共存）
@@ -56,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -395,7 +398,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     env:
       # 冒烟脚本用中文输出；Windows 控制台默认 codepage（cp936/cp1252）会让 Python
       # 在 `print` 上抛 `UnicodeEncodeError`（协议根本没跑到）。强制 UTF-8 比改文案稳。
@@ -449,7 +452,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     env:
       PYTHONIOENCODING: utf-8
     steps:

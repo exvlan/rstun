@@ -1,0 +1,8 @@
+{"file": ".trellis/tasks/12-23-macos-runner-pin/prd.md", "reason": "验收标准与变更范围"}
+{"file": ".trellis/tasks/12-23-macos-runner-pin/design.md", "reason": "技术决策：固定 macos-15 arm64 与门禁规则"}
+{"file": ".github/workflows/ci.yml", "reason": "待审改动：三处 matrix macOS runner 标签"}
+{"file": ".github/workflows/release.yml", "reason": "待审改动：release build macOS runner 标签"}
+{"file": ".github/workflows/verify-platforms.yml", "reason": "待审改动：runner 标签与动态版本线断言"}
+{"file": "script/ci/check-workflows.sh", "reason": "待审改动：macOS runner 固定点门禁"}
+{"file": ".trellis/spec/backend/quality-gates.md", "reason": "规格同步与断言计数"}
+{"file": ".trellis/spec/backend/release-artifacts.md", "reason": "发布清单同步"}

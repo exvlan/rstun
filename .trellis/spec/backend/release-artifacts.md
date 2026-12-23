@@ -57,6 +57,7 @@
 | 动态链接 | linux 目标为 static-pie（musl）| 依赖宿主 glibc 版本 |
 | full 构建的 C 工具链 | Linux musl 目标必须装 `musl-tools` 且设 `CC_<triple>=musl-gcc`（full 的 `ring` 含 C 代码）| `cc-rs: failed to find <triple>-musl-gcc`，构建 exit 101 |
 | 发版前预检 | **发布前必须用当前 `Cargo.toml` 版本（bump 前）跑 `release-preflight.yml` 全绿**（pins / tests+clippy+fmt / 静态门禁 docs+helm+examples+workflows / interop all / TURN lean+full（含 frozen）/ SBOM / deb / brew 渲染 / `cargo publish --dry-run`）；只读、无 secret。目标新版本只在 preflight 通过后的 `release-prep` 输入里使用 | 发版当天才发现打包或协议回归；或 preflight 误填目标新版本在第一步 `check-version-pins` 失败 |
+| macOS runner 固定点 | `ci.yml` / `release.yml` / `verify-platforms.yml` 的 macOS 作业固定 `macos-15`（arm64），不使用浮动 `macos-latest`（2026-12-22 发布期间 `macos-latest`=`macos-26` arm64 的 CI/Release 作业反复被平台供给取消）；`check-workflows.sh` 守门。`macos-15` 官方弃用自 2027-08-02、停止支持 2027-11-29，升级时同步改三份 workflow + 门禁白名单 + 规格。取消处置见 `quality-gates.md` §4 | 发布/CI 在 macOS 作业上空转重跑多次；或标签漂移导致 `-latest` 镜像切换引入隐性变化 |
 | 发布后验收 | **发布后必须 `post-release-verify.yml` 全绿**（tap 同步之后）：资产命名与数量（13 核心 / 签名版 17）、四平台 zip 架构、`--version` 含 `<version>` 且 `+sha6` == tag 指向提交、两个 deb 的 Version/Architecture、tap formula 类体 + 3 个 sha256、镜像 amd64+arm64 manifest、**3 个 bundle 的身份 + `SHA256SUMS` 覆盖的 13 个哈希 + 镜像 digest 签名**；只读，`packages: read` 只为私有 ghcr 登录（验签不需要 `id-token`）| 「流水线绿了但用户下载到坏资产」 |
 | 资产数量 | 13 个核心资产（8 zip + 2 SBOM + `rstun.rb` + 2 deb）恒存在；`sign=true`（默认）时再加 **`SHA256SUMS` + 3 个 `.bundle` = 17**，`sign=false` 时 13。断言按 `sign` 分支写，不写死一个数 | 下游脚本按固定数量断言 → 发版后红；或少了 bundle 还宣布「已签名」|
 | 签名对象与覆盖 | 签 `SHA256SUMS` + 两份 SBOM（各一个 bundle）；`SHA256SUMS` 覆盖 **13 个核心资产的裸文件名哈希**（按文件名排序）。不逐个签二进制：签名数从 10 降到 1，字节由清单绑定 | 逐个签 → 验证成本高；只签二进制不签清单 → 「哪个文件属于这次发布」不可证 |
@@ -118,6 +119,7 @@ tap 同步：`exvlan/homebrew-rstun` 的 `sync.yml`（每日 05:30 UTC cron + �
 | `CARGO_REGISTRY_TOKEN` 未设置且需要发布 | 明确报「secret 未设置」，不打印任何凭证 |
 | 重跑同一版本的 `release.yml` | 资产 `--clobber`、镜像 `--amend`、crate 跳过（三段都幂等）。**注意**：`--clobber` 只覆盖资产、**不改发布说明** → 先 `sign=false` 再 `sign=true` 重跑会得到「17 个资产但说明仍写未签名」（反之亦然），必须手工 `gh release edit --notes-file …` 修正说明 | 说明与资产互相矛盾（用户以为没签名，或以为签了）|
 | `release-prep` 的新版本 ≤ 当前 | 失败（同版本=重复发版；更小=回退）|
+| macOS 作业被平台 cancelled（`runnerName=null`/`steps=[]`）| 平台供给失败、不是代码失败；先按显式提交其余作业结果判断，再 `gh run rerun --failed`。持续复现说明 runner 池不稳：确认 workflow 已固定受支持标签（当前 `macos-15`），不要改代码或放宽验收 |
 | `release-preflight` 输入 `version` ≠ 当前 `Cargo.toml` version | 第一步 `check-version-pins.sh --version` 报 `version=... 与 Cargo.toml 的 ... 不一致` 并 exit 1；标准顺序是先用当前版本跑预检，再由 `release-prep` 输入严格更大的目标新版本完成 bump |
 | `release-prep` 的 tag 已存在 | 失败并提示换版本号（不 force）|
 | `release-prep` 找不到 `## Unreleased` / 版本已在 CHANGELOG | 失败并说明「先补 changelog / 重复发版」|

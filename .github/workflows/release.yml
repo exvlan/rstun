@@ -130,7 +130,8 @@ jobs:
           echo "ref=${GITHUB_REF} == refs/tags/${TAG} → 可签名"
 
   # 四端二进制：两个 linux-musl 在对应架构的 runner 上 native 构建并真跑冒烟；
-  # Windows native 跑 `--version`；macOS runner 是 arm64，x86_64 产物只编译（需 Rosetta）。
+  # Windows native 跑 `--version`；macOS runner 固定 `macos-15`（arm64），x86_64 产物只编译（需 Rosetta）。
+  # 不选 `macos-latest`：其当前指向 `macos-26` arm64，2026-12-22 发布期间多次被平台供给取消。
   build:
     name: Build (${{ matrix.name }})
     needs: prepare
@@ -141,7 +142,7 @@ jobs:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, name: linux-x86_64, smoke: linux }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, name: linux-aarch64, smoke: linux }
           - { target: x86_64-pc-windows-msvc, os: windows-latest, name: windows-x86_64, smoke: version }
-          - { target: x86_64-apple-darwin, os: macos-latest, name: macos-x86_64, smoke: none }
+          - { target: x86_64-apple-darwin, os: macos-15, name: macos-x86_64, smoke: none }
     runs-on: ${{ matrix.os }}
     env:
       # 版本串编进二进制（`--version` 与响应里的 SOFTWARE 属性都用它），

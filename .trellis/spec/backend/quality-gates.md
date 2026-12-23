@@ -36,7 +36,7 @@
 | `check-examples.sh` | contrib 示例门禁：PyYAML 解析全部 `contrib/k8s/*.yaml`（结构合法、`(kind,name)` 唯一、Deployment selector 不命中对方 Pod、hostNetwork 必须 `strategy.type == Recreate`、plain/联邦示例关键参数/端口/健康监听/密钥注入）+ `docker compose config --format json`（`compose.yaml` / `compose-federation.yaml` 与 `RSTUN_IMAGE`/`RSTUN_*` 覆盖）；缺 `python3`/PyYAML/`docker compose` → **exit 2**（不静默 SKIP）；断言全部收集，失败 exit 1 并打印每条 `FAIL`，成功打印断言计数 |
 | `ci.yml` 的 `examples` job | 独立必需作业（不依赖 test 矩阵，ubuntu-24.04）：checkout 固定 SHA → 缺 PyYAML 时 apt 安装 `python3-yaml` → 断言 `docker compose version` → `bash script/ci/check-examples.sh` |
 | `release-preflight.yml` 静态门禁 | `docs`（`check-docs.sh`，允许内部 build lean 二进制）、`azure/setup-helm` 钉 v3.16.4 + `helm`（`check-helm.sh`）、`examples`（缺 PyYAML 时安装、断言 docker compose、`check-examples.sh`）、`workflows`（缺 PyYAML 时安装、`check-workflows.sh`）；四步 `continue-on-error: true` 且纳入 Summary 表与 PASS/FAIL 判定（全 `success` 才 PASS）|
-| `check-workflows.sh` | workflow 固定点门禁：`.github/workflows/*.{yml,yaml}` 全部 `yaml.safe_load` 为 mapping（至少 1 个）；job 级与 step 级 `uses:` 本地 `./` 放行、其余必须 `^[^@\s]+@[0-9a-f]{40}$`；`ci.yml`/`docs.yml` 各恰一个 `Install mdbook` 步骤且 `version=`/`sha256=` 合法并两处一致；`azure/setup-helm` 至少出现在 `ci.yml` 与 `release-preflight.yml`，各处 SHA 与 `with.version` 一致且非空；`actions-rust-lang/setup-rust-toolchain` 的 `with.toolchain` 等于 `rust-toolchain.toml` 的 `channel`（唯一例外：`qa-scheduled.yml` 的 `fuzz` job 允许 `nightly`）。断言全部收集，失败 exit 1 逐条 `FAIL` 定位，成功打印断言计数（当前 **416 条** / 10 workflows / 78 uses）；缺 `python3`/PyYAML → exit 2（不静默 SKIP）|
+| `check-workflows.sh` | workflow 固定点门禁：`.github/workflows/*.{yml,yaml}` 全部 `yaml.safe_load` 为 mapping（至少 1 个）；job 级与 step 级 `uses:` 本地 `./` 放行、其余必须 `^[^@\s]+@[0-9a-f]{40}$`；`ci.yml`/`docs.yml` 各恰一个 `Install mdbook` 步骤且 `version=`/`sha256=` 合法并两处一致；`azure/setup-helm` 至少出现在 `ci.yml` 与 `release-preflight.yml`，各处 SHA 与 `with.version` 一致且非空；`actions-rust-lang/setup-rust-toolchain` 的 `with.toolchain` 等于 `rust-toolchain.toml` 的 `channel`（唯一例外：`qa-scheduled.yml` 的 `fuzz` job 允许 `nightly`）；job `runs-on` / `matrix.os` / `matrix.include[].os` 中的 macOS 标签必须固定为 `macos-15`（至少 1 处，禁止 `macos-latest` / 未批准的 `macos-*`）。断言全部收集，失败 exit 1 逐条 `FAIL` 定位，成功打印断言计数（当前 **422 条** / 10 workflows / 78 uses）；缺 `python3`/PyYAML → exit 2（不静默 SKIP）|
 | `ci.yml` 的 `workflows` job | 独立必需作业（不依赖 test 矩阵，ubuntu-24.04）：checkout 固定 SHA → 缺 PyYAML 时安装 `python3-yaml` → `bash script/ci/check-workflows.sh` |
 | 守卫判据 | 只认 `event=schedule` 的运行；`age > max_age_days` 或 **0 次运行** → stale。手动 `workflow_dispatch` **不计入**（它产生的 run 不是 schedule）|
 
@@ -63,7 +63,7 @@
 | 无 root 跑混沌 | 每例 SKIP + 原因；整体 exit 0 但汇总打印 `skipped: N` |
 | 日志目录不可写 | `exit 2` + 明确文案；启动打印 `df -h` 一行 |
 | 定时任务里环境性 SKIP | 仅白名单（`probe/ipv6`、`webrtc-stun/ipv6`）；其它 SKIP 红 |
-| CI 作业被平台 cancelled（`runner_name` 为空、`steps` 为空，约 15 分钟后取消）| 属 GitHub hosted runner 供给失败，**不是代码失败**，不改代码。用 `gh run rerun <id> --failed` 重跑；连续复现再评估 `timeout-minutes` / 重试规程。判据：同提交其余作业全绿（如 2026-12-17 run `50050296489` 仅 `smoke udp+tcp (macos-latest)` 被取消）|
+| CI 作业被平台 cancelled（`runner_name` 为空、`steps` 为空，约 15 分钟后取消）| 属 GitHub hosted runner 供给失败，**不是代码失败**，不改代码。判据：同提交其余作业全绿。处置：先 `gh run rerun <id> --failed`；**连续复现说明 `-latest` 对应池不稳 → 固定显式受支持镜像标签**。2026-12-22 发布期间 `macos-latest`（指向 `macos-26` arm64）反复取消（CI `51115210091` `test (macos-latest)` attempt 1–6、Release `51136596348` `Build (macos-x86_64)` attempt 1–2，均 `runnerName=null`/`steps=[]`），故全部 workflow 的 macOS runner 固定为同架构 `macos-15`（arm64，官方弃用期 2027-08-02 起、2027-11-29 停止支持）并由 `check-workflows.sh` 守门；升级镜像时同步改 workflow + 门禁白名单 + 本规格。早期例子：2026-12-17 run `50050296489` 仅 `smoke udp+tcp (macos-latest)` 被取消。|
 | fuzz 崩溃 | 用固定 label（`fuzz`）+ `gh issue list --label fuzz --state open` 去重；无则创建 |
 | 守卫检测到 stale | 正常模式 **exit 0**（可见性靠 issue）；只在 `dry_run=true` 时 exit 1（演练断言）|
 | 守卫的 issue 写入失败 | **exit 1**（守卫自己坏了必须可见，不能被当成 OK）|
@@ -76,7 +76,7 @@
 | `check-examples.sh` 缺少 `python3`/PyYAML/`docker compose` | 明确报错 + **exit 2**（不静默 SKIP；CI/preflight 负责准备工具并断言）|
 | `check-examples.sh` 断言失败（删 `Recreate`、改 `--alt-peer`、密钥进 compose command、重复 Deployment 名/selector 冲突、`RSTUN_*` 插值失效）| 一次收集全部失败并 **exit 1**，逐条打印 `FAIL`；CI `examples` / preflight `examples` 红 |
 | `check-workflows.sh` 缺少 `python3`/PyYAML | 明确报错 + **exit 2**（不静默 SKIP；CI `workflows` / preflight 负责准备工具）|
-| `check-workflows.sh` 断言失败（坏 YAML、action 未钉 40 位 SHA、mdbook version/sha 缺失或不一致、setup-helm 缺失/SHA 或 version 不一致、toolchain 偏离 `rust-toolchain.toml`、`qa-scheduled.yml` 非 fuzz job 用 nightly）| 一次收集全部失败并 **exit 1**，逐条打印 `FAIL` 定位到 workflow/job/step；CI `workflows` / preflight `workflows` 红 |
+| `check-workflows.sh` 断言失败（坏 YAML、action 未钉 40 位 SHA、mdbook version/sha 缺失或不一致、setup-helm 缺失/SHA 或 version 不一致、toolchain 偏离 `rust-toolchain.toml`、`qa-scheduled.yml` 非 fuzz job 用 nightly、macOS runner 出现 `macos-latest` / 未批准标签）| 一次收集全部失败并 **exit 1**，逐条打印 `FAIL` 定位到 workflow/job/step；CI `workflows` / preflight `workflows` 红 |
 | release-preflight `docs`/`helm`/`examples`/`workflows` 任一 outcome 非 `success` | Summary 判定 **FAIL**（整个 preflight 红）|
 
 ## 5. Good / Base / Bad
@@ -211,12 +211,13 @@
   `Install mdbook` 步骤且 `version=` / `sha256=` 合法并完全一致；`azure/setup-helm` 至少出现在
   `ci.yml` 与 `release-preflight.yml` 且 SHA 与 `with.version` 一致；`setup-rust-toolchain` 的
   `with.toolchain` 等于 `rust-toolchain.toml` 的 `channel`（唯一例外：`qa-scheduled.yml` 的
-  `fuzz` job 允许 `nightly`）。
+  `fuzz` job 允许 `nightly`）；macOS runner 固定点：job `runs-on` / `matrix.os` /
+  `matrix.include[].os` 中的 `macos-*` 只能等于白名单 `macos-15`，且至少出现 1 处。
 - **失败可见**：缺 `python3`/PyYAML 是环境错误 **exit 2**（脚本不静默 SKIP）；全部断言一次跑完并
   收集，任一失败 **exit 1** 并逐条打印 `FAIL`（定位到 workflow/job/step）；成功打印断言计数。
 - **反证**：坏 YAML、action 改 `@v1`、mdbook version 或 sha 改一位/缺失、setup-helm version
   改 `v3.15.0`、toolchain 改 `1.94`、`qa-scheduled.yml` 的 `bench` job 改 `nightly`（仅 `fuzz`
-  允许）→ exit 1；缺 PyYAML → exit 2。
+  允许）、任一 macOS runner 改回 `macos-latest` 或未批准的 `macos-14` → exit 1；缺 PyYAML → exit 2。
 
 ## 6. Tests Required（断言点）
 
@@ -255,11 +256,12 @@
    制造重复 Deployment 名称或 selector 冲突 / 破坏 `RSTUN_*` 插值 → exit 1 且 `FAIL` 行可定位；
    缺 PyYAML 或 `docker compose` → exit 2。CI `examples` job 与 release-preflight
    `docs`/`helm`/`examples`/`workflows` 步骤配置正确（action SHA 全 40 位、钉 v3.16.4、纳入 Summary verdict）。
-8. `check-workflows.sh`（当前 **416 条断言**，任一失败 exit 1）：正例 exit 0 并打印断言计数
-   （10 个 workflow / 78 个 uses / mdbook / setup-helm / toolchain 固定点）；反证：坏 YAML、
+8. `check-workflows.sh`（当前 **422 条断言**，任一失败 exit 1）：正例 exit 0 并打印断言计数
+   （10 个 workflow / 78 个 uses / mdbook / setup-helm / toolchain / macOS runner 固定点）；反证：坏 YAML、
    action 改 `@v1`/短 SHA/大写、mdbook `version=` 或 `sha256=` 缺失/格式错/两处不一致、
    `azure/setup-helm` 缺失/version 或 SHA 不一致、toolchain 偏离 `rust-toolchain.toml`、
-   `qa-scheduled.yml` 非 `fuzz` job 用 `nightly` → exit 1 且 `FAIL` 定位到 workflow/job/step；
+   `qa-scheduled.yml` 非 `fuzz` job 用 `nightly`、macOS runner 改 `macos-latest` 或未批准 `macos-14`
+   → exit 1 且 `FAIL` 定位到 workflow/job/step；
    `qa-scheduled.yml` 的 `fuzz` job `nightly` 放行；缺 PyYAML → exit 2。
    CI `workflows` job 与 release-preflight `workflows` 步骤配置正确（action SHA 全 40 位、
    准备 PyYAML、`continue-on-error: true`、Summary env/verdict/表格均含 `WORKFLOWS`）。
