@@ -39,8 +39,8 @@
 ## 5. 复核、提交与真实 CI 验证
 
 - [x] 独立冷复核（只审不改）要求 `0 Blocking / 0 Should-fix`。
-- [ ] 显式文件清单提交并推送 main（`git push origin HEAD:main` 或等价），工作区干净。
-- [ ] 等待新提交 CI 全绿：确认 macOS 作业实际跑在 `macos-15`；若平台取消，确认 `platform-rerun-guard.yml` 自动重跑并恢复，最终全绿。
-- [ ] 手动 dispatch `verify-platforms.yml` 并等待成功（验证 `macos-15` arm64 + Rosetta 与动态版本线）。
-- [ ] 写 `research/verification.md` 记录证据；更新任务勾选；归档任务并推送。
-- [ ] 不重跑 release / 不发布任何新版本。
+- [x] 显式文件清单提交并推送 main（`git push origin HEAD:main` 或等价），工作区干净。
+- [x] 等待新提交 CI 全绿：确认 macOS 作业实际跑在 `macos-15`；若平台取消，确认 `platform-rerun-guard.yml` 自动重跑并恢复，最终全绿。
+- [x] 手动 dispatch `verify-platforms.yml` 并等待成功（验证 `macos-15` arm64 + Rosetta 与动态版本线）。
+- [x] 写 `research/verification.md` 记录证据；更新任务勾选；归档任务并推送。
+- [x] 不重跑 release / 不发布任何新版本。

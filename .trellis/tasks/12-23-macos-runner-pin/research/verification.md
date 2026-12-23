@@ -120,8 +120,13 @@ invalid max_attempts=0 -> rc=2
 ## 6. 真实 CI / verify-platforms（提交后）
 
 - `verify-platforms` run `51250072816`（`641f497`）：**success**（`linux-aarch64` + `macos-x86_64 (Rosetta on arm64 runner)`），证明 `macos-15` arm64 + Rosetta + 动态版本线通过。
-- CI run `51250039667`（`641f497`）：attempt 1 仅 `test (macos-15)` / `smoke udp+tcp (macos-15)` 平台取消（0 steps/无 runner），其余 16 作业 success；attempt 2 待守卫新提交后的结果（后补）。
-- （待守卫推送后补充：新提交 CI run、平台取消自动重跑守卫是否实际触发、最终 CI 全绿。）
+- CI run `51250039667`（`641f497`）：attempt 1 仅 `test (macos-15)` / `smoke udp+tcp (macos-15)` 平台取消（0 steps/无 runner），其余 16 作业 success；该 run 后续被新推送的 `cancel-in-progress` 取消。
+- 守卫首次真实触发 run `51253064223`（`ae47f18`）：把被 `cancel-in-progress` 取代的旧 CI run `51250039667` 误判为平台取消并 `rerun --failed`（导致旧 run 与新 run 同 concurrency group 冲突、新 run `51253055261` 被取消）；已手工取消旧 run，并在 `d6c5f73` 增加 `superseded` 判定（同 workflow/同 `head_branch` 的更新 run 存在则不重跑旧 run）。
+- 最终提交 `d6c5f73`：
+  - CI run `51253268431`：**success（attempt 1，无取消重跑）**；`test (macos-15)`（15 steps）、`smoke udp+tcp (macos-15)`（11 steps）、`smoke ipv6 (macos-15)`（11 steps）全 success，其余作业全 success。
+  - Schedule guard run `51253268424`：success。
+  - Platform rerun guard run `51253276016`：success；对旧 run `51250039667`（`cancelled`, attempt 4, failed_jobs=2, newer=2）判定 `superseded`，明确“同 workflow 同分支已有更新 run，旧 run 已被取代，不自动重跑”。
+- 结论：固定 `macos-15` 后健康 run 可直接全绿（本次 3 个 macOS 作业均成功）；若再次遇平台供给取消，守卫对真实平台取消会自动重跑，对真实失败、被取代旧 run、达到上限或无失败作业异常均不重跑。
 
 ## 7. 范围外
 
