@@ -89,14 +89,27 @@ jobs:
           mkdir -p "$tmp"
           gh api "repos/${GH_REPO}/actions/runs/${run_id}" >"$tmp/run.json"
           gh api --paginate --slurp "repos/${GH_REPO}/actions/runs/${run_id}/jobs" >"$tmp/jobs.json"
+          workflow_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("workflow_id") or "")' "$tmp/run.json")"
+          if [ -n "$workflow_id" ]; then
+            case "$workflow_id" in
+              *[!0-9]*)
+                echo "::error::run ${run_id} 的 workflow_id 非数字（实际 '${workflow_id}'）"
+                exit 1
+                ;;
+            esac
+            gh api "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?per_page=50" >"$tmp/runs.json"
+          else
+            printf '{"workflow_runs":[]}' >"$tmp/runs.json"
+          fi
 
-          verdict="$(python3 - "$tmp/run.json" "$tmp/jobs.json" "$max_attempts" <<'PY'
+          verdict="$(python3 - "$tmp/run.json" "$tmp/jobs.json" "$tmp/runs.json" "$max_attempts" <<'PY'
           import json
           import sys
 
           run = json.load(open(sys.argv[1], encoding="utf-8"))
           pages = json.load(open(sys.argv[2], encoding="utf-8"))
-          max_attempts = int(sys.argv[3])
+          runs_doc = json.load(open(sys.argv[3], encoding="utf-8"))
+          max_attempts = int(sys.argv[4])
           jobs = []
           for page in pages:
               if isinstance(page, dict) and isinstance(page.get("jobs"), list):
@@ -120,9 +133,23 @@ jobs:
                   and not job.get("runner_name")
               )
 
+          created_at = run.get("created_at") or ""
+          branch = run.get("head_branch")
+          newer = []
+          for other in runs_doc.get("workflow_runs") or []:
+              if other.get("id") == run.get("id"):
+                  continue
+              if other.get("head_branch") != branch:
+                  continue
+              other_created = other.get("created_at") or ""
+              if other_created > created_at or (
+                  other_created == created_at and (other.get("id") or 0) > (run.get("id") or 0)
+              ):
+                  newer.append(other)
+
           print(
               f"run={run.get('id')} workflow={name!r} conclusion={conclusion} "
-              f"attempt={attempt}/{max_attempts} failed_jobs={len(failed)} url={url}",
+              f"attempt={attempt}/{max_attempts} failed_jobs={len(failed)} newer={len(newer)} url={url}",
               file=sys.stderr,
           )
           for job in failed:
@@ -139,10 +166,14 @@ jobs:
               print("real-failure")
           elif attempt >= max_attempts:
               print("cap")
-          elif all(platform_cancelled(j) for j in failed):
-              print("rerun")
-          else:
+          elif not all(platform_cancelled(j) for j in failed):
               print("real-failure")
+          elif newer:
+              # 同 workflow 同分支已有更新 run（常见于 push 触发 cancel-in-progress）：
+              # 旧 run 已被取代，不自动重跑。
+              print("superseded")
+          else:
+              print("rerun")
           PY
           )"
 
@@ -160,6 +191,10 @@ jobs:
             rerun)
               echo "平台取消已确认，自动重跑失败作业：run ${run_id}"
               gh run rerun "$run_id" --failed
+              ;;
+            superseded)
+              echo "同 workflow 同分支已有更新 run，旧 run ${run_id} 已被取代，不自动重跑"
+              echo "- 结果：已被更新 run 取代，未重跑。" >>"$GITHUB_STEP_SUMMARY"
               ;;
             cap)
               echo "::warning::已达到重试上限 ${max_attempts}，不再自动重跑 run ${run_id}"

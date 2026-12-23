@@ -90,13 +90,16 @@ hosted 池本身仍会瞬时排队超时，仅换标签无法根除。
   4. 所有非 success/skipped/neutral 作业均 `conclusion=cancelled`、`steps=[]`、
      `runner_name` 为空 → `rerun`（`gh run rerun <id> --failed`）；
   5. 其它任何失败（步骤失败 / cancelled 但已有步骤）→ `real-failure`，不重跑。
-- 已知残余：人工取消或 `cancel-in-progress` 取消且作业尚未启动的 run 与平台取消字段
-  相同，可能被自动重跑（受 max_attempts 限制；Release 重跑分段幂等，不掩盖真实失败）。
+  6. 若同 workflow 同 `head_branch` 已有更新 run（常见于 push 触发 `cancel-in-progress`）
+     → `superseded`，不重跑被取代的旧 run（2026-12-23 实测确认此分支必需）。
+- 已知残余：人工取消或 `cancel-in-progress` 取消且作业尚未启动、且之后没有更新 run 的
+  情况字段与平台取消相同，仍可能被自动重跑（受 max_attempts 限制；Release 重跑分段幂等，
+  不掩盖真实失败）。
 - concurrency 按 `workflow_run.id || inputs.run_id || github.run_id` 分组，避免不同 run 的
   事件互相挤掉 pending；不取消进行中的守卫。
 - 输入非法（`run_id` 非纯数字、`max_attempts` 非正整数）→ exit 2；API 失败 → set -e
   非 0，守卫自身可见。无动作掩盖真实失败。
-- 已用 stub `gh` 本地验证：rerun/real/mixed/cap/noop/非法输入/startup_failure/分页等场景全部符合预期。
+- 已用 stub `gh` 本地验证：rerun/real/mixed/cap/noop/superseded/非法输入/startup_failure/分页等场景全部符合预期。
 
 ## 7. 镜像白名单与文件面
 

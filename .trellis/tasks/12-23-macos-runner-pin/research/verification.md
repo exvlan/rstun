@@ -89,9 +89,13 @@ prerelease 26.412.0-beta.1 -> line=26.412（cut -d. -f1-2）
 - 触发：`workflow_run.completed` 监听 `CI` / `Release` / `Verify platforms`，仅同仓
   `head_repository`；支持手动 `workflow_dispatch(run_id, max_attempts)`。
 - 判定：所有非 success/skipped/neutral 作业均 `conclusion=cancelled`、`steps=[]`、
-  `runner_name` 为空 → `gh run rerun <id> --failed`；默认 `max_attempts=6`；
-  任一真实/步骤失败不重跑；输入非法 exit 2；API 失败非 0；无 checkout、无第三方 action。
-- 本地 stub `gh` 六场景验证：
+  `runner_name` 为空，且同 workflow 同分支没有更新的 run → `gh run rerun <id> --failed`；
+  默认 `max_attempts=6`；任一真实/步骤失败、`startup_failure` 或无更新/被取代判定
+  （`superseded`）不重跑；输入非法 exit 2；API 失败非 0；无 checkout、无第三方 action。
+- 首次真实触发 run `51253064223`（ae47f18 推送取消旧 CI `51250039667` 后）曾把被
+  cancel-in-progress 取代的旧 run 误判为平台取消并重跑；已手工取消旧 run 并补
+  `superseded` 判定（比较同 workflow/head_branch 的 `created_at` + id），stub 验证通过。
+- 本地 stub `gh` 场景验证：
 
 ```text
 === rerun        -> CALLED: rerun run rerun 123 --failed
@@ -99,6 +103,7 @@ prerelease 26.412.0-beta.1 -> line=26.412（cut -d. -f1-2）
 === mixed        -> NO RERUN
 === cap (6/6)    -> ::warning::已达到重试上限 6，不再自动重跑 run 123 / NO RERUN
 === noop         -> NO RERUN
+=== superseded   -> 同 workflow 同分支已有更新 run，旧 run 123 已被取代，不自动重跑 / NO RERUN
 invalid max_attempts=0 -> rc=2
 ```
 
@@ -110,6 +115,7 @@ invalid max_attempts=0 -> rc=2
   - 记录人工取消 / `cancel-in-progress` 与平台取消字段相同的残余误判及缓解（max_attempts + 分段幂等）；
   - concurrency group 改为按 `workflow_run.id || inputs.run_id || github.run_id`，避免不同 run 挤掉 pending；
   - `startup_failure` 且无作业时判为 `real-failure` 不重跑、不再显示 `NOOP`；桩测试复验通过。
+  - 首次真实触发暴露 concurrency 取消误重跑 → 增加 `superseded` 判定（同 workflow/同 head_branch 的更新 run 存在则不重跑旧 run），已手工取消旧 run `51250039667` 并复验 stub。
 
 ## 6. 真实 CI / verify-platforms（提交后）
 
