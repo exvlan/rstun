@@ -14,7 +14,7 @@ import {
   readContextInjectionLimits,
   ContextBudget,
   materializeArtifact,
-} from "../lib/trellis-context.js"
+} from "./trellis-context.js"
 
 // Supported subagent types
 const AGENTS_ALL = ["implement", "check", "research"]

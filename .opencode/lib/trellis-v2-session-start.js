@@ -17,7 +17,7 @@
  * agent replies, not compaction summaries.
  */
 
-import { TrellisContext, debugLog, isTrellisSubagent } from "../lib/trellis-context.js"
+import { TrellisContext, debugLog, isTrellisSubagent } from "./trellis-context.js"
 import {
   MESSAGES_TRANSFORM_HOOK,
   platformInputFromMessages,
@@ -25,8 +25,8 @@ import {
   prependEphemeralTextV2,
   transcriptHasAssistantMessage,
   transcriptHasAssistantMessageV2,
-} from "../lib/context-visibility.js"
-import { buildSessionContext } from "../lib/session-utils.js"
+} from "./context-visibility.js"
+import { buildSessionContext } from "./session-utils.js"
 
 const FIRST_REPLY_NOTICE_RE = /<first-reply-notice>[\s\S]*?<\/first-reply-notice>\s*/g
 
