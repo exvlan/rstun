@@ -35,8 +35,14 @@ GitHub 官方 runner 映射（2026-12-23 查证）：`macos-latest` 当前指向
 - **R4 文档同步**：更新 `.trellis/spec/backend/quality-gates.md`（判据/事件证据、
   `check-workflows.sh` 契约与断言计数）与 `.trellis/spec/backend/release-artifacts.md`
   （发布流程使用固定 macOS 标签与取消处置，以及未来 `macos-15` 生命周期提醒）。
+- **R6 平台取消自动重跑守卫**：实测仅固定 `macos-15` 后 CI `51250039667` 仍出现 2 个
+  macOS 作业平台取消（`steps=[]`/无 runner）；新增 `platform-rerun-guard.yml`，对
+  CI / Release / Verify platforms 的 completed run 严格判定：仅当所有失败作业均为
+  平台取消（`cancelled` + `steps=[]` + `runner_name=null`）才自动 `gh run rerun --failed`，
+  默认上限 6 次；存在真实/非平台失败不重跑；fork PR 不同仓不触发；API/输入错误使守卫可见。
 - **R5 不改范围外内容**：不改 `src/**`、版本号、已发布 tag/Release、发布产物、
-  归档任务；不回退/移动 `macos-15` 架构假设（仍 arm64，不切 Intel）。
+  归档任务；不回退/移动 `macos-15` 架构假设（仍 arm64，不切 Intel，`macos-15-intel`
+  不在白名单）。
 
 ## 验收标准
 
@@ -48,5 +54,8 @@ GitHub 官方 runner 映射（2026-12-23 查证）：`macos-latest` 当前指向
       （用 `target/debug/rstun --version` 或等价串验证动态版本线逻辑）。
 - [ ] `bash script/ci/check-docs.sh --no-build`、`git diff --check` 全绿。
 - [ ] 冷复核 `0 Blocking / 0 Should-fix`。
-- [ ] 推送 main 后新 CI run 的 macOS 作业使用 `macos-15` 且无 runner 取消；
-      `verify-platforms` 手动 dispatch 成功（验证 macos-15 arm64 + Rosetta 与动态版本线）。
+- [ ] 推送 main 后新 CI run 的 macOS 作业使用 `macos-15`；若平台仍供给取消，
+      `platform-rerun-guard.yml` 能自动重跑，最终 CI 全绿。
+- [ ] `verify-platforms` 手动 dispatch 成功（验证 macos-15 arm64 + Rosetta 与动态版本线）。
+- [ ] `platform-rerun-guard.yml` 本地桩测试覆盖 rerun / real-failure / mixed / cap / noop /
+      非法输入，行为符合“仅平台取消才重跑”。

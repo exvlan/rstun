@@ -70,3 +70,36 @@ printf '%s\n' "$out" | grep -qF "${manifest_version}" || { ... }
 - 风险：`macos-15` 镜像的 Xcode/工具链与 `macos-26` 略有差异；本仓无 Xcode 项目依赖，
   使用 Rust 1.95 + 系统 C 工具链，CI 实际运行验证。
 - 回滚：按显式文件清单 `git restore -- <files>` 回退本任务提交；不影响已发布 `26.411.100`。
+
+## 6. 平台取消自动重跑守卫（实测补充）
+
+固定 `macos-15` 后，2026-12-23 CI `51250039667` 仍有 `test (macos-15)` 与
+`smoke udp+tcp (macos-15)` 在 15 分钟后被平台取消（`runnerName=null`/`steps=[]`），
+同 run `smoke ipv6 (macos-15)` 与 `verify-platforms` 的 macOS 作业成功；说明 macOS
+hosted 池本身仍会瞬时排队超时，仅换标签无法根除。
+
+新增 `.github/workflows/platform-rerun-guard.yml`：
+
+- 触发：`workflow_run.completed` 仅监听 `CI` / `Release` / `Verify platforms`，且仅同仓
+  `head_repository`（fork 不触发）；支持 `workflow_dispatch(run_id, max_attempts)`。
+- 权限：`actions: write` + `contents: read`，不 checkout、无第三方 action。
+- 判定（Python 读取 `gh api` 的 run + jobs）：
+  1. `conclusion ∈ success/neutral/skipped` → `noop`；
+  2. `conclusion` 非成功但没有任何失败作业（如 `startup_failure`）→ `real-failure`（不重跑）；
+  3. `run_attempt >= max_attempts`（默认 6）→ `cap`（告警写 summary，不重跑）；
+  4. 所有非 success/skipped/neutral 作业均 `conclusion=cancelled`、`steps=[]`、
+     `runner_name` 为空 → `rerun`（`gh run rerun <id> --failed`）；
+  5. 其它任何失败（步骤失败 / cancelled 但已有步骤）→ `real-failure`，不重跑。
+- 已知残余：人工取消或 `cancel-in-progress` 取消且作业尚未启动的 run 与平台取消字段
+  相同，可能被自动重跑（受 max_attempts 限制；Release 重跑分段幂等，不掩盖真实失败）。
+- concurrency 按 `workflow_run.id || inputs.run_id || github.run_id` 分组，避免不同 run 的
+  事件互相挤掉 pending；不取消进行中的守卫。
+- 输入非法（`run_id` 非纯数字、`max_attempts` 非正整数）→ exit 2；API 失败 → set -e
+  非 0，守卫自身可见。无动作掩盖真实失败。
+- 已用 stub `gh` 本地验证：rerun/real/mixed/cap/noop/非法输入/startup_failure/分页等场景全部符合预期。
+
+## 7. 镜像白名单与文件面
+
+- `.github/workflows/platform-rerun-guard.yml`：新增（工作流数 10 → 11，
+  `check-workflows.sh` 断言 422 → 427）。
+- `check-workflows.sh` 的 macOS runner 白名单仍只有 `macos-15`。

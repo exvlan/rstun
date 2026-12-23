@@ -36,7 +36,7 @@
 | `check-examples.sh` | contrib 示例门禁：PyYAML 解析全部 `contrib/k8s/*.yaml`（结构合法、`(kind,name)` 唯一、Deployment selector 不命中对方 Pod、hostNetwork 必须 `strategy.type == Recreate`、plain/联邦示例关键参数/端口/健康监听/密钥注入）+ `docker compose config --format json`（`compose.yaml` / `compose-federation.yaml` 与 `RSTUN_IMAGE`/`RSTUN_*` 覆盖）；缺 `python3`/PyYAML/`docker compose` → **exit 2**（不静默 SKIP）；断言全部收集，失败 exit 1 并打印每条 `FAIL`，成功打印断言计数 |
 | `ci.yml` 的 `examples` job | 独立必需作业（不依赖 test 矩阵，ubuntu-24.04）：checkout 固定 SHA → 缺 PyYAML 时 apt 安装 `python3-yaml` → 断言 `docker compose version` → `bash script/ci/check-examples.sh` |
 | `release-preflight.yml` 静态门禁 | `docs`（`check-docs.sh`，允许内部 build lean 二进制）、`azure/setup-helm` 钉 v3.16.4 + `helm`（`check-helm.sh`）、`examples`（缺 PyYAML 时安装、断言 docker compose、`check-examples.sh`）、`workflows`（缺 PyYAML 时安装、`check-workflows.sh`）；四步 `continue-on-error: true` 且纳入 Summary 表与 PASS/FAIL 判定（全 `success` 才 PASS）|
-| `check-workflows.sh` | workflow 固定点门禁：`.github/workflows/*.{yml,yaml}` 全部 `yaml.safe_load` 为 mapping（至少 1 个）；job 级与 step 级 `uses:` 本地 `./` 放行、其余必须 `^[^@\s]+@[0-9a-f]{40}$`；`ci.yml`/`docs.yml` 各恰一个 `Install mdbook` 步骤且 `version=`/`sha256=` 合法并两处一致；`azure/setup-helm` 至少出现在 `ci.yml` 与 `release-preflight.yml`，各处 SHA 与 `with.version` 一致且非空；`actions-rust-lang/setup-rust-toolchain` 的 `with.toolchain` 等于 `rust-toolchain.toml` 的 `channel`（唯一例外：`qa-scheduled.yml` 的 `fuzz` job 允许 `nightly`）；job `runs-on` / `matrix.os` / `matrix.include[].os` 中的 macOS 标签必须固定为 `macos-15`（至少 1 处，禁止 `macos-latest` / 未批准的 `macos-*`）。断言全部收集，失败 exit 1 逐条 `FAIL` 定位，成功打印断言计数（当前 **422 条** / 10 workflows / 78 uses）；缺 `python3`/PyYAML → exit 2（不静默 SKIP）|
+| `check-workflows.sh` | workflow 固定点门禁：`.github/workflows/*.{yml,yaml}` 全部 `yaml.safe_load` 为 mapping（至少 1 个）；job 级与 step 级 `uses:` 本地 `./` 放行、其余必须 `^[^@\s]+@[0-9a-f]{40}$`；`ci.yml`/`docs.yml` 各恰一个 `Install mdbook` 步骤且 `version=`/`sha256=` 合法并两处一致；`azure/setup-helm` 至少出现在 `ci.yml` 与 `release-preflight.yml`，各处 SHA 与 `with.version` 一致且非空；`actions-rust-lang/setup-rust-toolchain` 的 `with.toolchain` 等于 `rust-toolchain.toml` 的 `channel`（唯一例外：`qa-scheduled.yml` 的 `fuzz` job 允许 `nightly`）；job `runs-on` / `matrix.os` / `matrix.include[].os` 中的 macOS 标签必须固定为 `macos-15`（至少 1 处，禁止 `macos-latest` / 未批准的 `macos-*`）。断言全部收集，失败 exit 1 逐条 `FAIL` 定位，成功打印断言计数（当前 **427 条** / 11 workflows / 78 uses）；缺 `python3`/PyYAML → exit 2（不静默 SKIP）|
 | `ci.yml` 的 `workflows` job | 独立必需作业（不依赖 test 矩阵，ubuntu-24.04）：checkout 固定 SHA → 缺 PyYAML 时安装 `python3-yaml` → `bash script/ci/check-workflows.sh` |
 | 守卫判据 | 只认 `event=schedule` 的运行；`age > max_age_days` 或 **0 次运行** → stale。手动 `workflow_dispatch` **不计入**（它产生的 run 不是 schedule）|
 
@@ -63,7 +63,8 @@
 | 无 root 跑混沌 | 每例 SKIP + 原因；整体 exit 0 但汇总打印 `skipped: N` |
 | 日志目录不可写 | `exit 2` + 明确文案；启动打印 `df -h` 一行 |
 | 定时任务里环境性 SKIP | 仅白名单（`probe/ipv6`、`webrtc-stun/ipv6`）；其它 SKIP 红 |
-| CI 作业被平台 cancelled（`runner_name` 为空、`steps` 为空，约 15 分钟后取消）| 属 GitHub hosted runner 供给失败，**不是代码失败**，不改代码。判据：同提交其余作业全绿。处置：先 `gh run rerun <id> --failed`；**连续复现说明 `-latest` 对应池不稳 → 固定显式受支持镜像标签**。2026-12-22 发布期间 `macos-latest`（指向 `macos-26` arm64）反复取消（CI `51115210091` `test (macos-latest)` attempt 1–6、Release `51136596348` `Build (macos-x86_64)` attempt 1–2，均 `runnerName=null`/`steps=[]`），故全部 workflow 的 macOS runner 固定为同架构 `macos-15`（arm64，官方弃用期 2027-08-02 起、2027-11-29 停止支持）并由 `check-workflows.sh` 守门；升级镜像时同步改 workflow + 门禁白名单 + 本规格。早期例子：2026-12-17 run `50050296489` 仅 `smoke udp+tcp (macos-latest)` 被取消。|
+| CI 作业被平台 cancelled（`runner_name` 为空、`steps` 为空，约 15 分钟后取消）| 属 GitHub hosted runner 供给失败，**不是代码失败**，不改代码。判据：同提交其余作业全绿。处置：`platform-rerun-guard.yml` 自动对 CI / Release / Verify platforms 做判定：**仅当所有非 success/skipped/neutral 作业都是 `cancelled` + `steps=[]` + 无 runner** 时才 `gh run rerun --failed`（默认上限 6 次）；真实失败或已有步骤的失败一律不自动重跑，保持红灯。也可手工 `gh run rerun <id> --failed`。**残余误判**：人工取消或 `cancel-in-progress` 取消且作业尚未启动的 run 字段与平台取消相同，可能被自动重跑（受 max_attempts 限制；Release 重跑分段幂等，不掩盖真实失败）。**连续复现说明池不稳**：固定显式受支持镜像标签（当前 `macos-15`，见下）；2026-12-22 发布期间 `macos-latest`（指向 `macos-26` arm64）反复取消（CI `51115210091` `test (macos-latest)` attempt 1–6、Release `51136596348` `Build (macos-x86_64)` attempt 1–2，均 `runnerName=null`/`steps=[]`）；固定 `macos-15`（arm64，官方弃用期 2027-08-02 起、2027-11-29 停止支持）后仍可能遇平台池取消（2026-12-23 CI `51250039667`），故配合自动重跑守卫；升级镜像时同步改 workflow + 门禁白名单 + 本规格。早期例子：2026-12-17 run `50050296489` 仅 `smoke udp+tcp (macos-latest)` 被取消。|
+| 平台取消自动重跑守卫（`platform-rerun-guard.yml`）| `workflow_run`（CI/Release/Verify platforms completed，仅同仓）+ 手动 `workflow_dispatch(run_id, max_attempts)`；`gh api` 读 run/jobs，**所有失败作业**均 `cancelled` 且 `steps=[]` 且 `runner_name=null` 才对同一 run 执行 `gh run rerun --failed`；有任一非平台失败或 `startup_failure` 无作业等异常不重跑；`run_attempt >= max_attempts`（默认 6）只告警写 summary；API 失败/输入非法 exit 非 0 使守卫自身可见；concurrency 按 run id 分组；无 checkout、无第三方 action | 代码失败被自动重试掩盖；或平台取消无限重跑；或 fork PR 拿到写权限 |
 | fuzz 崩溃 | 用固定 label（`fuzz`）+ `gh issue list --label fuzz --state open` 去重；无则创建 |
 | 守卫检测到 stale | 正常模式 **exit 0**（可见性靠 issue）；只在 `dry_run=true` 时 exit 1（演练断言）|
 | 守卫的 issue 写入失败 | **exit 1**（守卫自己坏了必须可见，不能被当成 OK）|
@@ -256,8 +257,8 @@
    制造重复 Deployment 名称或 selector 冲突 / 破坏 `RSTUN_*` 插值 → exit 1 且 `FAIL` 行可定位；
    缺 PyYAML 或 `docker compose` → exit 2。CI `examples` job 与 release-preflight
    `docs`/`helm`/`examples`/`workflows` 步骤配置正确（action SHA 全 40 位、钉 v3.16.4、纳入 Summary verdict）。
-8. `check-workflows.sh`（当前 **422 条断言**，任一失败 exit 1）：正例 exit 0 并打印断言计数
-   （10 个 workflow / 78 个 uses / mdbook / setup-helm / toolchain / macOS runner 固定点）；反证：坏 YAML、
+8. `check-workflows.sh`（当前 **427 条断言**，任一失败 exit 1）：正例 exit 0 并打印断言计数
+   （11 个 workflow / 78 个 uses / mdbook / setup-helm / toolchain / macOS runner 固定点）；反证：坏 YAML、
    action 改 `@v1`/短 SHA/大写、mdbook `version=` 或 `sha256=` 缺失/格式错/两处不一致、
    `azure/setup-helm` 缺失/version 或 SHA 不一致、toolchain 偏离 `rust-toolchain.toml`、
    `qa-scheduled.yml` 非 `fuzz` job 用 `nightly`、macOS runner 改 `macos-latest` 或未批准 `macos-14`

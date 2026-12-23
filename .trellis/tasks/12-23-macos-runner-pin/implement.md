@@ -29,11 +29,18 @@
 - [x] `.trellis/spec/backend/release-artifacts.md`：增加 macOS runner 固定点、取消处置与 `macos-15` 生命周期提醒。
 - [x] `bash script/ci/check-docs.sh --no-build`（若路径必要）与 `git diff --check` 通过。
 
+## 4b. 平台取消自动重跑守卫
+
+- [x] 新增 `.github/workflows/platform-rerun-guard.yml`：`workflow_run`（CI/Release/Verify platforms, completed, 同仓）+ `workflow_dispatch(run_id, max_attempts)`；`actions: write`；仅当所有失败作业均 `cancelled` + `steps=[]` + `runner_name=null` 时 `gh run rerun --failed`；默认上限 6；真实失败不重跑；fork 不触发；无 checkout / 无第三方 action。
+- [x] 规格 `quality-gates.md` §4 与 `release-artifacts.md` 同步守卫契约/失败判定，断言计数更新为 427（11 workflows）。
+- [x] stub `gh` 本地测试覆盖 rerun / real-failure / mixed / cap / noop / 非法输入（exit 2）。
+- [x] `check-workflows.sh`、`check-docs.sh`、`git diff --check` 复跑全绿。
+
 ## 5. 复核、提交与真实 CI 验证
 
 - [x] 独立冷复核（只审不改）要求 `0 Blocking / 0 Should-fix`。
 - [ ] 显式文件清单提交并推送 main（`git push origin HEAD:main` 或等价），工作区干净。
-- [ ] 等待新提交 CI 全绿：确认 macOS 作业实际跑在 `macos-15` 且无需 runner 取消重跑。
+- [ ] 等待新提交 CI 全绿：确认 macOS 作业实际跑在 `macos-15`；若平台取消，确认 `platform-rerun-guard.yml` 自动重跑并恢复，最终全绿。
 - [ ] 手动 dispatch `verify-platforms.yml` 并等待成功（验证 `macos-15` arm64 + Rosetta 与动态版本线）。
 - [ ] 写 `research/verification.md` 记录证据；更新任务勾选；归档任务并推送。
 - [ ] 不重跑 release / 不发布任何新版本。

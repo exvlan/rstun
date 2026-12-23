@@ -1,0 +1,180 @@
+name: Platform rerun guard
+
+# 平台供给取消的自动重试守卫。
+#
+# 为什么需要它：GitHub hosted macOS runner 高需求时会先排队约 15 分钟后把尚未分配
+# runner 的作业标记为 cancelled（`runnerName=null`、`steps=[]`），同提交其余作业可能全绿。
+# 2026-12-22 CI run `51115210091`（attempt 1–6）与 Release run `51136596348`（attempt 1–2）
+# 均出现此现象；固定 `macos-15` 后 2026-12-23 CI run `51250039667` 仍有 2 个 macOS 作业被取消。
+#
+# 判据严格限定：
+#   * 仅针对 CI / Release / Verify platforms 的 run 完成事件（或手动 dispatch 指定 run）。
+#   * 仅当**所有**非 success/skipped/neutral 作业都是 `cancelled` + `steps=[]` +
+#     `runner_name=null` 才自动 `gh run rerun --failed`。
+#   * 其它任何失败（步骤失败、cancelled 但已有步骤）一律不重跑，保持红灯由人处理；
+#     避免掩盖真实代码/发布失败。
+#   * 重试上限默认 6（可按 workflow_dispatch 输入覆盖），达到上限只写 summary，不循环。
+#
+# 只读判断 + actions:write 仅用于重跑同一 run；不 checkout、不执行 PR 代码。
+on:
+  workflow_run:
+    workflows: ["CI", "Release", "Verify platforms"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "要检查的 GitHub Actions run database id（纯数字）"
+        required: true
+        type: string
+      max_attempts:
+        description: "最大尝试次数（含首次；达到后不再自动重跑）"
+        required: false
+        default: "6"
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: platform-rerun-guard-${{ github.event.workflow_run.id || inputs.run_id || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GH_REPO: ${{ github.repository }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  guard:
+    name: guard (platform-cancelled auto rerun)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Rerun platform-cancelled jobs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+          DISPATCH_RUN_ID: ${{ inputs.run_id || '' }}
+          MAX_ATTEMPTS_INPUT: ${{ inputs.max_attempts || '6' }}
+        run: |
+          set -euo pipefail
+          case "$MAX_ATTEMPTS_INPUT" in
+            '' | *[!0-9]* | 0*)
+              echo "::error::max_attempts 必须是 >= 1 的整数（实际 '${MAX_ATTEMPTS_INPUT}'）"
+              exit 2
+              ;;
+          esac
+          max_attempts="$MAX_ATTEMPTS_INPUT"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            run_id="$DISPATCH_RUN_ID"
+          else
+            run_id="$WORKFLOW_RUN_ID"
+          fi
+          case "$run_id" in
+            '' | *[!0-9]*)
+              echo "::error::run_id 必须是非空纯数字（实际 '${run_id}'）"
+              exit 2
+              ;;
+          esac
+
+          tmp="${RUNNER_TEMP:-/tmp}/platform-rerun-guard"
+          mkdir -p "$tmp"
+          gh api "repos/${GH_REPO}/actions/runs/${run_id}" >"$tmp/run.json"
+          gh api --paginate --slurp "repos/${GH_REPO}/actions/runs/${run_id}/jobs" >"$tmp/jobs.json"
+
+          verdict="$(python3 - "$tmp/run.json" "$tmp/jobs.json" "$max_attempts" <<'PY'
+          import json
+          import sys
+
+          run = json.load(open(sys.argv[1], encoding="utf-8"))
+          pages = json.load(open(sys.argv[2], encoding="utf-8"))
+          max_attempts = int(sys.argv[3])
+          jobs = []
+          for page in pages:
+              if isinstance(page, dict) and isinstance(page.get("jobs"), list):
+                  jobs.extend(page["jobs"])
+              elif isinstance(page, list):
+                  jobs.extend(page)
+
+          conclusion = run.get("conclusion") or run.get("status") or "unknown"
+          attempt = int(run.get("run_attempt") or 1)
+          name = run.get("name") or "unknown"
+          url = run.get("html_url") or "-"
+          failed = [
+              j for j in jobs
+              if j.get("conclusion") not in (None, "success", "skipped", "neutral")
+          ]
+
+          def platform_cancelled(job):
+              return (
+                  job.get("conclusion") == "cancelled"
+                  and len(job.get("steps") or []) == 0
+                  and not job.get("runner_name")
+              )
+
+          print(
+              f"run={run.get('id')} workflow={name!r} conclusion={conclusion} "
+              f"attempt={attempt}/{max_attempts} failed_jobs={len(failed)} url={url}",
+              file=sys.stderr,
+          )
+          for job in failed:
+              print(
+                  f"  - {job.get('name')!r}: conclusion={job.get('conclusion')} "
+                  f"steps={len(job.get('steps') or [])} runner_name={job.get('runner_name')!r}",
+                  file=sys.stderr,
+              )
+
+          if conclusion in ("success", "neutral", "skipped"):
+              print("noop")
+          elif not failed:
+              # startup_failure 等没有作业的异常：不可判定为平台取消，不自动重跑。
+              print("real-failure")
+          elif attempt >= max_attempts:
+              print("cap")
+          elif all(platform_cancelled(j) for j in failed):
+              print("rerun")
+          else:
+              print("real-failure")
+          PY
+          )"
+
+          {
+            echo "## Platform rerun guard"
+            echo
+            echo "- run: ${run_id}"
+            echo "- 判定: \`$(printf '%s' "$verdict" | tr 'a-z' 'A-Z')\`"
+            echo "- 重试上限: \`${max_attempts}\`"
+            echo
+            echo "> 只有失败作业全部为平台供给取消（cancelled + steps=[] + 无 runner）时才自动重跑。"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          case "$verdict" in
+            rerun)
+              echo "平台取消已确认，自动重跑失败作业：run ${run_id}"
+              gh run rerun "$run_id" --failed
+              ;;
+            cap)
+              echo "::warning::已达到重试上限 ${max_attempts}，不再自动重跑 run ${run_id}"
+              echo "- 结果：达到重试上限，未重跑。" >>"$GITHUB_STEP_SUMMARY"
+              ;;
+            real-failure)
+              echo "存在非平台供给取消的失败作业，不自动重跑 run ${run_id}"
+              echo "- 结果：存在真实/非平台失败，未重跑。" >>"$GITHUB_STEP_SUMMARY"
+              ;;
+            noop)
+              echo "无需重跑 run ${run_id}"
+              echo "- 结果：无需重跑。" >>"$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "::error::未知判定 '${verdict}'"
+              exit 1
+              ;;
+          esac
